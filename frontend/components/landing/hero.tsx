@@ -16,8 +16,10 @@ export function HeroSection() {
       setMessage("Tell us a little about the trip you're imagining.");
       return;
     }
-    // We'll connect this to the trip creation API later.
-    router.push('/trips/new');
+
+    const trimmedPrompt = prompt.trim();
+    sessionStorage.setItem('planmytravel:initial-prompt', trimmedPrompt);
+    router.push('/trip/new');
   }
 
   return (
@@ -58,7 +60,7 @@ export function HeroSection() {
 
             <div className="border-border mt-4 flex flex-col gap-3 border-t pt-4 sm:flex-row sm:items-center sm:justify-between">
               <span className="text-muted-foreground text-xs">
-                Start with an idea. We'll help with the details.
+                Start with an idea. We&apos;ll help with the details.
               </span>
 
               <button type="submit" className="button-primary">

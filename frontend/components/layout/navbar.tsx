@@ -43,7 +43,7 @@ export function Navbar() {
             {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
           </button>
 
-          <Link href="/trips/new" className="button-primary">
+          <Link href="/trip/new" className="button-primary">
             Start planning
           </Link>
         </div>
