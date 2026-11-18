@@ -1,24 +1,153 @@
 'use client';
 
-import type { TripContext } from '@/features/trip-creation/types';
+import { useState } from 'react';
+import type React from 'react';
+import type {
+  BudgetValue,
+  TripProfile,
+  TripProfileFieldName,
+} from '@/features/trip-creation/types';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { Calendar, MapPin, Sparkles, X } from 'lucide-react';
+import { Input } from '@/components/ui/input';
+import { Separator } from '@/components/ui/separator';
+import { Textarea } from '@/components/ui/textarea';
+import { formatBudget } from '@/features/trip-creation/services/conversation-engine';
+
+import {
+  MapPin,
+  Sparkles,
+  Wallet,
+  Users,
+  Edit2,
+  X,
+  CalendarClock,
+  CalendarDays,
+  Heart,
+  Hotel,
+  ClipboardList,
+  PlaneTakeoff,
+  Route,
+} from 'lucide-react';
 
 interface TripContextPanelProps {
-  context: TripContext;
+  profile: TripProfile;
   initialPrompt: string | null;
   onClose: () => void;
+  onUpdate: (name: TripProfileFieldName, value: unknown) => void;
+  editField: TripProfileFieldName | null;
+  setEditField: (name: TripProfileFieldName | null) => void;
 }
-function formatList(items: string[]): string {
-  return items.length > 0 ? items.join(', ') : 'Not specified yet';
+
+function statusBadge(status: string) {
+  const variants: Record<string, string> = {
+    known: 'bg-primary/10 text-primary border-primary/20',
+    inferred: 'bg-secondary/10 text-secondary border-secondary/20',
+    unknown: 'bg-muted text-muted-foreground border-muted',
+    confirmed: 'bg-success/10 text-success border-success/20',
+  };
+  return variants[status] || variants.unknown;
+}
+
+function statusLabel(status: string): string {
+  const labels: Record<string, string> = {
+    known: 'Known',
+    inferred: 'Inferred',
+    unknown: 'Not specified',
+    confirmed: 'Confirmed',
+  };
+  return labels[status] || 'Not specified';
+}
+
+function formatValue(
+  name: TripProfileFieldName,
+  field: TripProfile[TripProfileFieldName]
+): string {
+  const value = field.value;
+  if (value == null) {
+    return 'Not specified yet';
+  }
+  switch (name) {
+    case 'travellers':
+      return `${value} traveller${value === 1 ? '' : 's'}`;
+    case 'budget':
+      return formatBudget(value as BudgetValue);
+    case 'interests':
+    case 'specialRequirements': {
+      const arr = value as string[];
+      return arr.length > 0 ? arr.join(', ') : 'Not specified yet';
+    }
+    default:
+      return String(value);
+  }
+}
+
+function fieldIcon(name: TripProfileFieldName): React.ElementType {
+  const icons: Record<TripProfileFieldName, React.ElementType> = {
+    destination: MapPin,
+    duration: CalendarClock,
+    travelDates: CalendarDays,
+    departureLocation: PlaneTakeoff,
+    travellers: Users,
+    budget: Wallet,
+    interests: Heart,
+    travelStyle: Route,
+    accommodationPreference: Hotel,
+    specialRequirements: ClipboardList,
+  };
+  return icons[name];
 }
 
 export function TripContextPanel({
-  context,
+  profile,
   initialPrompt,
   onClose,
+  onUpdate,
+  editField,
+  setEditField,
 }: TripContextPanelProps) {
+  const [editValues, setEditValues] = useState<
+    Partial<Record<TripProfileFieldName, string>>
+  >({});
+
+  const fields: TripProfileFieldName[] = [
+    'destination',
+    'duration',
+    'travelDates',
+    'departureLocation',
+    'travellers',
+    'budget',
+    'interests',
+    'travelStyle',
+    'accommodationPreference',
+    'specialRequirements',
+  ];
+
+  const isEditing = (name: TripProfileFieldName) => editField === name;
+
+  function handleSave(name: TripProfileFieldName) {
+    const raw = editValues[name] ?? '';
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      setEditField(null);
+      return;
+    }
+    let value: unknown = trimmed;
+    if (name === 'travellers') {
+      const n = parseInt(trimmed, 10);
+      if (!Number.isNaN(n)) {
+        value = n;
+      } else {
+        setEditField(null);
+        return;
+      }
+    }
+    onUpdate(name, value);
+    setEditField(null);
+    setEditValues({});
+  }
+
   return (
     <section className="flex h-full flex-col">
       <div className="mt-16 flex shrink-0 items-center justify-between gap-2 px-4 py-4 sm:mt-1">
@@ -26,7 +155,6 @@ export function TripContextPanel({
           <Sparkles size={16} />
           <h2 className="text-lg font-bold">Trip Overview</h2>
         </div>
-
         <button
           type="button"
           aria-label="Close trip overview"
@@ -48,60 +176,125 @@ export function TripContextPanel({
         </Card>
 
         <Card>
-          <CardContent className="space-y-4">
-            <div className="flex items-start gap-3">
-              <MapPin
-                size={16}
-                className="text-muted-foreground mt-0.5 shrink-0"
-              />
-              <div>
-                <p className="text-muted-foreground text-xs font-semibold tracking-wider uppercase">
-                  Destination
-                </p>
-                <p className="text-sm">
-                  {context.destination ?? 'Not specified yet'}
-                </p>
-              </div>
-            </div>
+          <CardContent className="space-y-3">
+            {fields.map((name) => {
+              const field = profile[name];
+              const editing = isEditing(name);
+              const currentValue = editValues[name] ?? formatValue(name, field);
+              const Icon = fieldIcon(name);
 
-            <div className="flex items-start gap-3">
-              <Calendar
-                size={16}
-                className="text-muted-foreground mt-0.5 shrink-0"
-              />
-              <div>
-                <p className="text-muted-foreground text-xs font-semibold tracking-wider uppercase">
-                  Duration
-                </p>
-                <p className="text-sm">
-                  {context.duration ?? 'Not specified yet'}
-                </p>
-              </div>
-            </div>
-
-            <div>
-              <p className="text-muted-foreground text-xs font-semibold tracking-wider uppercase">
-                Interests
-              </p>
-              <p className="text-sm">{formatList(context.interests)}</p>
-            </div>
-
-            <div>
-              <p className="text-muted-foreground text-xs font-semibold tracking-wider uppercase">
-                Planning status
-              </p>
-              <div className="mt-1 flex items-center gap-2">
-                <Badge variant="outline">
-                  {context.status.charAt(0).toUpperCase() +
-                    context.status.slice(1)}
-                </Badge>
-                <p className="text-muted-foreground text-xs">
-                  Details are still being collected through conversation.
-                </p>
-              </div>
-            </div>
+              return (
+                <div key={name} className="flex items-start gap-3">
+                  <div className="bg-accent-soft text-accent mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full">
+                    <Icon
+                      size={14}
+                      className="text-muted-foreground shrink-0"
+                    />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="mb-0.5 flex items-center justify-between gap-2">
+                      <p className="text-muted-foreground text-xs font-semibold tracking-wider uppercase">
+                        {name.charAt(0).toUpperCase() +
+                          name.slice(1).replace(/([A-Z])/g, ' $1')}
+                      </p>
+                      <Badge
+                        variant="outline"
+                        className={statusBadge(field.status)}
+                      >
+                        {statusLabel(field.status)}
+                      </Badge>
+                    </div>
+                    {editing ? (
+                      <div className="flex items-center gap-2">
+                        {name === 'interests' ||
+                        name === 'specialRequirements' ? (
+                          <Textarea
+                            value={currentValue}
+                            onChange={(e) =>
+                              setEditValues({
+                                ...editValues,
+                                [name]: e.target.value,
+                              })
+                            }
+                            rows={2}
+                            className="min-h-[60px] flex-1 text-sm"
+                            autoFocus
+                          />
+                        ) : name === 'budget' || name === 'travellers' ? (
+                          <Input
+                            type="text"
+                            value={currentValue}
+                            onChange={(e) =>
+                              setEditValues({
+                                ...editValues,
+                                [name]: e.target.value,
+                              })
+                            }
+                            className="w-32 text-sm"
+                            autoFocus
+                          />
+                        ) : (
+                          <Input
+                            value={currentValue}
+                            onChange={(e) =>
+                              setEditValues({
+                                ...editValues,
+                                [name]: e.target.value,
+                              })
+                            }
+                            className="flex-1 text-sm"
+                            autoFocus
+                          />
+                        )}
+                        <Button
+                          type="button"
+                          size="icon-sm"
+                          onClick={() => handleSave(name)}
+                          className="ml-1"
+                        >
+                          <Edit2 size={14} />
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between">
+                        <p className="truncate text-sm">{currentValue}</p>
+                        <button
+                          type="button"
+                          aria-label={`Edit ${name}`}
+                          onClick={() => {
+                            setEditValues({
+                              ...editValues,
+                              [name]:
+                                currentValue === 'Not specified yet'
+                                  ? ''
+                                  : currentValue,
+                            });
+                            setEditField(name);
+                          }}
+                          className="text-muted-foreground hover:text-accent text-xs underline-offset-4 hover:underline"
+                        >
+                          Edit
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
           </CardContent>
         </Card>
+
+        <Separator className="my-2" />
+
+        <div className="space-y-1">
+          <p className="text-muted-foreground text-xs font-semibold tracking-wider uppercase">
+            Collection status
+          </p>
+          <p className="text-muted-foreground text-sm">
+            Details are collected through conversation. Edit any field above to
+            update your preferences.
+          </p>
+        </div>
       </div>
 
       <div className="border-border shrink-0 border-t p-4.5">

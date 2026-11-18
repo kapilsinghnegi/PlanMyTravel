@@ -23,6 +23,7 @@ export default function RootLayout({ children }: LayoutProps<'/'>) {
       lang="en"
       className={cn('h-full', 'antialiased', 'font-sans', inter.variable)}
       suppressHydrationWarning
+      data-scroll-behavior="smooth"
     >
       <body className="flex min-h-full flex-col">
         <Providers>{children}</Providers>

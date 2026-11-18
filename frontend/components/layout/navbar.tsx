@@ -10,7 +10,7 @@ export function Navbar() {
   const [menuOpen, setMenuOpen] = useState(false);
 
   return (
-    <header className="border-border bg-background/90 sticky top-0 z-50 border-b backdrop-blur-xl">
+    <header className="border-border bg-background/90 sticky top-0 z-40 border-b backdrop-blur-xl">
       <nav className="container-shell flex h-18 items-center justify-between">
         <Link href="/" className="flex items-center gap-2.5">
           <span className="bg-primary flex size-9 items-center justify-center rounded-xl text-white">
