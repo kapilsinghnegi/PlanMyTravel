@@ -1,36 +1,68 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# PlanMyTravel
 
-## Getting Started
+PlanMyTravel is an AI-powered travel planning application. A conversational assistant collects trip requirements and prepares them for destination research.
 
-First, run the development server:
+This repository contains:
+
+- `frontend/` — Next.js 16, React 19, TypeScript, Tailwind CSS 4 and shadcn/ui.
+- `backend/` — FastAPI, Python 3.12, SQLAlchemy 2.0, Alembic, PostgreSQL (Neon) and Groq.
+
+## Current scope
+
+The trip assistant collects and validates:
+
+- destination
+- duration
+- travel dates
+- departure location
+- travellers
+- budget
+
+Optional preferences include interests, travel style, accommodation preference and special requirements.
+
+After the user confirms a complete summary, the trip moves to `collecting_optional`. The assistant then invites optional preferences, and the user can share them or say "Start researching" / "Skip preferences" to move to `ready_for_research`. Optional preferences never block research. Destination research, itineraries, booking and payments are not implemented yet, and the UI never presents mock research as real.
+
+## Frontend
 
 ```bash
+cd frontend
+npm install
+cp .env.example .env.local
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open [http://localhost:3000](http://localhost:3000).
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+`NEXT_PUBLIC_API_BASE_URL` must point at the FastAPI base path, for example `http://localhost:8000/api/v1`.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Backend
 
-## Learn More
+```bash
+cd backend
+cp .env.example .env
+uv sync
+uv run alembic upgrade head
+uv run uvicorn planmytravel.main:app --reload --port 8000
+```
 
-To learn more about Next.js, take a look at the following resources:
+See [backend/README.md](backend/README.md) for environment variables, API routes and assistant behaviour.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Checks
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+Frontend:
 
-## Deploy on Vercel
+```bash
+cd frontend
+npx tsc --noEmit
+npx eslint .
+npx vitest run
+npm run build
+```
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+Backend:
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```bash
+cd backend
+uv run ruff check .
+uv run pytest
+```

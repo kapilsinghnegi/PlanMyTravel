@@ -1,0 +1,92 @@
+import logging
+
+from fastapi import FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
+
+logger = logging.getLogger(__name__)
+
+
+class AppError(Exception):
+    """Base class for expected application errors."""
+
+    status_code = status.HTTP_400_BAD_REQUEST
+    code = "application_error"
+
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        if code:
+            self.code = code
+
+
+class NotFoundError(AppError):
+    status_code = status.HTTP_404_NOT_FOUND
+    code = "not_found"
+
+
+class GuestSessionRequiredError(AppError):
+    status_code = status.HTTP_401_UNAUTHORIZED
+    code = "guest_session_required"
+
+
+class GuestSessionExpiredError(AppError):
+    status_code = status.HTTP_410_GONE
+    code = "guest_session_expired"
+
+
+class InvalidStateTransitionError(AppError):
+    status_code = status.HTTP_409_CONFLICT
+    code = "invalid_state_transition"
+
+
+class LLMProviderError(AppError):
+    status_code = status.HTTP_502_BAD_GATEWAY
+    code = "llm_provider_error"
+
+
+class AIResponseValidationError(AppError):
+    status_code = status.HTTP_502_BAD_GATEWAY
+    code = "ai_response_invalid"
+
+
+class ConfigurationError(AppError):
+    status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+    code = "configuration_error"
+
+
+def register_exception_handlers(app: FastAPI) -> None:
+    @app.exception_handler(AppError)
+    async def _handle_app_error(_: Request, exc: AppError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.message, "code": exc.code},
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+        errors = []
+        for error in exc.errors():
+            location = ".".join(str(part) for part in error.get("loc", ()))
+            errors.append({"field": location, "message": error.get("msg", "Invalid value")})
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content={"detail": "Invalid request", "code": "validation_error", "errors": errors},
+        )
+
+    @app.exception_handler(SQLAlchemyError)
+    async def _handle_database_error(_: Request, exc: SQLAlchemyError) -> JSONResponse:
+        logger.exception("Database operation failed")
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": "The service is temporarily unavailable", "code": "database_error"},
+        )
+
+    @app.exception_handler(Exception)
+    async def _handle_unexpected_error(_: Request, exc: Exception) -> JSONResponse:
+        logger.exception("Unhandled application error", exc_info=exc)
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"detail": "An unexpected error occurred", "code": "internal_error"},
+        )

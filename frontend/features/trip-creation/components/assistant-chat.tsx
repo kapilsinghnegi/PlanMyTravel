@@ -2,7 +2,6 @@
 
 import { Fragment } from 'react';
 import type { ChatMessage, TripQuestion } from '@/features/trip-creation/types';
-import type { ResearchRun } from '@/features/trip-creation/types/research';
 import {
   MessageScroller,
   MessageScrollerButton,
@@ -16,32 +15,25 @@ import { Bubble, BubbleContent } from '@/components/ui/bubble';
 import { ChatMessage as ChatMessageItem } from './chat-message';
 import { ChatInput } from './chat-input';
 import { QuickReplies } from './quick-replies';
-import { ResearchActivity } from './research-activity';
-import { ResearchResults } from './research-results';
-import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Alert, AlertAction, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
 import { Compass } from 'lucide-react';
 
 interface AssistantChatProps {
   messages: ChatMessage[];
-  researchRuns: ResearchRun[];
   isSending: boolean;
   inputValue: string;
   onInputChange: (value: string) => void;
   onSend: (content: string) => void;
   currentQuestion: TripQuestion | null;
   onQuickReply: (value: string) => void;
-  collectionStatus:
-    | 'collecting'
-    | 'confirming'
-    | 'confirmed'
-    | 'researching'
-    | 'research-completed'
-    | 'research-failed';
+  collectionStatus: 'collecting' | 'confirming' | 'confirmed';
+  error: string | null;
+  onRetry?: () => void;
 }
 
 export function AssistantChat({
   messages,
-  researchRuns,
   isSending,
   inputValue,
   onInputChange,
@@ -49,6 +41,8 @@ export function AssistantChat({
   currentQuestion,
   onQuickReply,
   collectionStatus,
+  error,
+  onRetry,
 }: AssistantChatProps) {
   const lastMessage = messages[messages.length - 1];
   const showQuickReplies =
@@ -65,6 +59,21 @@ export function AssistantChat({
           Your personal travel consultant
         </p>
       </div>
+      {error && (
+        <div className="px-4 pt-4">
+          <Alert variant="destructive" className="w-full max-w-xl">
+            <AlertTitle>We hit a snag</AlertTitle>
+            <AlertDescription>{error}</AlertDescription>
+            {onRetry && (
+              <AlertAction>
+                <Button type="button" size="sm" variant="outline" onClick={onRetry}>
+                  Try again
+                </Button>
+              </AlertAction>
+            )}
+          </Alert>
+        </div>
+      )}
       <div className="min-h-0 flex-1" aria-label="Conversation">
         {messages.length === 0 && !isSending && (
           <div className="p-4">
@@ -80,41 +89,16 @@ export function AssistantChat({
           <MessageScroller>
             <MessageScrollerViewport className="p-4">
               <MessageScrollerContent>
-                {messages.map((message) => {
-                  const activityRuns = researchRuns.filter(
-                    (run) => run.afterMessageId === message.id
-                  );
-                  const resultRuns = researchRuns.filter(
-                    (run) => run.resultsMessageId === message.id && run.result
-                  );
-
-                  return (
-                    <Fragment key={message.id}>
-                      <MessageScrollerItem
-                        messageId={message.id}
-                        scrollAnchor={message.role === 'user'}
-                      >
-                        <ChatMessageItem message={message} />
-                      </MessageScrollerItem>
-                      {activityRuns.map((run) => (
-                        <MessageScrollerItem key={run.id}>
-                          <ResearchActivity run={run} />
-                        </MessageScrollerItem>
-                      ))}
-                      {resultRuns.map((run) => {
-                        const result = run.result;
-                        if (!result) {
-                          return null;
-                        }
-                        return (
-                          <MessageScrollerItem key={`${run.id}-results`}>
-                            <ResearchResults result={result} />
-                          </MessageScrollerItem>
-                        );
-                      })}
-                    </Fragment>
-                  );
-                })}
+                {messages.map((message) => (
+                  <Fragment key={message.id}>
+                    <MessageScrollerItem
+                      messageId={message.id}
+                      scrollAnchor={message.role === 'user'}
+                    >
+                      <ChatMessageItem message={message} />
+                    </MessageScrollerItem>
+                  </Fragment>
+                ))}
                 {isSending && (
                   <MessageScrollerItem>
                     <Message align="start">
@@ -124,7 +108,7 @@ export function AssistantChat({
                       <MessageContent>
                         <Bubble variant="outline">
                           <BubbleContent className="text-muted-foreground text-sm">
-                            Assistant is preparing your response…
+                            Assistant is thinking…
                           </BubbleContent>
                         </Bubble>
                       </MessageContent>

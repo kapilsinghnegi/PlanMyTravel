@@ -1,5 +1,3 @@
-import type { ResearchRun } from './research';
-
 export type MessageRole = 'user' | 'assistant';
 
 export interface ChatMessage {
@@ -22,7 +20,7 @@ export interface TripProfileField<T> {
 export interface BudgetValue {
   amount: number;
   currency: string;
-  scope: 'per person' | 'total';
+  scope: 'per person' | 'total' | null;
 }
 
 export interface TripProfile {
@@ -40,13 +38,7 @@ export interface TripProfile {
 
 export type TripProfileFieldName = keyof TripProfile;
 
-export type CollectionStatus =
-  | 'collecting'
-  | 'confirming'
-  | 'confirmed'
-  | 'researching'
-  | 'research-completed'
-  | 'research-failed';
+export type CollectionStatus = 'collecting' | 'confirming' | 'confirmed';
 
 export interface TripQuestion {
   field: TripProfileFieldName;
@@ -54,16 +46,6 @@ export interface TripQuestion {
   question: string;
   quickReplies: string[];
   type: 'text' | 'choice' | 'number';
-}
-
-export interface ExtractionUpdate {
-  value: unknown;
-  status: FieldStatus;
-  source: FieldSource;
-}
-
-export interface ExtractionResult {
-  updates: Partial<Record<TripProfileFieldName, ExtractionUpdate>>;
 }
 
 export interface ResearchAttraction {
@@ -88,19 +70,6 @@ export interface ResearchSource {
   snippet: string;
 }
 
-export interface TripWorkspaceState {
-  messages: ChatMessage[];
-  profile: TripProfile;
-  collectionStatus: CollectionStatus;
-  currentQuestion: TripQuestion | null;
-  isSending: boolean;
-  editField: TripProfileFieldName | null;
-  skippedFields: Set<TripProfileFieldName>;
-  researchRuns: ResearchRun[];
-  researchResult: ResearchResult | null;
-  researchError: string | null;
-}
-
 export function emptyField<T>(value: T | null = null): TripProfileField<T> {
   return {
     value,
@@ -123,45 +92,9 @@ export function emptyProfile(): TripProfile {
     departureLocation: emptyField<string>(),
     travellers: emptyField<number>(),
     budget: emptyField<BudgetValue>(),
-    interests: emptyField<string[]>([]),
+    interests: emptyField<string[]>(),
     travelStyle: emptyField<string>(),
     accommodationPreference: emptyField<string>(),
-    specialRequirements: emptyField<string[]>([]),
+    specialRequirements: emptyField<string[]>(),
   };
-}
-
-export const CORE_FIELDS: TripProfileFieldName[] = [
-  'destination',
-  'duration',
-  'travelDates',
-  'travellers',
-];
-
-export const QUESTION_PRIORITY: TripProfileFieldName[] = [
-  'destination',
-  'duration',
-  'travelDates',
-  'travellers',
-  'budget',
-  'interests',
-  'departureLocation',
-  'travelStyle',
-  'accommodationPreference',
-  'specialRequirements',
-];
-
-export function fieldLabel(name: TripProfileFieldName): string {
-  const labels: Record<TripProfileFieldName, string> = {
-    destination: 'Destination',
-    duration: 'Duration',
-    travelDates: 'Travel dates',
-    departureLocation: 'Departure location',
-    travellers: 'Travellers',
-    budget: 'Budget',
-    interests: 'Interests',
-    travelStyle: 'Travel style',
-    accommodationPreference: 'Accommodation',
-    specialRequirements: 'Special requirements',
-  };
-  return labels[name];
 }

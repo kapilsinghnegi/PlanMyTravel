@@ -8,51 +8,50 @@ import { TripSidebar } from '@/features/trip-creation/components/trip-sidebar';
 import { AssistantChat } from '@/features/trip-creation/components/assistant-chat';
 import { TripContextPanel } from '@/features/trip-creation/components/trip-context-panel';
 import {
-  buildResearchErrorMessage,
-  buildResultsIntroMessage,
-  initialState as createInitialState,
-  isCoreComplete,
-  parseBudgetValue,
-  selectNextQuestion,
-} from '@/features/trip-creation/services/conversation-engine';
-import { processUserMessage } from '@/features/trip-creation/services/conversation-flow';
-import type { ResearchRequest } from '@/features/trip-creation/services/conversation-flow';
+  apiMessagesToChatMessages,
+  apiNextQuestionToQuestion,
+  apiRequirementsToProfile,
+  apiStatusToCollectionStatus,
+  profileUpdateToPatch,
+} from '@/features/trip-creation/services/trip-mapping';
 import {
-  applyResearchEvent,
-  buildInitialStages,
-  determineAffectedStages,
-  mergeResearchResults,
-  researchService,
-} from '@/features/trip-creation/services/research-service';
+  clearStoredTripId,
+  createTrip,
+  getStoredGuestSessionId,
+  getStoredTripId,
+  getTrip,
+  patchTripRequirements,
+  sendTripMessage,
+  storeGuestSessionId,
+  storeTripId,
+  TripApiError,
+  userFacingApiError,
+} from '@/features/trip-creation/services/trip-api';
+import { emptyProfile } from '@/features/trip-creation/types';
 import type {
-  BudgetValue,
+  ApiCreateTripResponse,
+  ApiTripState,
   ChatMessage,
   CollectionStatus,
-  ResearchResult,
   TripProfile,
   TripProfileFieldName,
-  TripWorkspaceState,
+  TripQuestion,
 } from '@/features/trip-creation/types';
-import { fieldLabel } from '@/features/trip-creation/types';
-import type {
-  ResearchRun,
-  ResearchStage,
-} from '@/features/trip-creation/types/research';
-import { RESEARCH_STAGES } from '@/features/trip-creation/types/research';
 import { cn } from '@/lib/utils';
 
-const MOCK_RESPONSE_DELAY_MS = 900;
 const INITIAL_PROMPT_STORAGE_KEY = 'planmytravel:initial-prompt';
-const WORKSPACE_STORAGE_KEY = 'planmytravel:v2:workspace';
 
-const COLLECTION_STATUSES: CollectionStatus[] = [
-  'collecting',
-  'confirming',
-  'confirmed',
-  'researching',
-  'research-completed',
-  'research-failed',
-];
+interface WorkspaceState {
+  tripId: string | null;
+  guestSessionId: string | null;
+  messages: ChatMessage[];
+  profile: TripProfile;
+  collectionStatus: CollectionStatus;
+  currentQuestion: TripQuestion | null;
+  isSending: boolean;
+  editField: TripProfileFieldName | null;
+  error: string | null;
+}
 
 function ThemeToggle() {
   const { theme, setTheme } = useTheme();
@@ -69,214 +68,63 @@ function ThemeToggle() {
   );
 }
 
-function makeMessage(role: ChatMessage['role'], content: string): ChatMessage {
+function makeMessage(
+  role: ChatMessage['role'],
+  content: string,
+  id = crypto.randomUUID()
+): ChatMessage {
   return {
-    id: crypto.randomUUID(),
+    id,
     role,
     content,
     createdAt: new Date(),
   };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function reviveDate(value: unknown): Date {
-  const date = value instanceof Date ? value : new Date(String(value));
-  return Number.isNaN(date.getTime()) ? new Date() : date;
-}
-
-function reviveProfile(profile: TripProfile): TripProfile {
-  const entries = Object.entries(profile).map(([name, field]) => [
-    name,
-    { ...field, updatedAt: reviveDate(field.updatedAt) },
-  ]);
-  return Object.fromEntries(entries) as TripProfile;
-}
-
-function reviveStage(stage: ResearchStage): ResearchStage {
+function stateFromTripState(
+  data: ApiTripState,
+  guestSessionId: string
+): WorkspaceState {
   return {
-    ...stage,
-    startedAt: stage.startedAt ? reviveDate(stage.startedAt) : null,
-    completedAt: stage.completedAt ? reviveDate(stage.completedAt) : null,
-    tools: stage.tools.map((tool) => ({
-      ...tool,
-      startedAt: reviveDate(tool.startedAt),
-      completedAt: tool.completedAt ? reviveDate(tool.completedAt) : null,
-    })),
+    tripId: data.trip.id,
+    guestSessionId,
+    messages: apiMessagesToChatMessages(data.messages),
+    profile: apiRequirementsToProfile(data.trip.requirements, data.trip.status),
+    collectionStatus: apiStatusToCollectionStatus(data.trip.status),
+    currentQuestion: apiNextQuestionToQuestion(data.next_question),
+    isSending: false,
+    editField: null,
+    error: null,
   };
 }
 
-function reviveRun(run: ResearchRun): ResearchRun {
+function stateFromCreate(data: ApiCreateTripResponse): WorkspaceState {
+  return stateFromTripState(
+    {
+      trip: data.trip,
+      messages: data.messages,
+      next_question: data.next_question,
+    },
+    data.trip.guest_session_id
+  );
+}
+
+function initialState(): WorkspaceState {
   return {
-    ...run,
-    startedAt: reviveDate(run.startedAt),
-    completedAt: run.completedAt ? reviveDate(run.completedAt) : null,
-    stages: run.stages.map(reviveStage),
+    tripId: null,
+    guestSessionId: null,
+    messages: [],
+    profile: emptyProfile(),
+    collectionStatus: 'collecting',
+    currentQuestion: null,
+    isSending: true,
+    editField: null,
+    error: null,
   };
 }
 
-interface StoredWorkspace {
-  version: number;
-  messages: ChatMessage[];
-  profile: TripProfile;
-  collectionStatus: CollectionStatus;
-  researchRuns: ResearchRun[];
-  researchResult: ResearchResult | null;
-}
-
-function loadWorkspace(): TripWorkspaceState | null {
-  if (typeof sessionStorage === 'undefined') {
-    return null;
-  }
-
-  try {
-    const raw = sessionStorage.getItem(WORKSPACE_STORAGE_KEY);
-    if (!raw) {
-      return null;
-    }
-    const parsed: unknown = JSON.parse(raw);
-    if (!isRecord(parsed) || parsed.version !== 2) {
-      return null;
-    }
-    if (
-      !Array.isArray(parsed.messages) ||
-      !isRecord(parsed.profile) ||
-      !Array.isArray(parsed.researchRuns) ||
-      typeof parsed.collectionStatus !== 'string'
-    ) {
-      return null;
-    }
-
-    const stored = parsed as unknown as StoredWorkspace;
-    const status = COLLECTION_STATUSES.includes(stored.collectionStatus)
-      ? stored.collectionStatus
-      : 'collecting';
-    const runs = stored.researchRuns.map(reviveRun);
-    const messages = stored.messages.map((message) => ({
-      ...message,
-      createdAt: reviveDate(message.createdAt),
-    }));
-
-    // Research cannot resume after a reload. Surface the interruption instead
-    // of silently re-running or showing a stuck activity.
-    if (status === 'researching' || status === 'confirmed') {
-      const interrupted = runs.map((run) =>
-        run.status === 'running' || run.status === 'pending'
-          ? { ...run, status: 'failed' as const, error: 'Interrupted', completedAt: new Date() }
-          : run
-      );
-      return {
-        messages: [
-          ...messages,
-          makeMessage('assistant', buildResearchErrorMessage()),
-        ],
-        profile: reviveProfile(stored.profile),
-        collectionStatus: 'research-failed',
-        currentQuestion: null,
-        isSending: false,
-        editField: null,
-        skippedFields: new Set(),
-        researchRuns: interrupted,
-        researchResult: stored.researchResult ?? null,
-        researchError: 'Interrupted',
-      };
-    }
-
-    return {
-      messages,
-      profile: reviveProfile(stored.profile),
-      collectionStatus: status,
-      currentQuestion:
-        status === 'collecting'
-          ? selectNextQuestion(reviveProfile(stored.profile), new Set())
-          : null,
-      isSending: false,
-      editField: null,
-      skippedFields: new Set(),
-      researchRuns: runs,
-      researchResult: stored.researchResult ?? null,
-      researchError: null,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function saveWorkspace(state: TripWorkspaceState) {
-  if (typeof sessionStorage === 'undefined') {
-    return;
-  }
-  try {
-    sessionStorage.setItem(
-      WORKSPACE_STORAGE_KEY,
-      JSON.stringify({
-        version: 2,
-        messages: state.messages,
-        profile: state.profile,
-        collectionStatus: state.collectionStatus,
-        researchRuns: state.researchRuns,
-        researchResult: state.researchResult,
-      })
-    );
-  } catch {
-    // Session storage is best-effort for guest sessions.
-  }
-}
-
-function latestCompletedResult(runs: ResearchRun[]): ResearchResult | null {
-  for (let index = runs.length - 1; index >= 0; index -= 1) {
-    const run = runs[index];
-    if (run.status === 'completed' && run.result) {
-      return run.result;
-    }
-  }
-  return null;
-}
-
-function normalizeFieldValue(
-  name: TripProfileFieldName,
-  value: unknown,
-  profile: TripProfile
-): unknown {
-  if (name === 'travellers') {
-    const count =
-      typeof value === 'number' ? value : parseInt(String(value), 10);
-    return Number.isFinite(count) && count > 0 ? count : undefined;
-  }
-
-  if (name === 'budget') {
-    if (isRecord(value)) {
-      return value as unknown as BudgetValue;
-    }
-    return parseBudgetValue(String(value), profile.budget.value) ?? undefined;
-  }
-
-  if (name === 'interests' || name === 'specialRequirements') {
-    if (Array.isArray(value)) {
-      return value.filter((item): item is string => typeof item === 'string');
-    }
-    return String(value)
-      .split(',')
-      .map((item) => item.trim())
-      .filter(Boolean);
-  }
-
-  return typeof value === 'string' ? value.trim() : value;
-}
-
-function buildInitialWorkspace(): TripWorkspaceState {
-  const storedPrompt =
-    typeof sessionStorage !== 'undefined'
-      ? sessionStorage.getItem(INITIAL_PROMPT_STORAGE_KEY)
-      : null;
-
-  if (storedPrompt) {
-    return createInitialState(storedPrompt);
-  }
-
-  return loadWorkspace() ?? createInitialState(null);
+function failureMessage(error: unknown): string {
+  return userFacingApiError(error);
 }
 
 export default function TripNewPage() {
@@ -284,320 +132,206 @@ export default function TripNewPage() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [contextPanelOpen, setContextPanelOpen] = useState(false);
   const [inputValue, setInputValue] = useState('');
-  const [state, setState] = useState<TripWorkspaceState>(buildInitialWorkspace);
+  const [state, setState] = useState<WorkspaceState>(initialState);
   const stateRef = useRef(state);
-  const processedTurnsRef = useRef<Set<string>>(new Set());
-  const activeRunIdRef = useRef<string | null>(null);
-  const responseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const initStartedRef = useRef(false);
 
   const {
     messages,
     profile,
     collectionStatus,
     currentQuestion,
-    researchRuns,
     editField,
     isSending,
+    error,
   } = state;
 
-  const commit = useCallback((next: TripWorkspaceState) => {
+  const commit = useCallback((next: WorkspaceState) => {
     stateRef.current = next;
     setState(next);
   }, []);
 
-  const startResearch = useCallback(
-    (request: ResearchRequest, anchorMessageId: string) => {
-      const current = stateRef.current;
-      const alreadyRunning = current.researchRuns.some(
-        (run) => run.status === 'running' || run.status === 'pending'
+  const initialize = useCallback(async () => {
+    const initialPrompt =
+      typeof sessionStorage !== 'undefined'
+        ? sessionStorage.getItem(INITIAL_PROMPT_STORAGE_KEY)
+        : null;
+
+    const storedGuestSessionId = getStoredGuestSessionId();
+    const storedTripId = getStoredTripId();
+
+    if (!initialPrompt && storedTripId && storedGuestSessionId) {
+      try {
+        const data = await getTrip(storedTripId, storedGuestSessionId);
+        commit(stateFromTripState(data, storedGuestSessionId));
+        return;
+      } catch (error) {
+        if (
+          error instanceof TripApiError &&
+          (error.status === 404 || error.status === 410)
+        ) {
+          clearStoredTripId();
+        } else {
+          throw error;
+        }
+      }
+    }
+
+    const created = await createTrip(storedGuestSessionId);
+    const guestSessionId = created.trip.guest_session_id;
+    storeGuestSessionId(guestSessionId);
+    storeTripId(created.trip.id);
+    if (initialPrompt && typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(INITIAL_PROMPT_STORAGE_KEY);
+    }
+
+    if (!initialPrompt) {
+      commit(stateFromCreate(created));
+      return;
+    }
+
+    const clientMessageId = crypto.randomUUID();
+    const optimisticMessage = makeMessage(
+      'user',
+      initialPrompt,
+      `local-${clientMessageId}`
+    );
+    commit({
+      ...stateFromCreate(created),
+      messages: [optimisticMessage],
+      isSending: true,
+    });
+
+    try {
+      const data = await sendTripMessage(
+        created.trip.id,
+        guestSessionId,
+        initialPrompt,
+        clientMessageId
       );
-      if (alreadyRunning || activeRunIdRef.current) {
+      commit(stateFromTripState(data, guestSessionId));
+    } catch (error) {
+      commit({
+        ...stateFromCreate(created),
+        messages: [optimisticMessage],
+        isSending: false,
+        error: failureMessage(error),
+      });
+    }
+  }, [commit]);
+
+  const runInitialization = useCallback(() => {
+    initStartedRef.current = true;
+    void initialize().catch((error: unknown) => {
+      commit({
+        ...stateRef.current,
+        isSending: false,
+        error: failureMessage(error),
+      });
+    });
+  }, [commit, initialize]);
+
+  useEffect(() => {
+    if (initStartedRef.current) {
+      return;
+    }
+    runInitialization();
+  }, [runInitialization]);
+
+  const handleRetry = useCallback(() => {
+    if (stateRef.current.isSending) {
+      return;
+    }
+    initStartedRef.current = false;
+    commit({ ...initialState(), isSending: true });
+    runInitialization();
+  }, [commit, runInitialization]);
+
+  const handleSend = useCallback(
+    async (content: string) => {
+      const trimmed = content.trim();
+      const current = stateRef.current;
+      if (
+        !trimmed ||
+        current.isSending ||
+        !current.tripId ||
+        !current.guestSessionId
+      ) {
         return;
       }
 
-      const runId = crypto.randomUUID();
-      const previousResult =
-        latestCompletedResult(current.researchRuns) ?? current.researchResult;
-      const run: ResearchRun = {
-        id: runId,
-        status: 'running',
-        scope: request.stages,
-        stages: buildInitialStages(),
-        afterMessageId: anchorMessageId,
-        resultsMessageId: null,
-        result: null,
-        error: null,
-        startedAt: new Date(),
-        completedAt: null,
-      };
-
-      activeRunIdRef.current = runId;
+      const clientMessageId = crypto.randomUUID();
+      const optimisticMessage = makeMessage(
+        'user',
+        trimmed,
+        `local-${clientMessageId}`
+      );
       commit({
         ...current,
-        collectionStatus: 'researching',
-        currentQuestion: null,
-        researchRuns: [...current.researchRuns, run],
-        researchError: null,
+        messages: [...current.messages, optimisticMessage],
+        isSending: true,
+        error: null,
       });
 
-      void researchService
-        .startResearch(current.profile, {
-          stages: request.stages,
-          onEvent: (event) => {
-            if (activeRunIdRef.current !== runId) {
-              return;
-            }
-            const latest = stateRef.current;
-            commit({
-              ...latest,
-              researchRuns: latest.researchRuns.map((item) =>
-                item.id === runId ? applyResearchEvent(item, event) : item
-              ),
-            });
-          },
-        })
-        .then(({ state: researchState, error }) => {
-          if (activeRunIdRef.current !== runId) {
-            return;
-          }
-          activeRunIdRef.current = null;
-
-          if (error) {
-            const failureMessage = makeMessage(
-              'assistant',
-              buildResearchErrorMessage()
-            );
-            const latest = stateRef.current;
-            commit({
-              ...latest,
-              messages: [...latest.messages, failureMessage],
-              collectionStatus: 'research-failed',
-              currentQuestion: null,
-              researchRuns: latest.researchRuns.map((item) =>
-                item.id === runId
-                  ? {
-                      ...item,
-                      status: 'failed' as const,
-                      stages: researchState.stages,
-                      error,
-                      completedAt: new Date(),
-                    }
-                  : item
-              ),
-              researchError: error,
-            });
-            return;
-          }
-
-          const freshResult = researchService.getResearchResults(
-            researchState,
-            current.profile
-          );
-          const mergedResult =
-            previousResult && request.scope === 'partial'
-              ? mergeResearchResults(
-                  previousResult,
-                  freshResult,
-                  request.stages
-                )
-              : freshResult;
-
-          const introMessage = makeMessage(
-            'assistant',
-            buildResultsIntroMessage(current.profile, request.scope)
-          );
-          const latest = stateRef.current;
-
-          commit({
-            ...latest,
-            messages: [...latest.messages, introMessage],
-            collectionStatus: 'research-completed',
-            currentQuestion: null,
-            researchRuns: latest.researchRuns.map((item) =>
-              item.id === runId
-                ? {
-                    ...item,
-                    status: 'completed' as const,
-                    stages: researchState.stages,
-                    result: mergedResult,
-                    resultsMessageId: introMessage.id,
-                    completedAt: new Date(),
-                    error: null,
-                  }
-                : item
-            ),
-            researchResult: mergedResult,
-            researchError: null,
-          });
+      try {
+        const data = await sendTripMessage(
+          current.tripId,
+          current.guestSessionId,
+          trimmed,
+          clientMessageId
+        );
+        commit(stateFromTripState(data, current.guestSessionId));
+      } catch (error) {
+        commit({
+          ...stateRef.current,
+          isSending: false,
+          error: failureMessage(error),
         });
+      }
     },
     [commit]
   );
 
-  const runTurn = useCallback(
-    (userMessage: ChatMessage) => {
-      if (processedTurnsRef.current.has(userMessage.id)) {
-        return;
-      }
-      processedTurnsRef.current.add(userMessage.id);
-
-      const current = stateRef.current;
-      const outcome = processUserMessage(
-        {
-          profile: current.profile,
-          collectionStatus: current.collectionStatus,
-          currentQuestion: current.currentQuestion,
-          skippedFields: current.skippedFields,
-          hasAssistantReply: current.messages.some(
-            (message) => message.role === 'assistant'
-          ),
-          lastResearchScope: current.researchRuns.at(-1)?.scope,
-        },
-        userMessage.content
-      );
-
-      const reply = makeMessage('assistant', outcome.reply);
-      commit({
-        ...current,
-        messages: [...current.messages, reply],
-        profile: outcome.profile,
-        collectionStatus: outcome.collectionStatus,
-        currentQuestion: outcome.currentQuestion,
-        isSending: false,
-      });
-
-      if (outcome.research) {
-        startResearch(outcome.research, reply.id);
-      }
-    },
-    [commit, startResearch]
-  );
-
-  // Reply to the opening prompt (or to a restored unanswered message) once.
-  useEffect(() => {
-    const last = messages[messages.length - 1];
-
-    if (last?.role !== 'user' || isSending) {
-      return;
-    }
-    if (processedTurnsRef.current.has(last.id)) {
-      return;
-    }
-
-    const timer = setTimeout(() => runTurn(last), MOCK_RESPONSE_DELAY_MS);
-    return () => clearTimeout(timer);
-  }, [messages, isSending, runTurn]);
-
-  // The landing-page prompt is consumed on mount so a refresh restores instead
-  // of restarting the conversation.
-  useEffect(() => {
-    sessionStorage.removeItem(INITIAL_PROMPT_STORAGE_KEY);
-    return () => {
-      if (responseTimerRef.current) {
-        clearTimeout(responseTimerRef.current);
-        responseTimerRef.current = null;
-      }
-      researchService.abort();
-    };
-  }, []);
-
-  useEffect(() => {
-    saveWorkspace(state);
-  }, [state]);
-
-  const handleSend = useCallback(
-    (content: string) => {
-      const trimmed = content.trim();
-      const current = stateRef.current;
-      if (!trimmed || current.isSending) {
-        return;
-      }
-
-      const userMessage = makeMessage('user', trimmed);
-      commit({
-        ...current,
-        messages: [...current.messages, userMessage],
-        isSending: true,
-      });
-
-      if (responseTimerRef.current) {
-        clearTimeout(responseTimerRef.current);
-      }
-      responseTimerRef.current = setTimeout(() => {
-        responseTimerRef.current = null;
-        runTurn(userMessage);
-      }, MOCK_RESPONSE_DELAY_MS);
-    },
-    [commit, runTurn]
-  );
-
   const handleUpdateField = useCallback(
-    (name: TripProfileFieldName, value: unknown) => {
+    async (name: TripProfileFieldName, value: unknown) => {
       const current = stateRef.current;
-      const typedValue = normalizeFieldValue(name, value, current.profile);
-      if (typedValue === undefined) {
+      if (!current.tripId || !current.guestSessionId || current.isSending) {
         return;
       }
 
-      const nextProfile: TripProfile = {
-        ...current.profile,
-        [name]: {
-          value: typedValue,
-          status: 'known',
-          source: 'user',
-          updatedAt: new Date(),
-        },
-      } as TripProfile;
-
-      const affected = determineAffectedStages(current.profile, nextProfile);
-      const complete = isCoreComplete(nextProfile);
-      const nextStatus: CollectionStatus =
-        current.collectionStatus === 'researching'
-          ? 'researching'
-          : current.collectionStatus === 'research-completed'
-            ? 'research-completed'
-            : complete
-              ? 'confirming'
-              : 'collecting';
-      const nextQuestion =
-        nextStatus === 'collecting'
-          ? selectNextQuestion(nextProfile, current.skippedFields)
-          : null;
+      const update = profileUpdateToPatch(name, value);
+      if (update.error || !update.patch) {
+        commit({
+          ...current,
+          editField: null,
+          error: update.error ?? 'That value could not be saved.',
+        });
+        return;
+      }
 
       commit({
         ...current,
-        profile: nextProfile,
-        collectionStatus: nextStatus,
-        currentQuestion: nextQuestion,
         editField: null,
+        isSending: true,
+        error: null,
       });
 
-      if (
-        current.collectionStatus === 'research-completed' &&
-        affected.length > 0
-      ) {
-        const note = makeMessage(
-          'assistant',
-          `I've updated ${fieldLabel(name).toLowerCase()}. I'll refresh the research affected by that change now.`
+      try {
+        const data = await patchTripRequirements(
+          current.tripId,
+          current.guestSessionId,
+          update.patch
         );
-        const latest = stateRef.current;
+        commit(stateFromTripState(data, current.guestSessionId));
+      } catch (error) {
         commit({
-          ...latest,
-          messages: [...latest.messages, note],
-          collectionStatus: 'researching',
-          currentQuestion: null,
+          ...stateRef.current,
+          isSending: false,
+          error: failureMessage(error),
         });
-        startResearch(
-          {
-            scope:
-              affected.length === RESEARCH_STAGES.length ? 'full' : 'partial',
-            stages: affected,
-          },
-          note.id
-        );
       }
     },
-    [commit, startResearch]
+    [commit]
   );
 
   return (
@@ -687,7 +421,6 @@ export default function TripNewPage() {
 
           <AssistantChat
             messages={messages}
-            researchRuns={researchRuns}
             isSending={isSending}
             inputValue={inputValue}
             onInputChange={setInputValue}
@@ -697,6 +430,8 @@ export default function TripNewPage() {
               setInputValue(value);
             }}
             collectionStatus={collectionStatus}
+            error={error}
+            onRetry={state.tripId ? undefined : handleRetry}
           />
         </main>
       </div>

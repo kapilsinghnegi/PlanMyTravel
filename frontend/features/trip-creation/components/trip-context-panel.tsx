@@ -13,7 +13,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Separator } from '@/components/ui/separator';
 import { Textarea } from '@/components/ui/textarea';
-import { formatBudget } from '@/features/trip-creation/services/conversation-engine';
+import { formatBudget } from '@/features/trip-creation/services/trip-mapping';
 
 import {
   MapPin,
@@ -76,7 +76,7 @@ function formatValue(
     case 'interests':
     case 'specialRequirements': {
       const arr = value as string[];
-      return arr.length > 0 ? arr.join(', ') : 'Not specified yet';
+      return arr.length > 0 ? arr.join(', ') : 'None';
     }
     default:
       return String(value);
@@ -130,20 +130,12 @@ export function TripContextPanel({
     const raw = editValues[name] ?? '';
     const trimmed = raw.trim();
     if (!trimmed) {
+      onUpdate(name, null);
       setEditField(null);
+      setEditValues({});
       return;
     }
-    let value: unknown = trimmed;
-    if (name === 'travellers') {
-      const n = parseInt(trimmed, 10);
-      if (!Number.isNaN(n)) {
-        value = n;
-      } else {
-        setEditField(null);
-        return;
-      }
-    }
-    onUpdate(name, value);
+    onUpdate(name, trimmed);
     setEditField(null);
     setEditValues({});
   }
@@ -299,7 +291,7 @@ export function TripContextPanel({
 
       <div className="border-border shrink-0 border-t p-4.5">
         <p className="text-muted-foreground text-xs">
-          Guest session — conversation is not permanently saved.
+          Guest session — your trip is saved for this browser session.
         </p>
       </div>
     </section>

@@ -1,0 +1,50 @@
+import enum
+import uuid
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
+
+from sqlalchemy import DateTime, Index, Uuid
+from sqlalchemy import Enum as SAEnum
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from planmytravel.db.base import Base, JSONType, TimestampMixin
+
+if TYPE_CHECKING:
+    from planmytravel.models.conversation import Conversation
+
+
+class TripStatus(enum.StrEnum):
+    COLLECTING = "collecting"
+    AWAITING_CONFIRMATION = "awaiting_confirmation"
+    COLLECTING_OPTIONAL = "collecting_optional"
+    CONFIRMED = "confirmed"
+    READY_FOR_RESEARCH = "ready_for_research"
+
+
+class Trip(TimestampMixin, Base):
+    __tablename__ = "trips"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    guest_session_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
+    status: Mapped[TripStatus] = mapped_column(
+        SAEnum(
+            TripStatus,
+            name="trip_status",
+            native_enum=False,
+            length=32,
+            values_callable=lambda members: [member.value for member in members],
+        ),
+        nullable=False,
+        default=TripStatus.COLLECTING,
+    )
+    requirements: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    conversation: Mapped["Conversation"] = relationship(
+        back_populates="trip",
+        cascade="all, delete-orphan",
+        uselist=False,
+        lazy="selectin",
+    )
+
+    __table_args__ = (Index("ix_trips_guest_session_created", "guest_session_id", "created_at"),)
