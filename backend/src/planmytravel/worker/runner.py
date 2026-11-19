@@ -1,0 +1,436 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import random
+import signal
+import socket
+import uuid
+from contextlib import suppress
+from datetime import UTC, datetime
+
+from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from planmytravel.ai.llm.errors import LLMProviderFailure
+from planmytravel.ai.research.engine import build_incomplete_research
+from planmytravel.ai.research.sources import sources_from_evidence
+from planmytravel.ai.research.web.types import WebResearchFailure
+from planmytravel.core.config import Settings
+from planmytravel.models.message import MessageRole
+from planmytravel.models.research import ResearchJob, ResearchJobStatus
+from planmytravel.models.trip import Trip
+from planmytravel.repositories.conversations import ConversationRepository
+from planmytravel.repositories.messages import MessageRepository
+from planmytravel.repositories.research import (
+    ResearchEvidenceRepository,
+    ResearchJobRepository,
+    ResearchResultRepository,
+)
+from planmytravel.schemas.requirements import TripRequirements
+from planmytravel.schemas.research import ResearchContent, SynthesisStatus
+from planmytravel.services.research_execution import ResearchExecutor
+
+logger = logging.getLogger(__name__)
+
+MAX_ERROR_LENGTH = 2000
+
+
+def _completion_message(content: ResearchContent) -> str:
+    if content.synthesis_status is SynthesisStatus.INCOMPLETE:
+        return (
+            f"I gathered sources for {content.destination}, but I couldn't put together the "
+            "full personalized summary this time. The sources are saved, so you can review "
+            "them now or try the research again for a complete guide."
+        )
+    return (
+        f"Your research for {content.destination} is ready. "
+        "I've added destination insights, attraction and local experience ideas, transport and "
+        "stay guidance, practical information and a budget estimate to your trip."
+    )
+
+
+class LeaseLostError(Exception):
+    """Raised when another worker or the reaper took ownership of a job."""
+
+
+class ResearchWorker:
+    """Polls the durable queue and executes research outside request handlers."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        session_factory: async_sessionmaker[AsyncSession],
+        executor: ResearchExecutor,
+        worker_id: str | None = None,
+    ) -> None:
+        self.settings = settings
+        self.session_factory = session_factory
+        self.executor = executor
+        self.worker_id = worker_id or self._default_worker_id()
+        self._stop = asyncio.Event()
+
+    @staticmethod
+    def _default_worker_id() -> str:
+        return f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+
+    async def run(self, *, stop: asyncio.Event | None = None) -> None:
+        if stop is not None:
+            self._stop = stop
+        else:
+            self._install_signal_handlers()
+
+        logger.info(
+            "Research worker %s started (max concurrency %s)",
+            self.worker_id,
+            self.settings.research_max_concurrent_jobs,
+        )
+        pending: set[asyncio.Task[None]] = set()
+        stop_task = asyncio.create_task(self._stop.wait())
+        try:
+            while not self._stop.is_set():
+                await self._reap_exhausted()
+                while len(pending) < self.settings.research_max_concurrent_jobs:
+                    job = await self._claim()
+                    if job is None:
+                        break
+                    task = asyncio.create_task(self._process(job))
+                    pending.add(task)
+                    task.add_done_callback(pending.discard)
+
+                if not pending:
+                    await asyncio.wait({stop_task}, timeout=self.settings.research_poll_interval)
+                else:
+                    done, _ = await asyncio.wait(
+                        {*pending, stop_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if stop_task in done:
+                        break
+
+            if pending:
+                logger.info("Waiting for %s in-flight research job(s)", len(pending))
+                await asyncio.gather(*pending, return_exceptions=True)
+        finally:
+            stop_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await stop_task
+            logger.info("Research worker %s stopped", self.worker_id)
+
+    async def run_once(self) -> bool:
+        await self._reap_exhausted()
+        job = await self._claim()
+        if job is None:
+            return False
+        await self._process(job)
+        return True
+
+    async def _reap_exhausted(self) -> None:
+        async with self.session_factory() as session:
+            jobs = ResearchJobRepository(session)
+            reaped = await jobs.reap_exhausted()
+            await session.commit()
+        if reaped:
+            logger.info("Marked %s exhausted research job(s) as failed", reaped)
+
+    async def _claim(self) -> ResearchJob | None:
+        async with self.session_factory() as session:
+            jobs = ResearchJobRepository(session)
+            job = await jobs.claim_next(
+                worker_id=self.worker_id,
+                lease_seconds=self.settings.research_lease_seconds,
+            )
+            await session.commit()
+        if job is not None:
+            logger.info(
+                "Claimed research job %s for trip %s (attempt %s/%s)",
+                job.id,
+                job.trip_id,
+                job.attempts,
+                job.max_attempts,
+            )
+        return job
+
+    async def _process(self, job: ResearchJob) -> None:
+        work = asyncio.create_task(self._execute(job))
+        renew = asyncio.create_task(self._renew_lease_loop(job.id))
+        try:
+            done, _ = await asyncio.wait({work, renew}, return_when=asyncio.FIRST_COMPLETED)
+            if work in done:
+                error = work.exception()
+                if error is None:
+                    await self._complete(job.id, work.result())
+                else:
+                    await self._handle_failure(job.id, error)
+            else:
+                # The lease was lost, the job was reaped, or shutdown was requested.
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+                await self._release(job.id)
+        finally:
+            renew.cancel()
+            await asyncio.gather(renew, return_exceptions=True)
+            if not work.done():
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+
+    async def _execute(self, job: ResearchJob) -> ResearchContent:
+        requirements = await self._load_requirements(job.id)
+        try:
+            return await asyncio.wait_for(
+                self.executor.run(job.id, requirements),
+                timeout=self.settings.research_job_timeout_seconds,
+            )
+        except TimeoutError as exc:
+            raise ResearchJobTimeoutError("Research timed out") from exc
+
+    async def _load_requirements(self, job_id: uuid.UUID) -> TripRequirements:
+        async with self.session_factory() as session:
+            job = await session.get(ResearchJob, job_id)
+            if job is None:
+                raise LeaseLostError("Research job no longer exists")
+            trip = await session.get(Trip, job.trip_id)
+            if trip is None:
+                raise LeaseLostError("Trip no longer exists")
+            return TripRequirements.model_validate(trip.requirements or {})
+
+    async def _renew_lease_loop(self, job_id: uuid.UUID) -> None:
+        interval = max(self.settings.research_lease_seconds / 3, 1.0)
+        while True:
+            await asyncio.sleep(interval)
+            if self._stop.is_set():
+                return
+            async with self.session_factory() as session:
+                jobs = ResearchJobRepository(session)
+                renewed = await jobs.renew_lease(
+                    job_id=job_id,
+                    worker_id=self.worker_id,
+                    lease_seconds=self.settings.research_lease_seconds,
+                )
+                await session.commit()
+            if not renewed:
+                logger.warning("Research worker %s lost its lease", self.worker_id)
+                return
+
+    async def _complete(self, job_id: uuid.UUID, content: ResearchContent) -> None:
+        async with self.session_factory() as session:
+            jobs = ResearchJobRepository(session)
+            results = ResearchResultRepository(session)
+            job = await jobs.get_for_update(job_id)
+            if not self._owns(job):
+                await session.rollback()
+                logger.warning("Research job %s is no longer owned by this worker", job_id)
+                return
+
+            assert job is not None
+            existing = await results.get_for_job(job_id)
+            if existing is None:
+                payload = content.model_dump(mode="json")
+                sources = payload.pop("sources", [])
+                await results.add(
+                    job_id=job_id,
+                    trip_id=job.trip_id,
+                    result=payload,
+                    sources=sources,
+                    schema_version=content.schema_version,
+                )
+            await jobs.mark_completed(job=job)
+            message = _completion_message(content)
+            await self._add_message(
+                session,
+                trip_id=job.trip_id,
+                content=message,
+            )
+            await session.commit()
+        logger.info("Completed research job %s", job_id)
+
+    async def _handle_failure(self, job_id: uuid.UUID, error: BaseException) -> None:
+        safe_error = self._safe_error(error)
+        logger.warning("Research job %s failed: %s", job_id, safe_error)
+
+        async with self.session_factory() as session:
+            jobs = ResearchJobRepository(session)
+            job = await jobs.get_for_update(job_id)
+            if not self._owns(job):
+                await session.rollback()
+                logger.warning("Research job %s is no longer owned by this worker", job_id)
+                return
+
+            assert job is not None
+            status, delay, refund = self._retry_plan(job, error)
+            if status is None or (not refund and job.attempts >= job.max_attempts):
+                # If evidence was gathered but synthesis failed, complete with source-only research
+                evidence_repo = ResearchEvidenceRepository(session)
+                evidence = await evidence_repo.list_for_job(job_id)
+                if evidence:
+                    try:
+                        requirements = await self._load_requirements(job_id)
+                        sources = sources_from_evidence(
+                            evidence,
+                            max_sources=self.settings.research_max_sources,
+                            default_retrieved_at=datetime.now(UTC),
+                        )
+                        if sources:
+                            logger.warning(
+                                "Job %s exhausted retries; completing with source-only research",
+                                job_id,
+                            )
+                            content = build_incomplete_research(
+                                sources,
+                                requirements,
+                                reason=(
+                                    "The personalized summary could not be completed after several "
+                                    "attempts. The retrieved sources are saved and shown below."
+                                ),
+                            )
+                            existing = await ResearchResultRepository(session).get_for_job(job_id)
+                            if existing is None:
+                                payload = content.model_dump(mode="json")
+                                result_sources = payload.pop("sources", [])
+                                await ResearchResultRepository(session).add(
+                                    job_id=job_id,
+                                    trip_id=job.trip_id,
+                                    result=payload,
+                                    sources=result_sources,
+                                    schema_version=content.schema_version,
+                                )
+                            await jobs.mark_completed(job=job)
+                            message = _completion_message(content)
+                            await self._add_message(
+                                session,
+                                trip_id=job.trip_id,
+                                content=message,
+                            )
+                            await session.commit()
+                            logger.info("Completed job %s with incomplete research", job_id)
+                            return
+                    except Exception as fallback_exc:
+                        logger.error(
+                            "Failed to salvage research evidence for job %s: %s",
+                            job_id,
+                            fallback_exc,
+                        )
+
+                await jobs.mark_failed(job=job, error=safe_error)
+                destination = await self._destination(session, job.trip_id)
+                await self._add_message(
+                    session,
+                    trip_id=job.trip_id,
+                    content=(
+                        f"I wasn't able to finish researching {destination} this time. "
+                        "Your trip details are saved, so you can try starting the research again."
+                    ),
+                )
+                logger.warning("Research job %s exhausted its attempts", job_id)
+            else:
+                await jobs.schedule_retry(
+                    job=job,
+                    error=safe_error,
+                    backoff_seconds=delay,
+                    status=status,
+                    refund_attempt=refund,
+                )
+                logger.info("Research job %s scheduled as %s in %.1fs", job_id, status.value, delay)
+            await session.commit()
+
+    def _retry_plan(
+        self, job: ResearchJob, error: BaseException
+    ) -> tuple[ResearchJobStatus | None, float, bool]:
+        """Decide whether to retry, rate-limit wait, or fail.
+
+        Daily quotas and temporary throttles are refunded so a provider outage
+        cannot burn the job's attempt budget. Other failures use bounded
+        exponential backoff with jitter.
+        """
+        if isinstance(error, LLMProviderFailure) and error.is_rate_limit:
+            if error.daily_quota:
+                wait = error.retry_after or self.settings.research_daily_quota_max_wait_seconds
+                wait = min(wait, self.settings.research_daily_quota_max_wait_seconds)
+            else:
+                wait = error.retry_after or self._backoff(job)
+                wait = min(wait, self.settings.research_rate_limit_max_wait_seconds)
+            return ResearchJobStatus.RATE_LIMITED, max(wait, 1.0), True
+
+        if isinstance(error, WebResearchFailure) and error.is_rate_limit:
+            if error.is_quota:
+                wait = error.retry_after or self.settings.research_daily_quota_max_wait_seconds
+                wait = min(wait, self.settings.research_daily_quota_max_wait_seconds)
+            else:
+                wait = error.retry_after or self._backoff(job)
+                wait = min(wait, self.settings.research_rate_limit_max_wait_seconds)
+            return ResearchJobStatus.RATE_LIMITED, max(wait, 1.0), True
+
+        return ResearchJobStatus.RETRY_SCHEDULED, self._backoff(job), False
+
+    def _backoff(self, job: ResearchJob) -> float:
+        base = self.settings.research_backoff_base_seconds
+        delay = min(
+            base * (2 ** max(job.attempts - 1, 0)),
+            self.settings.research_backoff_max_seconds,
+        )
+        jitter = random.uniform(0, self.settings.research_backoff_jitter_seconds)
+        return max(delay + jitter, 1.0)
+
+    async def _release(self, job_id: uuid.UUID) -> None:
+        async with self.session_factory() as session:
+            jobs = ResearchJobRepository(session)
+            released = await jobs.release(job_id=job_id, worker_id=self.worker_id)
+            await session.commit()
+        if released:
+            logger.info("Released research job %s back to the queue", job_id)
+
+    async def _add_message(
+        self, session: AsyncSession, *, trip_id: uuid.UUID, content: str
+    ) -> None:
+        conversations = ConversationRepository(session)
+        conversation = await conversations.get_by_trip_id(trip_id)
+        if conversation is None:
+            return
+        messages = MessageRepository(session)
+        await messages.add(
+            conversation_id=conversation.id,
+            role=MessageRole.ASSISTANT,
+            content=content,
+        )
+
+    async def _destination(self, session: AsyncSession, trip_id: uuid.UUID) -> str:
+        trip = await session.get(Trip, trip_id)
+        if trip is None:
+            return "your destination"
+        try:
+            requirements = TripRequirements.model_validate(trip.requirements or {})
+        except ValidationError:
+            return "your destination"
+        return requirements.destination or "your destination"
+
+    def _owns(self, job: ResearchJob | None) -> bool:
+        return bool(
+            job is not None
+            and job.status == ResearchJobStatus.PROCESSING
+            and job.locked_by == self.worker_id
+        )
+
+    @staticmethod
+    def _safe_error(error: BaseException) -> str:
+        message = str(error).strip() or type(error).__name__
+        return f"{type(error).__name__}: {message}"[:MAX_ERROR_LENGTH]
+
+    def _install_signal_handlers(self) -> None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, self._stop.set)
+            except (NotImplementedError, RuntimeError, ValueError):
+                try:
+                    signal.signal(sig, lambda *_: loop.call_soon_threadsafe(self._stop.set))
+                except (ValueError, OSError):
+                    logger.debug("Could not install handler for signal %s", sig)
+
+
+class ResearchJobTimeoutError(Exception):
+    """Raised when a research job exceeds its processing budget."""
+
+
+__all__ = ["LeaseLostError", "ResearchJobTimeoutError", "ResearchWorker"]

@@ -2,12 +2,18 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from planmytravel.core.config import Settings
-from planmytravel.core.exceptions import GuestSessionExpiredError, LLMProviderError, NotFoundError
+from planmytravel.core.exceptions import (
+    AIProviderNotConfiguredError,
+    GuestSessionExpiredError,
+    LLMProviderError,
+    NotFoundError,
+)
 from planmytravel.models.trip import Trip, TripStatus
 from planmytravel.schemas.requirements import (
     Budget,
@@ -307,6 +313,33 @@ async def test_ai_failure_falls_back_to_deterministic_question(
     assert response.messages[-1].content
     assert response.next_question is not None
     assert response.next_question.field == "destination"
+    assert response.ai_notice is not None
+    assert response.ai_notice.code == "ai_provider_unavailable"
+    assert "unavailable" in response.ai_notice.message.lower()
+
+
+async def test_missing_ai_provider_preserves_the_conversation_and_explains_settings(
+    db_session: AsyncSession, settings: Settings
+) -> None:
+    service = await create_service(
+        db_session,
+        settings,
+        FakeAgent(error=AIProviderNotConfiguredError()),
+    )
+    created = await service.create_trip(None)
+
+    response = await service.send_message(
+        created.trip.id,
+        created.trip.guest_session_id,
+        "I want to plan a trip",
+        None,
+    )
+
+    assert [message.role for message in response.messages] == ["user", "assistant"]
+    assert response.trip.requirements.destination is None
+    assert response.ai_notice is not None
+    assert response.ai_notice.code == "ai_provider_not_configured"
+    assert "AI Provider Settings" in response.ai_notice.message
 
 
 async def test_optional_preferences_do_not_block_research(
@@ -550,7 +583,8 @@ async def test_patch_optional_preferences_preserves_confirmation(
     assert response.trip.confirmed_at.replace(tzinfo=UTC) == confirmed_at
     assert response.trip.requirements.interests == ["Food"]
     assert response.trip.requirements.special_requirements == []
-    assert "updated your preferences" in response.messages[-1].content.lower()
+    # Panel edits are silent: no synthetic assistant message is appended.
+    assert all("updated your preferences" not in msg.content for msg in response.messages)
 
 
 async def test_patch_essential_requirement_reopens_confirmation(
@@ -573,7 +607,8 @@ async def test_patch_essential_requirement_reopens_confirmation(
     assert response.trip.status == TripStatus.AWAITING_CONFIRMATION
     assert response.trip.confirmed_at is None
     assert response.trip.requirements.duration_days == 7
-    assert "Duration: 7 days" in response.messages[-1].content
+    # Silently reopen confirmation without a synthetic chat message.
+    assert all("Duration: 7 days" not in msg.content for msg in response.messages)
 
 
 async def test_patch_optional_preferences_in_optional_phase_keeps_state(
@@ -598,6 +633,30 @@ async def test_patch_optional_preferences_in_optional_phase_keeps_state(
     assert response.trip.confirmed_at is not None
     assert response.trip.confirmed_at.replace(tzinfo=UTC) == confirmed_at
     assert response.trip.requirements.travel_style == "relaxed"
+
+
+async def test_patch_requirements_does_not_append_chat_messages(
+    db_session: AsyncSession, settings: Settings
+) -> None:
+    service, trip = await seed_trip(
+        db_session,
+        settings,
+        FakeAgent(),
+        status=TripStatus.READY_FOR_RESEARCH,
+        confirmed_at=datetime.now(UTC),
+    )
+    before = await service.get_trip(trip.id, trip.guest_session_id)
+
+    response = await service.patch_requirements(
+        trip.id,
+        trip.guest_session_id,
+        RequirementsPatch(accommodation_preference="boutique hotels"),
+    )
+
+    assert len(response.messages) == len(before.messages)
+    assert [message.id for message in response.messages] == [
+        message.id for message in before.messages
+    ]
 
 
 async def test_echoed_preferences_are_not_treated_as_new_updates(
@@ -661,6 +720,92 @@ async def test_repeated_explicit_none_is_not_treated_as_a_change_request(
     assert response.trip.requirements.special_requirements == []
     assert "What would you like to change" not in response.messages[-1].content
     assert agent.calls == []
+
+
+async def test_send_message_stream_yields_events_and_persists_message(
+    db_session: AsyncSession, settings: Settings
+) -> None:
+    agent = FakeAgent(
+        [
+            make_turn(
+                reply="Tokyo sounds exciting! How many days will you be visiting?",
+                question_field="duration_days",
+                destination="Tokyo",
+            )
+        ]
+    )
+    service = await create_service(db_session, settings, agent)
+    created = await service.create_trip(None)
+
+    events: list[dict[str, Any]] = []
+    async for event in service.send_message_stream(
+        trip_id=created.trip.id,
+        guest_session_id=created.trip.guest_session_id,
+        content="I want to go to Tokyo",
+        client_message_id=None,
+    ):
+        events.append(event)
+
+    event_types = [e["event"] for e in events]
+    assert "message.start" in event_types
+    assert "message.delta" in event_types
+    assert "message.completed" in event_types
+
+    deltas = [e["data"]["delta"] for e in events if e["event"] == "message.delta"]
+    assert "".join(deltas) == "Tokyo sounds exciting! How many days will you be visiting?"
+
+    completed = next(e for e in events if e["event"] == "message.completed")
+    expected_reply = "Tokyo sounds exciting! How many days will you be visiting?"
+    assert completed["data"]["content"] == expected_reply
+    assert completed["data"]["trip_state"]["trip"]["requirements"]["destination"] == "Tokyo"
+
+    # Verify message is persisted in DB
+    messages_res = await service.get_messages(created.trip.id, created.trip.guest_session_id)
+    assert len(messages_res.messages) == 2
+    assert messages_res.messages[0].role == "user"
+    assert messages_res.messages[0].content == "I want to go to Tokyo"
+    assert messages_res.messages[1].role == "assistant"
+    assert (
+        messages_res.messages[1].content
+        == "Tokyo sounds exciting! How many days will you be visiting?"
+    )
+
+
+async def test_send_message_stream_idempotency_with_client_message_id(
+    db_session: AsyncSession, settings: Settings
+) -> None:
+    agent = FakeAgent([make_turn(reply="Where would you like to travel?")])
+    service = await create_service(db_session, settings, agent)
+    created = await service.create_trip(None)
+    client_id = uuid.uuid4()
+
+    # First call
+    events1: list[dict[str, Any]] = []
+    async for event in service.send_message_stream(
+        trip_id=created.trip.id,
+        guest_session_id=created.trip.guest_session_id,
+        content="Hello!",
+        client_message_id=client_id,
+    ):
+        events1.append(event)
+
+    # Second call with the same client_message_id
+    events2: list[dict[str, Any]] = []
+    async for event in service.send_message_stream(
+        trip_id=created.trip.id,
+        guest_session_id=created.trip.guest_session_id,
+        content="Hello!",
+        client_message_id=client_id,
+    ):
+        events2.append(event)
+
+    event_types2 = [e["event"] for e in events2]
+    assert "message.start" in event_types2
+    assert "message.completed" in event_types2
+
+    # Should not duplicate in database
+    messages_res = await service.get_messages(created.trip.id, created.trip.guest_session_id)
+    assert len(messages_res.messages) == 2
 
 
 async def test_skip_preferences_in_ready_state_keeps_research_ready(

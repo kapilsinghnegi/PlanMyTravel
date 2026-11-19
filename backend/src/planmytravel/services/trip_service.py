@@ -1,17 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 import uuid
-from datetime import UTC, datetime, timedelta
-from typing import Literal
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from typing import Any, Literal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from planmytravel.ai.agents.trip_assistant import TripAssistantAgent
 from planmytravel.core.config import Settings
 from planmytravel.core.exceptions import (
+    AIProviderNotConfiguredError,
     AIResponseValidationError,
-    GuestSessionExpiredError,
     LLMProviderError,
     NotFoundError,
 )
@@ -22,6 +25,7 @@ from planmytravel.repositories.messages import MessageRepository
 from planmytravel.repositories.trips import TripRepository
 from planmytravel.schemas.requirements import RequirementsPatch, TripRequirements
 from planmytravel.schemas.trip import (
+    AINotice,
     CreateTripResponse,
     MessageResponse,
     MessagesResponse,
@@ -30,16 +34,13 @@ from planmytravel.schemas.trip import (
     TripStateResponse,
 )
 from planmytravel.services import requirements as req_service
+from planmytravel.services.access import ensure_guest_session_active, guest_session_expires_at
 
 logger = logging.getLogger(__name__)
 
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
-
-
-def _as_aware(value: datetime) -> datetime:
-    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
 class TripService:
@@ -55,6 +56,7 @@ class TripService:
         self.trips = TripRepository(session)
         self.conversations = ConversationRepository(session)
         self.messages = MessageRepository(session)
+        self.ai_notice: AINotice | None = None
 
     async def create_trip(self, guest_session_id: uuid.UUID | None) -> CreateTripResponse:
         session_id = guest_session_id or uuid.uuid4()
@@ -108,6 +110,7 @@ class TripService:
         if trip is None:
             raise NotFoundError("Trip not found")
         self._ensure_not_expired(trip)
+        self.ai_notice = None
         conversation = await self.conversations.get_by_trip_id(trip.id)
         if conversation is None:
             raise NotFoundError("Trip conversation not found")
@@ -157,6 +160,128 @@ class TripService:
         messages = await self.messages.list_by_conversation(conversation.id)
         return self._state_response(trip, messages, next_question=next_question)
 
+    async def send_message_stream(
+        self,
+        trip_id: uuid.UUID,
+        guest_session_id: uuid.UUID,
+        content: str,
+        client_message_id: uuid.UUID | None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        trip = await self.trips.get_for_guest(trip_id, guest_session_id, for_update=True)
+        if trip is None:
+            raise NotFoundError("Trip not found")
+        self._ensure_not_expired(trip)
+        self.ai_notice = None
+        conversation = await self.conversations.get_by_trip_id(trip.id)
+        if conversation is None:
+            raise NotFoundError("Trip conversation not found")
+
+        if client_message_id is not None:
+            existing = await self.messages.get_by_client_message_id(
+                conversation.id, client_message_id
+            )
+            if existing is not None:
+                messages = await self.messages.list_by_conversation(conversation.id)
+                last_assistant = next(
+                    (m for m in reversed(messages) if m.role == MessageRole.ASSISTANT), None
+                )
+                state = self._state_response(trip, messages)
+                assistant_id = last_assistant.id if last_assistant else uuid.uuid4()
+                assistant_content = last_assistant.content if last_assistant else ""
+                yield {
+                    "event": "message.start",
+                    "data": {"id": str(assistant_id), "role": "assistant"},
+                }
+                if assistant_content:
+                    yield {
+                        "event": "message.delta",
+                        "data": {"delta": assistant_content},
+                    }
+                yield {
+                    "event": "message.completed",
+                    "data": {
+                        "id": str(assistant_id),
+                        "content": assistant_content,
+                        "trip_state": state.model_dump(mode="json"),
+                    },
+                }
+                return
+
+        committed = False
+        try:
+            await self.messages.add(
+                conversation_id=conversation.id,
+                role=MessageRole.USER,
+                content=content.strip(),
+                client_message_id=client_message_id,
+            )
+            history = await self.messages.list_by_conversation(conversation.id)
+            previous_assistant = next(
+                (
+                    message.content
+                    for message in reversed(history[:-1])
+                    if message.role == MessageRole.ASSISTANT
+                ),
+                None,
+            )
+
+            current = TripRequirements.model_validate(trip.requirements or {})
+            missing = req_service.missing_required_fields(current)
+            assistant_text, next_question = await self._process_turn(
+                trip=trip,
+                current=current,
+                missing=missing,
+                history=history,
+                previous_assistant=previous_assistant,
+                user_text=content,
+            )
+
+            assistant_msg_id = uuid.uuid4()
+            yield {
+                "event": "message.start",
+                "data": {"id": str(assistant_msg_id), "role": "assistant"},
+            }
+
+            chunks = re.findall(r"\S+\s*|\s+", assistant_text)
+            for chunk in chunks:
+                yield {
+                    "event": "message.delta",
+                    "data": {"delta": chunk},
+                }
+                await asyncio.sleep(0.015)
+
+            assistant_msg = await self.messages.add(
+                conversation_id=conversation.id,
+                role=MessageRole.ASSISTANT,
+                content=assistant_text,
+            )
+            await self.session.commit()
+            committed = True
+            await self.session.refresh(trip)
+            messages = await self.messages.list_by_conversation(conversation.id)
+            state_response = self._state_response(trip, messages, next_question=next_question)
+            yield {
+                "event": "message.completed",
+                "data": {
+                    "id": str(assistant_msg.id),
+                    "content": assistant_text,
+                    "trip_state": state_response.model_dump(mode="json"),
+                },
+            }
+        except Exception as exc:
+            if not committed:
+                await self.session.rollback()
+            logger.exception("Error during message streaming for trip %s", trip_id)
+            code = getattr(exc, "public_code", "stream_error")
+            msg = getattr(exc, "public_message", str(exc))
+            yield {
+                "event": "message.error",
+                "data": {"error": msg, "code": code},
+            }
+        finally:
+            if not committed:
+                await self.session.rollback()
+
     async def patch_requirements(
         self,
         trip_id: uuid.UUID,
@@ -178,51 +303,28 @@ class TripService:
         essential_changed = req_service.essential_fields_changed(current, updated)
         missing = req_service.missing_required_fields(updated)
 
+        # Trip Details edits are silent: they update canonical state without
+        # injecting synthetic assistant messages into the conversation.
         if essential_changed:
             trip.confirmed_at = None
-            if missing:
-                trip.status = TripStatus.COLLECTING
-                assistant_text = req_service.build_collection_reply(
-                    missing[0],
-                    intro="Thanks — I've updated your Trip Details.",
-                )
-                next_question: NextQuestion | None = req_service.next_question_for(missing[0])
-            else:
-                trip.status = TripStatus.AWAITING_CONFIRMATION
-                assistant_text = req_service.build_review_message(
-                    updated,
-                    intro="Thanks — I've updated your Trip Details. Here's the revised plan:",
-                )
-                next_question = None
+            trip.status = TripStatus.COLLECTING if missing else TripStatus.AWAITING_CONFIRMATION
         elif missing:
             trip.status = TripStatus.COLLECTING
-            assistant_text = req_service.build_collection_reply(
-                missing[0],
-                intro="Thanks — I've updated your Trip Details.",
-            )
-            next_question = req_service.next_question_for(missing[0])
-        elif trip.status == TripStatus.AWAITING_CONFIRMATION:
-            assistant_text = req_service.build_optional_saved_awaiting_message()
-            next_question = None
-        elif trip.status == TripStatus.COLLECTING_OPTIONAL:
-            assistant_text = req_service.build_optional_saved_message()
-            next_question = None
+        elif trip.status in {TripStatus.AWAITING_CONFIRMATION, TripStatus.COLLECTING_OPTIONAL}:
+            pass
         elif trip.status in {TripStatus.CONFIRMED, TripStatus.READY_FOR_RESEARCH}:
             trip.status = TripStatus.READY_FOR_RESEARCH
             if trip.confirmed_at is None:
                 trip.confirmed_at = _utcnow()
-            assistant_text = req_service.build_optional_saved_ready_message()
-            next_question = None
         else:
             trip.status = TripStatus.COLLECTING
-            assistant_text = "Thanks — I've updated your Trip Details."
-            next_question = None
 
-        await self.messages.add(
-            conversation_id=conversation.id,
-            role=MessageRole.ASSISTANT,
-            content=assistant_text,
+        next_question = (
+            req_service.next_question_for(missing[0])
+            if missing and trip.status == TripStatus.COLLECTING
+            else None
         )
+
         await self.session.commit()
         await self.session.refresh(trip)
         messages = await self.messages.list_by_conversation(conversation.id)
@@ -544,8 +646,27 @@ class TripService:
             )
             updates = req_service.normalize_update(turn.requirements)
             return turn, updates
-        except (LLMProviderError, AIResponseValidationError):
+        except AIProviderNotConfiguredError as exc:
+            logger.info("Trip assistant AI provider is not configured")
+            self.ai_notice = AINotice(code=exc.code, message=exc.message)
+            return None, {}
+        except LLMProviderError as exc:
             logger.warning("Trip assistant AI call failed; using deterministic fallback")
+            self.ai_notice = AINotice(
+                code=getattr(exc, "public_code", "ai_provider_unavailable"),
+                message=getattr(
+                    exc,
+                    "public_message",
+                    "The AI assistant is temporarily unavailable. Please try again shortly.",
+                ),
+            )
+            return None, {}
+        except AIResponseValidationError:
+            logger.warning("Trip assistant AI response was invalid; using deterministic fallback")
+            self.ai_notice = AINotice(
+                code="ai_response_failed",
+                message="The AI assistant returned an unexpected response. Please try again.",
+            )
             return None, {}
 
     def _state_response(
@@ -563,13 +684,12 @@ class TripService:
             trip=self._trip_response(trip),
             messages=[self._message_response(message) for message in messages],
             next_question=next_question,
+            ai_notice=self.ai_notice,
         )
 
     def _trip_response(self, trip: Trip) -> TripResponse:
         requirements = TripRequirements.model_validate(trip.requirements or {})
-        expires_at = _as_aware(trip.created_at) + timedelta(
-            days=self.settings.guest_session_expire_days
-        )
+        expires_at = guest_session_expires_at(trip, self.settings)
         return TripResponse(
             id=trip.id,
             guest_session_id=trip.guest_session_id,
@@ -591,8 +711,4 @@ class TripService:
         )
 
     def _ensure_not_expired(self, trip: Trip) -> None:
-        expires_at = _as_aware(trip.created_at) + timedelta(
-            days=self.settings.guest_session_expire_days
-        )
-        if _utcnow() > expires_at:
-            raise GuestSessionExpiredError("This guest session has expired")
+        ensure_guest_session_active(trip, self.settings)

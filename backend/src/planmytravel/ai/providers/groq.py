@@ -4,17 +4,39 @@ import asyncio
 import copy
 import json
 import logging
+import random
 import re
+from collections.abc import AsyncIterator
 from typing import Any
 
-from groq import APIConnectionError, APITimeoutError, AsyncGroq, BadRequestError
+from groq import (
+    APIConnectionError,
+    APITimeoutError,
+    AsyncGroq,
+    AuthenticationError,
+    BadRequestError,
+    RateLimitError,
+)
 
+from planmytravel.ai.llm.errors import (
+    LLMErrorCategory,
+    LLMProviderFailure,
+    is_daily_quota,
+    is_rate_limit,
+    retry_after_from_message,
+    retry_after_seconds,
+)
+from planmytravel.ai.llm.types import LLMCompletion, TokenUsage, estimate_cost
 from planmytravel.core.config import Settings
-from planmytravel.core.exceptions import AIResponseValidationError, LLMProviderError
+from planmytravel.core.exceptions import (
+    AIResponseValidationError,
+    LLMProviderError,
+)
 
 logger = logging.getLogger(__name__)
 
 _STRATEGIES = ("json_schema", "json_object", "plain")
+_MAX_INLINE_RATE_LIMIT_WAIT = 10.0
 _FORMAT_ERROR_MARKERS = (
     "json_schema",
     "response_format",
@@ -110,23 +132,99 @@ def _parse_json_content(content: str) -> dict[str, Any]:
     return value
 
 
-def _is_format_related_bad_request(exc: BadRequestError) -> bool:
-    message = str(exc).lower()
-    return any(marker in message for marker in _FORMAT_ERROR_MARKERS)
+def _is_format_related_bad_request(message: str) -> bool:
+    text = message.lower()
+    return any(marker in text for marker in _FORMAT_ERROR_MARKERS)
 
 
-def _is_retryable(exc: Exception) -> bool:
-    if isinstance(exc, (APIConnectionError, APITimeoutError, asyncio.TimeoutError)):
-        return True
-    status_code = getattr(exc, "status_code", None)
-    return status_code in {408, 409, 429, 500, 502, 503, 504}
+def _headers(exc: Exception) -> dict[str, str]:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    return dict(headers) if headers else {}
+
+
+def _status_code(exc: Exception) -> int | None:
+    value = getattr(exc, "status_code", None)
+    return value if isinstance(value, int) else None
+
+
+def _failure(exc: Exception, *, provider: str, model: str) -> LLMProviderFailure:
+    """Classify a Groq SDK exception into a shared failure type."""
+    if isinstance(exc, LLMProviderFailure):
+        return exc
+    headers = _headers(exc)
+    status_code = _status_code(exc)
+    body = getattr(exc, "body", None)
+    message = " ".join(part for part in (str(exc), str(body or "")) if part) or type(exc).__name__
+    category = LLMErrorCategory.UNKNOWN
+
+    lower_message = message.lower()
+    if isinstance(exc, AuthenticationError):
+        category = LLMErrorCategory.AUTH
+    elif (
+        isinstance(exc, RateLimitError)
+        or "rate_limit_exceeded" in lower_message
+        or "tokens per minute" in lower_message
+        or "tpm" in lower_message
+        or "tokens per day" in lower_message
+        or "tpd" in lower_message
+        or "limit 8000" in lower_message
+    ):
+        from planmytravel.ai.llm.errors import classify_rate_limit_message
+
+        category = classify_rate_limit_message(message)
+    elif isinstance(exc, APITimeoutError | asyncio.TimeoutError):
+        category = LLMErrorCategory.TIMEOUT
+    elif isinstance(exc, APIConnectionError):
+        category = LLMErrorCategory.NETWORK
+    elif isinstance(exc, BadRequestError):
+        category = LLMErrorCategory.BAD_REQUEST
+    else:
+        from planmytravel.ai.llm.errors import classify_status_code
+
+        category = classify_status_code(status_code, message=message, headers=headers)
+
+    retry_after = retry_after_seconds(headers)
+    if retry_after is None:
+        retry_after = retry_after_from_message(message)
+
+    return LLMProviderFailure(
+        message,
+        provider=provider,
+        model=model,
+        category=category,
+        retry_after=retry_after,
+        status_code=status_code,
+    )
+
+
+def _backoff(attempt: int, *, base: float = 1.0, cap: float = 8.0) -> float:
+    delay = min(cap, base * (2**attempt))
+    return delay + random.uniform(0, min(1.0, delay / 2))
+
+
+def _token_usage(completion: Any) -> TokenUsage:
+    usage = getattr(completion, "usage", None)
+    if usage is None:
+        return TokenUsage()
+    input_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+    output_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+    total_tokens = int(getattr(usage, "total_tokens", 0) or input_tokens + output_tokens)
+    return TokenUsage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        total_tokens=total_tokens,
+    )
 
 
 class GroqProvider:
-    """Thin async Groq client wrapper with structured JSON responses."""
+    """Async Groq client that returns schema-validated JSON plus usage metadata."""
+
+    name = "groq"
 
     def __init__(self, settings: Settings, client: AsyncGroq | Any | None = None) -> None:
         self.settings = settings
+        self.model = settings.groq_model
         api_key = settings.groq_api_key.get_secret_value()
         if client is None and not api_key:
             raise LLMProviderError("The AI provider is not configured")
@@ -139,6 +237,71 @@ class GroqProvider:
             if hasattr(result, "__await__"):
                 await result
 
+    async def health_check(self) -> bool:
+        return bool(self.settings.groq_api_key.get_secret_value())
+
+    def validate_configuration(self) -> list[str]:
+        issues: list[str] = []
+        if not self.settings.groq_api_key.get_secret_value():
+            issues.append("GROQ_API_KEY is missing")
+        if not self.settings.groq_model:
+            issues.append("GROQ_MODEL is missing")
+        return issues
+
+    async def complete_json(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, str]],
+        schema: dict[str, Any],
+        schema_name: str,
+        max_completion_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+        operation: str = "synthesis",
+    ) -> LLMCompletion:
+        strict_schema = to_strict_json_schema(schema)
+        last_failure: LLMProviderFailure | None = None
+
+        for strategy in _STRATEGIES:
+            try:
+                data, usage = await self._generate_with_strategy(
+                    strategy=strategy,
+                    system_prompt=system_prompt,
+                    messages=messages,
+                    schema=strict_schema,
+                    schema_name=schema_name,
+                    max_completion_tokens=max_completion_tokens,
+                    reasoning_effort=reasoning_effort,
+                )
+                return LLMCompletion(
+                    data=data,
+                    provider=self.name,
+                    model=self.model,
+                    usage=usage,
+                    estimated_cost=estimate_cost(
+                        usage,
+                        input_cost_per_million=self.settings.llm_input_cost_per_million,
+                        output_cost_per_million=self.settings.llm_output_cost_per_million,
+                    ),
+                )
+            except LLMProviderFailure as exc:
+                last_failure = exc
+                if (
+                    exc.category is LLMErrorCategory.BAD_REQUEST
+                    and strategy != _STRATEGIES[-1]
+                    and _is_format_related_bad_request(exc.message)
+                ):
+                    logger.warning(
+                        "Groq rejected response format strategy %s; trying fallback", strategy
+                    )
+                    continue
+                raise
+            except AIResponseValidationError:
+                raise
+
+        assert last_failure is not None
+        raise last_failure
+
     async def generate_json(
         self,
         *,
@@ -146,37 +309,58 @@ class GroqProvider:
         messages: list[dict[str, str]],
         schema: dict[str, Any],
         schema_name: str,
+        max_completion_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
-        strict_schema = to_strict_json_schema(schema)
-        last_error: Exception | None = None
+        """Backward-compatible helper used by the conversational assistant."""
+        completion = await self.complete_json(
+            system_prompt=system_prompt,
+            messages=messages,
+            schema=schema,
+            schema_name=schema_name,
+            max_completion_tokens=max_completion_tokens,
+            reasoning_effort=reasoning_effort,
+        )
+        return completion.data
 
-        for strategy in _STRATEGIES:
-            try:
-                return await self._generate_with_strategy(
-                    strategy=strategy,
-                    system_prompt=system_prompt,
-                    messages=messages,
-                    schema=strict_schema,
-                    schema_name=schema_name,
-                )
-            except BadRequestError as exc:
-                last_error = exc
-                if strategy != _STRATEGIES[-1] and _is_format_related_bad_request(exc):
-                    logger.warning(
-                        "Groq rejected response format strategy %s; trying fallback", strategy
-                    )
-                    continue
-                logger.warning("Groq rejected the structured response request")
-                raise LLMProviderError("The AI provider rejected the request") from exc
-            except (LLMProviderError, AIResponseValidationError):
-                raise
-            except Exception as exc:  # pragma: no cover - defensive boundary
-                last_error = exc
-                logger.exception("Unexpected Groq provider failure")
-                raise LLMProviderError("The AI provider is unavailable") from exc
-
-        logger.warning("All Groq response strategies failed: %s", type(last_error).__name__)
-        raise LLMProviderError("The AI provider is unavailable")
+    async def stream_text(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, str]],
+        max_completion_tokens: int | None = None,
+        temperature: float | None = None,
+    ) -> AsyncIterator[str]:
+        request_messages = [{"role": "system", "content": system_prompt}, *messages]
+        try:
+            stream = await self._client.chat.completions.create(
+                model=self.model,
+                messages=request_messages,
+                temperature=(
+                    temperature if temperature is not None else self.settings.llm_temperature
+                ),
+                max_completion_tokens=(
+                    max_completion_tokens or self.settings.llm_max_completion_tokens
+                ),
+                stream=True,
+                timeout=self.settings.llm_timeout,
+            )
+            async for chunk in stream:
+                choices = getattr(chunk, "choices", None)
+                if not choices and isinstance(chunk, dict):
+                    choices = chunk.get("choices")
+                if choices:
+                    first = choices[0]
+                    delta = getattr(first, "delta", None)
+                    if delta is None and isinstance(first, dict):
+                        delta = first.get("delta")
+                    content = getattr(delta, "content", None)
+                    if content is None and isinstance(delta, dict):
+                        content = delta.get("content")
+                    if content:
+                        yield content
+        except Exception as exc:
+            raise _failure(exc, provider=self.name, model=self.model) from exc
 
     async def _generate_with_strategy(
         self,
@@ -186,7 +370,9 @@ class GroqProvider:
         messages: list[dict[str, str]],
         schema: dict[str, Any],
         schema_name: str,
-    ) -> dict[str, Any]:
+        max_completion_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+    ) -> tuple[dict[str, Any], TokenUsage]:
         schema_text = json.dumps(schema, ensure_ascii=False)
         prompt = system_prompt
         response_format: dict[str, Any] | None
@@ -200,10 +386,20 @@ class GroqProvider:
                 },
             }
         elif strategy == "json_object":
-            prompt = f"{prompt}\n\nReturn only a JSON object matching this schema:\n{schema_text}"
+            prompt = (
+                f"{prompt}\n\nReturn only a complete JSON object matching this schema. "
+                "Include all required sections: destination, overview, highlights, insights, "
+                "attractions, local_experiences, transportation, accommodation, practical_info, "
+                f"budget, and source_usage.\n{schema_text}"
+            )
             response_format = {"type": "json_object"}
         else:
-            prompt = f"{prompt}\n\nReturn only a JSON object matching this schema:\n{schema_text}"
+            prompt = (
+                f"{prompt}\n\nReturn only a complete JSON object matching this schema. "
+                "Include all required sections: destination, overview, highlights, insights, "
+                "attractions, local_experiences, transportation, accommodation, practical_info, "
+                f"budget, and source_usage.\n{schema_text}"
+            )
             response_format = None
 
         request_messages = [{"role": "system", "content": prompt}, *messages]
@@ -212,26 +408,56 @@ class GroqProvider:
         for attempt in range(self.settings.llm_max_retries + 1):
             try:
                 completion = await self._client.chat.completions.create(
-                    model=self.settings.groq_model,
+                    model=self.model,
                     messages=request_messages,
                     temperature=self.settings.llm_temperature,
-                    max_completion_tokens=self.settings.llm_max_completion_tokens,
-                    reasoning_effort=self.settings.llm_reasoning_effort,
+                    max_completion_tokens=(
+                        max_completion_tokens or self.settings.llm_max_completion_tokens
+                    ),
+                    reasoning_effort=reasoning_effort or self.settings.llm_reasoning_effort,
                     response_format=response_format,
                     timeout=self.settings.llm_timeout,
                 )
                 content = completion.choices[0].message.content
                 if not content:
                     raise AIResponseValidationError("The AI provider returned an empty response")
-                return _parse_json_content(content)
-            except BadRequestError:
-                raise
+                return _parse_json_content(content), _token_usage(completion)
+            except RateLimitError as exc:
+                failure = _failure(exc, provider=self.name, model=self.model)
+                wait = failure.retry_after
+                if (
+                    attempt < self.settings.llm_max_retries
+                    and not is_daily_quota(failure.category)
+                    and is_rate_limit(failure.category)
+                    and wait is not None
+                    and wait <= _MAX_INLINE_RATE_LIMIT_WAIT
+                ):
+                    await asyncio.sleep(wait)
+                    logger.info("Retrying Groq request after a short rate limit")
+                    continue
+                raise failure from exc
+            except BadRequestError as exc:
+                failure = _failure(exc, provider=self.name, model=self.model)
+                markers = (
+                    "json_validate_failed",
+                    "failed to generate json",
+                    "failed to validate json",
+                )
+                if attempt < self.settings.llm_max_retries and any(
+                    m in failure.message.lower() for m in markers
+                ):
+                    logger.info("Retrying Groq JSON generation after validation error")
+                    await asyncio.sleep(_backoff(attempt))
+                    continue
+                raise failure from exc
+            except AuthenticationError as exc:
+                raise _failure(exc, provider=self.name, model=self.model) from exc
             except AIResponseValidationError:
                 raise
             except json.JSONDecodeError as exc:
                 last_error = exc
                 if attempt < self.settings.llm_max_retries:
-                    await asyncio.sleep(min(2**attempt, 4))
+                    await asyncio.sleep(_backoff(attempt))
                     continue
                 logger.warning("Groq returned malformed JSON after retries")
                 raise AIResponseValidationError(
@@ -239,12 +465,20 @@ class GroqProvider:
                 ) from exc
             except Exception as exc:
                 last_error = exc
-                if _is_retryable(exc) and attempt < self.settings.llm_max_retries:
-                    logger.info("Retrying Groq request after transient failure")
-                    await asyncio.sleep(min(2**attempt, 4))
+                failure = _failure(exc, provider=self.name, model=self.model)
+                transient = failure.category in {
+                    LLMErrorCategory.SERVER,
+                    LLMErrorCategory.TIMEOUT,
+                    LLMErrorCategory.NETWORK,
+                }
+                if transient and attempt < self.settings.llm_max_retries:
+                    logger.info("Retrying Groq request after %s", failure.category.value)
+                    await asyncio.sleep(_backoff(attempt))
                     continue
-                logger.warning("Groq request failed: %s", type(exc).__name__)
-                raise LLMProviderError("The AI provider is unavailable") from exc
+                raise failure from exc
 
         logger.warning("Groq request exhausted retries: %s", type(last_error).__name__)
         raise LLMProviderError("The AI provider is unavailable")
+
+
+__all__ = ["GroqProvider", "to_strict_json_schema"]

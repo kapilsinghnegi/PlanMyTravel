@@ -46,9 +46,35 @@ class LLMProviderError(AppError):
     code = "llm_provider_error"
 
 
+class AIProviderNotConfiguredError(AppError):
+    """No usable AI provider is configured for this deployment."""
+
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    code = "ai_provider_not_configured"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The AI assistant is not configured yet. "
+            "Add an AI provider API key in AI Provider Settings to enable it."
+        )
+
+
+class LLMRateLimitError(LLMProviderError):
+    """The provider is rate limited and suggested how long to wait."""
+
+    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
 class AIResponseValidationError(AppError):
     status_code = status.HTTP_502_BAD_GATEWAY
     code = "ai_response_invalid"
+
+
+class ResearchUnavailableError(AppError):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    code = "research_unavailable"
 
 
 class ConfigurationError(AppError):
@@ -60,8 +86,11 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
     async def _handle_app_error(_: Request, exc: AppError) -> JSONResponse:
         return JSONResponse(
-            status_code=exc.status_code,
-            content={"detail": exc.message, "code": exc.code},
+            status_code=getattr(exc, "public_status_code", exc.status_code),
+            content={
+                "detail": getattr(exc, "public_message", exc.message),
+                "code": getattr(exc, "public_code", exc.code),
+            },
         )
 
     @app.exception_handler(RequestValidationError)

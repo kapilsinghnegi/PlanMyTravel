@@ -16,19 +16,34 @@ import {
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
+import {
+  workspaceHref,
+  type WorkspaceView,
+} from '@/features/trip-creation/types';
 
 interface TripSidebarProps {
   collapsed: boolean;
   setCollapsed: (collapsed: boolean) => void;
+  activeView: WorkspaceView;
+  onSelectView: (view: WorkspaceView) => void;
 }
 
-export function TripSidebar({ collapsed, setCollapsed }: TripSidebarProps) {
-  const NAV_ITEMS = [
-    { name: 'Overview', icon: Layout },
-    { name: 'Research', icon: Search },
-    { name: 'Attractions', icon: MapPin },
-    { name: 'Itinerary', icon: Calendar },
-    { name: 'Budget', icon: Wallet },
+export function TripSidebar({
+  collapsed,
+  setCollapsed,
+  activeView,
+  onSelectView,
+}: TripSidebarProps) {
+  const NAV_ITEMS: Array<{
+    name: string;
+    view: WorkspaceView;
+    icon: typeof Layout;
+  }> = [
+    { name: 'Overview', view: 'overview', icon: Layout },
+    { name: 'Research', view: 'research', icon: Search },
+    { name: 'Attractions', view: 'attractions', icon: MapPin },
+    { name: 'Itinerary', view: 'itinerary', icon: Calendar },
+    { name: 'Budget', view: 'budget', icon: Wallet },
   ];
 
   return (
@@ -111,15 +126,23 @@ export function TripSidebar({ collapsed, setCollapsed }: TripSidebarProps) {
           </p>
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
+            const active = activeView === item.view;
             return (
-              <button
+              <Link
                 key={item.name}
-                type="button"
+                href={workspaceHref(item.view)}
                 title={collapsed ? item.name : undefined}
                 aria-label={item.name}
-                aria-pressed={false}
+                aria-current={active ? 'page' : undefined}
+                onClick={(event) => {
+                  event.preventDefault();
+                  onSelectView(item.view);
+                }}
                 className={cn(
-                  'hover:bg-accent-soft hover:text-accent text-foreground flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors',
+                  'hover:bg-accent-soft hover:text-accent flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors',
+                  active
+                    ? 'bg-accent-soft text-accent'
+                    : 'text-foreground',
                   collapsed && 'lg:justify-center lg:px-0'
                 )}
               >
@@ -129,7 +152,7 @@ export function TripSidebar({ collapsed, setCollapsed }: TripSidebarProps) {
                 >
                   {item.name}
                 </span>
-              </button>
+              </Link>
             );
           })}
         </div>

@@ -1,21 +1,71 @@
 'use client';
 
-import type { ChatMessage } from '@/features/trip-creation/types';
+import * as React from 'react';
+import { Compass, User } from 'lucide-react';
+
+import type { ChatMessage as ChatMessageType, ResearchSource } from '@/features/trip-creation/types';
 import {
   Message,
   MessageAvatar,
   MessageContent,
 } from '@/components/ui/message';
 import { Bubble, BubbleContent } from '@/components/ui/bubble';
-import { Compass, User } from 'lucide-react';
+import { InlineCitation } from './inline-citation';
+import { MessageSources } from './message-sources';
 import { cn } from '@/lib/utils';
 
 interface ChatMessageProps {
-  message: ChatMessage;
+  message: ChatMessageType;
+}
+
+function renderContentWithCitations(content: string, sources?: ResearchSource[]) {
+  if (!sources || sources.length === 0) {
+    return content;
+  }
+
+  const sourceMap = new Map<string, ResearchSource>();
+  sources.forEach((s, idx) => {
+    sourceMap.set(s.id.toLowerCase(), s);
+    const num = s.id.replace(/\D/g, '');
+    if (num) sourceMap.set(num, s);
+    sourceMap.set(String(idx + 1), s);
+  });
+
+  const citationRegex = /\[(?:s)?(\d+)\]/gi;
+  const parts: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = citationRegex.exec(content)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(content.slice(lastIndex, match.index));
+    }
+    const key = match[1];
+    const source = sourceMap.get(key) || sourceMap.get(`s${key}`);
+    if (source) {
+      parts.push(
+        <InlineCitation
+          key={`cite-${match.index}-${key}`}
+          source={source}
+          label={key}
+        />
+      );
+    } else {
+      parts.push(match[0]);
+    }
+    lastIndex = match.index + match[0].length;
+  }
+
+  if (lastIndex < content.length) {
+    parts.push(content.slice(lastIndex));
+  }
+
+  return parts;
 }
 
 export function ChatMessage({ message }: ChatMessageProps) {
   const isUser = message.role === 'user';
+  const hasSources = !isUser && message.sources && message.sources.length > 0;
 
   return (
     <Message align={isUser ? 'end' : 'start'} className="min-w-0">
@@ -29,15 +79,16 @@ export function ChatMessage({ message }: ChatMessageProps) {
       >
         {!isUser ? <Compass size={16} /> : <User size={16} />}
       </MessageAvatar>
-      <MessageContent className="min-w-0">
+      <MessageContent className="min-w-0 max-w-full">
         <Bubble
           align={isUser ? 'end' : 'start'}
           variant={isUser ? 'muted' : 'outline'}
         >
           <BubbleContent className="text-sm leading-6 whitespace-pre-line">
-            {message.content}
+            {renderContentWithCitations(message.content, message.sources)}
           </BubbleContent>
         </Bubble>
+        {hasSources && <MessageSources sources={message.sources} />}
       </MessageContent>
     </Message>
   );

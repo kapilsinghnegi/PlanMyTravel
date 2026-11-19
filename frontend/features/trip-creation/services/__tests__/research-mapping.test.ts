@@ -1,0 +1,245 @@
+import { describe, expect, it } from 'vitest';
+import type { ApiResearchContent, ApiResearchResponse } from '../../types/api';
+import {
+  apiResearchToResult,
+  formatResearchDate,
+  formatResearchMoney,
+  isResearchActive,
+  isResearchOutdated,
+  mapResearchJob,
+  mapResearchResponse,
+  researchStatusLabel,
+  researchViewState,
+  sourceCategoryLabel,
+} from '../research-mapping';
+
+function content(): ApiResearchContent {
+  return {
+    destination: 'Japan',
+    overview: 'A varied trip through Japan.',
+    highlights: ['Rail travel'],
+    insights: [{ title: 'Seasonality', detail: 'Spring is mild.' }],
+    attractions: [
+      {
+        name: 'Fushimi Inari',
+        category: 'Culture',
+        description: 'Shrine walk.',
+        location: 'Kyoto',
+        estimated_duration: '2 hours',
+        price_note: 'Free',
+        best_time: 'Early morning',
+        source_ids: ['s1'],
+      },
+    ],
+    local_experiences: [
+      {
+        name: 'Tea Ceremony in Uji',
+        category: 'Culture',
+        description: 'Authentic matcha experience.',
+        price_note: 'From JPY 2,500',
+        best_for: 'Culture lovers',
+        source_ids: ['s1'],
+      },
+    ],
+    transportation: {
+      overview: 'Rail is the backbone.',
+      options: [
+        {
+          mode: 'Train',
+          description: 'Frequent services.',
+          cost_estimate: 'Estimated JPY 3,000',
+          tips: 'Book ahead.',
+          source_ids: ['s1'],
+        },
+      ],
+    },
+    accommodation: {
+      overview: 'Stay near stations.',
+      areas: [
+        {
+          name: 'Kyoto Station',
+          description: 'Convenient for rail.',
+          price_range: 'Estimated USD 120',
+          best_for: 'First-time visitors',
+          source_ids: ['s1'],
+        },
+      ],
+    },
+    practical_info: {
+      visa: 'Depends on nationality.',
+      safety: 'Safe.',
+      health: null,
+      money: 'Cards accepted widely.',
+      connectivity: 'Good.',
+      local_customs: 'Remove shoes indoors.',
+      best_time_to_visit: 'Spring.',
+      packing: 'Comfortable shoes.',
+      source_ids: ['s1'],
+    },
+    budget: {
+      currency: 'USD',
+      total_estimate: 2000,
+      per_person_estimate: 1000,
+      breakdown: [{ category: 'Transport', amount: 500, note: 'Rail pass' }],
+      notes: ['Estimates only.'],
+      stated_budget: { amount: 2500, currency: 'USD', basis: 'total' },
+      within_budget: true,
+    },
+    sources: [
+      {
+        id: 's1',
+        title: 'Japan Guide',
+        url: 'https://example.com/japan',
+        domain: 'example.com',
+        category: 'guide',
+        confidence: 0.9,
+        verification: 'verified',
+        retrieved_at: '2026-11-22T10:00:00Z',
+        section: 'attractions',
+      },
+    ],
+    synthesis_status: 'complete',
+    research_notes: ['Verified against guide evidence.'],
+    schema_version: '1.0',
+    pricing_disclaimer: 'Estimates only.',
+  };
+}
+
+describe('research mapping', () => {
+  it('maps snake_case research content to the UI model', () => {
+    const result = apiResearchToResult(content());
+
+    expect(result).not.toBeNull();
+    expect(result?.destination).toBe('Japan');
+    expect(result?.attractions[0].estimatedDuration).toBe('2 hours');
+    expect(result?.practicalInfo.bestTimeToVisit).toBe('Spring.');
+    expect(result?.budget.totalEstimate).toBe(2000);
+    expect(result?.budget.statedBudget?.currency).toBe('USD');
+    expect(result?.sources[0].retrievedAt).toBe('2026-11-22T10:00:00Z');
+  });
+
+  it('returns null when no result has been persisted yet', () => {
+    expect(apiResearchToResult(null)).toBeNull();
+  });
+
+  it('maps completed and failed jobs', () => {
+    const completed: ApiResearchResponse = {
+      job: {
+        id: 'job-1',
+        trip_id: 'trip-1',
+        status: 'completed',
+        created_at: '2026-11-22T10:00:00Z',
+        updated_at: '2026-11-22T10:05:00Z',
+      },
+      result: content(),
+    };
+
+    const mapped = mapResearchResponse(completed);
+    expect(mapped.job?.status).toBe('completed');
+    expect(mapped.result?.destination).toBe('Japan');
+
+    const failed = mapResearchResponse({
+      job: { ...completed.job!, status: 'failed' },
+      result: null,
+    });
+    expect(failed.job?.status).toBe('failed');
+    expect(failed.result).toBeNull();
+  });
+
+  it('identifies active research states', () => {
+    expect(isResearchActive('pending')).toBe(true);
+    expect(isResearchActive('processing')).toBe(true);
+    expect(isResearchActive('retry_scheduled')).toBe(true);
+    expect(isResearchActive('rate_limited')).toBe(true);
+    expect(isResearchActive('completed')).toBe(false);
+    expect(isResearchActive('failed')).toBe(false);
+    expect(isResearchActive(null)).toBe(false);
+  });
+
+  it('derives loading, completion and failure view states', () => {
+    const job = {
+      id: 'job-1',
+      tripId: 'trip-1',
+      createdAt: '2026-11-22T10:00:00Z',
+      updatedAt: '2026-11-22T10:05:00Z',
+    };
+
+    expect(
+      researchViewState({ job: { ...job, status: 'pending' }, result: null })
+    ).toEqual({ active: true, failed: false, hasResult: false });
+
+    expect(
+      researchViewState({ job: { ...job, status: 'processing' }, result: null })
+    ).toEqual({ active: true, failed: false, hasResult: false });
+
+    expect(
+      researchViewState({ job: { ...job, status: 'rate_limited' }, result: null })
+    ).toEqual({ active: true, failed: false, hasResult: false });
+
+    expect(
+      researchViewState({
+        job: { ...job, status: 'completed' },
+        result: apiResearchToResult(content()),
+      })
+    ).toEqual({ active: false, failed: false, hasResult: true });
+
+    expect(
+      researchViewState({ job: { ...job, status: 'failed' }, result: null })
+    ).toEqual({ active: false, failed: true, hasResult: false });
+  });
+
+  it('labels research progress without internal details', () => {
+    expect(researchStatusLabel('processing')).toBe(
+      'Researching your destination'
+    );
+    expect(researchStatusLabel('failed')).toBe('Research could not finish');
+    expect(researchStatusLabel(null)).toBe('Research not started');
+    expect(researchStatusLabel('processing')).not.toMatch(/groq|tavily|prompt/i);
+  });
+
+  it('flags results as outdated only when the trip changed afterwards', () => {
+    const jobTime = '2026-11-22T10:00:00Z';
+
+    expect(isResearchOutdated('2026-11-22T10:05:00Z', jobTime)).toBe(true);
+    expect(isResearchOutdated('2026-11-22T09:55:00Z', jobTime)).toBe(false);
+    expect(isResearchOutdated(jobTime, jobTime)).toBe(false);
+    expect(isResearchOutdated(null, jobTime)).toBe(false);
+    expect(isResearchOutdated('not-a-date', jobTime)).toBe(false);
+  });
+
+  it('formats money and source labels safely', () => {
+    expect(formatResearchMoney(2000, 'USD')).toContain('2,000');
+    expect(formatResearchMoney(1200, null)).toBe('1,200');
+    expect(formatResearchMoney(null, 'USD')).toBeNull();
+    expect(sourceCategoryLabel('official')).toBe('Official');
+    expect(formatResearchDate('not-a-date')).toBe('');
+  });
+
+  it('maps research job with stages', () => {
+    const apiJob = {
+      id: 'job-1',
+      trip_id: 'trip-1',
+      status: 'processing' as const,
+      stages: [
+        {
+          key: 'preferences',
+          label: 'Understanding preferences',
+          status: 'completed' as const,
+          description: 'Confirmed',
+        },
+        {
+          key: 'destination',
+          label: 'Researching destination',
+          status: 'running' as const,
+          description: 'Overview',
+        },
+      ],
+      created_at: '2026-11-22T10:00:00Z',
+      updated_at: '2026-11-22T10:01:00Z',
+    };
+    const mapped = mapResearchJob(apiJob);
+    expect(mapped.stages).toHaveLength(2);
+    expect(mapped.stages?.[0].status).toBe('completed');
+    expect(mapped.stages?.[1].status).toBe('running');
+  });
+});

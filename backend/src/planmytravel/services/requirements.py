@@ -887,9 +887,10 @@ def build_review_message(requirements: TripRequirements, *, intro: str | None = 
 def build_optional_invitation_message() -> str:
     return (
         "Your essential trip details are confirmed! I can start researching with these details.\n\n"
-        "Before I begin, would you like to share any preferences about your interests, "
-        "travel style, accommodation or special requirements?\n\n"
-        'You can provide as many as you\'d like, or simply say "Start researching" to continue.'
+        "Before I begin, would you like to add any optional preferences? You can share "
+        "interests, travel style, accommodation or special requirements.\n\n"
+        'These are optional — share as many as you like, say "Skip preferences", or '
+        'say "Start researching" to continue.'
     )
 
 

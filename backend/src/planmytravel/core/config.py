@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL, make_url
 
@@ -13,6 +13,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        populate_by_name=True,
     )
 
     app_name: str = "PlanMyTravel API"
@@ -31,6 +32,55 @@ class Settings(BaseSettings):
     llm_timeout: float = 30.0
     llm_max_completion_tokens: int = 2048
     llm_reasoning_effort: str = "low"
+    llm_input_cost_per_million: float | None = Field(default=None, ge=0)
+    llm_output_cost_per_million: float | None = Field(default=None, ge=0)
+
+    # Independent fallback provider (OpenAI-compatible chat completions).
+    fallback_llm_provider: str = ""
+    fallback_llm_api_key: SecretStr = SecretStr("")
+    fallback_llm_base_url: str = ""
+    fallback_llm_model: str = ""
+    fallback_llm_input_cost_per_million: float | None = Field(default=None, ge=0)
+    fallback_llm_output_cost_per_million: float | None = Field(default=None, ge=0)
+
+    # Web research provider.
+    tavily_api_key: SecretStr = SecretStr("")
+    tavily_search_depth: str = "basic"
+    tavily_max_results: int = Field(default=6, ge=1, le=20)
+    tavily_timeout: float = Field(default=30.0, gt=0)
+    tavily_max_retries: int = Field(default=2, ge=0, le=5)
+    tavily_cache_ttl_seconds: int = Field(default=3600, ge=0)
+    tavily_cache_max_entries: int = Field(default=256, ge=1)
+
+    # Provider-independent research search configuration.
+    research_search_provider: str = "tavily"
+    research_max_concurrency: int = Field(default=3, ge=1, le=16)
+    research_max_results_per_query: int = Field(default=6, ge=1, le=20)
+    research_evidence_max_age_days: int = Field(default=30, ge=1, le=3650)
+
+    # Destination research.
+    research_reasoning_effort: str = "low"
+    research_synthesis_max_completion_tokens: int = Field(default=2800, ge=256, le=4096)
+    research_max_sources: int = Field(default=40, ge=1, le=100)
+    research_evidence_max_chars: int = Field(default=3500, ge=500, le=20_000)
+    research_max_concurrent_jobs: int = Field(default=1, ge=1, le=16)
+
+    # Research worker.
+    research_poll_interval: float = Field(
+        default=2.0,
+        gt=0,
+        validation_alias=AliasChoices("RESEARCH_POLL_INTERVAL", "RESEARCH_WORKER_POLL_INTERVAL"),
+    )
+    research_lease_seconds: int = Field(default=180, ge=10)
+    research_max_attempts: int = Field(default=3, ge=1, le=10)
+    research_backoff_base_seconds: float = Field(default=5.0, ge=0)
+    research_backoff_max_seconds: float = Field(default=300.0, ge=0)
+    research_backoff_jitter_seconds: float = Field(default=2.0, ge=0)
+    research_rate_limit_max_wait_seconds: float = Field(default=900.0, ge=0)
+    research_daily_quota_max_wait_seconds: float = Field(default=86_400.0, ge=0)
+    research_provider_cooldown_seconds: float = Field(default=900.0, ge=0)
+    research_job_timeout_seconds: float = Field(default=300.0, gt=0)
+    research_worker_id: str = ""
 
     frontend_url: str = "http://localhost:3000"
     cors_origins: str = "http://localhost:3000"
@@ -40,9 +90,18 @@ class Settings(BaseSettings):
 
     log_level: str = "INFO"
 
-    @field_validator("groq_model", "llm_provider", "app_env")
+    @field_validator(
+        "groq_model",
+        "llm_provider",
+        "app_env",
+        "fallback_llm_provider",
+        "fallback_llm_model",
+        "fallback_llm_base_url",
+        "tavily_search_depth",
+        "research_search_provider",
+    )
     @classmethod
-    def _strip_and_lower(cls, value: str) -> str:
+    def _strip(cls, value: str) -> str:
         return value.strip()
 
     @property
@@ -54,15 +113,66 @@ class Settings(BaseSettings):
     def is_production(self) -> bool:
         return self.app_env.lower() == "production"
 
-    def validate_runtime(self) -> None:
-        """Fail fast when required runtime configuration is absent."""
+    @property
+    def fallback_llm_configured(self) -> bool:
+        return bool(
+            self.fallback_llm_provider
+            or self.fallback_llm_model
+            or self.fallback_llm_base_url
+            or self.fallback_llm_api_key.get_secret_value()
+        )
+
+    @property
+    def research_provider_supported(self) -> bool:
+        return self.research_search_provider.lower() in {"tavily"}
+
+    def fallback_llm_is_complete(self) -> bool:
+        if not self.fallback_llm_configured:
+            return True
+        return bool(
+            self.fallback_llm_provider
+            and self.fallback_llm_model
+            and self.fallback_llm_api_key.get_secret_value()
+            and (self.fallback_llm_base_url or self.fallback_llm_provider.lower() == "openai")
+        )
+
+    def validate_runtime(self, *, require_ai: bool = False, require_research: bool = False) -> None:
+        """Fail fast when required runtime configuration is absent.
+
+        The web app can start without an AI key so users still get a structured
+        "provider not configured" message. Workers that actually need AI calls
+        pass ``require_ai=True``.
+        """
         missing: list[str] = []
         if not self.database_url:
             missing.append("DATABASE_URL")
         if not self.direct_database_url:
             missing.append("DIRECT_DATABASE_URL")
-        if not self.groq_api_key.get_secret_value():
-            missing.append("GROQ_API_KEY")
+        if require_ai or require_research:
+            has_primary = bool(self.groq_api_key.get_secret_value())
+            has_fallback = bool(
+                self.fallback_llm_configured
+                and self.fallback_llm_is_complete()
+                and self.fallback_llm_api_key.get_secret_value()
+            )
+            if not has_primary and not has_fallback:
+                missing.append("GROQ_API_KEY")
+        if require_research:
+            if not self.research_provider_supported:
+                missing.append(
+                    "RESEARCH_SEARCH_PROVIDER (supported: tavily; "
+                    f"got {self.research_search_provider or 'empty'})"
+                )
+            elif (
+                self.research_search_provider.lower() == "tavily"
+                and not self.tavily_api_key.get_secret_value()
+            ):
+                missing.append("TAVILY_API_KEY")
+            if not self.fallback_llm_is_complete():
+                missing.append(
+                    "FALLBACK_LLM_PROVIDER, FALLBACK_LLM_MODEL, FALLBACK_LLM_API_KEY"
+                    " and FALLBACK_LLM_BASE_URL"
+                )
         if missing:
             joined = ", ".join(missing)
             raise RuntimeError(f"Missing required environment variables: {joined}")

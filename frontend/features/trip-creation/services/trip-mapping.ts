@@ -203,12 +203,144 @@ export function apiRequirementsToProfile(
 }
 
 export function apiMessagesToChatMessages(messages: ApiMessage[]): ChatMessage[] {
-  return messages.map((message) => ({
-    id: message.id,
-    role: message.role,
-    content: message.content,
-    createdAt: new Date(message.created_at),
-  }));
+  const seen = new Set<string>();
+  const result: ChatMessage[] = [];
+  for (const message of messages) {
+    if (seen.has(message.id)) {
+      continue;
+    }
+    seen.add(message.id);
+    const previous = result[result.length - 1];
+    if (
+      previous &&
+      previous.role === message.role &&
+      previous.content === message.content
+    ) {
+      // Defensive: never render the same turn twice after a retry or replay.
+      continue;
+    }
+    result.push({
+      id: message.id,
+      role: message.role,
+      content: message.content,
+      createdAt: new Date(message.created_at),
+    });
+  }
+  return result;
+}
+
+function updatedField<T>(
+  field: TripProfileField<T>,
+  value: T | null
+): TripProfileField<T> {
+  return {
+    value,
+    status: field.status === 'confirmed' ? 'confirmed' : value == null ? 'unknown' : 'known',
+    source: value == null ? null : 'user',
+    updatedAt: new Date(),
+  };
+}
+
+function numberFrom(value: unknown): number | null {
+  const match = String(value ?? '').match(/\d+/);
+  if (!match) {
+    return null;
+  }
+  const parsed = Number.parseInt(match[0], 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function stringList(value: unknown): string[] | null {
+  if (Array.isArray(value)) {
+    const items = value.filter((item): item is string => typeof item === 'string');
+    return items.length > 0 ? items : null;
+  }
+  if (typeof value === 'string') {
+    const items = value
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean);
+    return items.length > 0 ? items : null;
+  }
+  return null;
+}
+
+function budgetFrom(value: unknown): BudgetValue | null {
+  if (typeof value === 'object' && value !== null) {
+    const budget = value as BudgetValue;
+    if (typeof budget.amount === 'number' && typeof budget.currency === 'string') {
+      return budget;
+    }
+  }
+  return null;
+}
+
+/**
+ * Apply a Trip Details edit locally so the panel reacts immediately.
+ * The server response remains the canonical source and replaces this on success.
+ */
+export function applyOptimisticField(
+  profile: TripProfile,
+  name: TripProfileFieldName,
+  value: unknown
+): TripProfile {
+  const text = typeof value === 'string' ? value.trim() || null : null;
+  switch (name) {
+    case 'destination':
+      return { ...profile, destination: updatedField(profile.destination, text) };
+    case 'duration':
+      return {
+        ...profile,
+        duration: updatedField(
+          profile.duration,
+          value == null || value === '' ? null : String(value)
+        ),
+      };
+    case 'travelDates':
+      return { ...profile, travelDates: updatedField(profile.travelDates, text) };
+    case 'departureLocation':
+      return {
+        ...profile,
+        departureLocation: updatedField(profile.departureLocation, text),
+      };
+    case 'travellers':
+      return {
+        ...profile,
+        travellers: updatedField(
+          profile.travellers,
+          value == null || value === '' ? null : numberFrom(value)
+        ),
+      };
+    case 'budget': {
+      const nextBudget = budgetFrom(value);
+      return {
+        ...profile,
+        budget: nextBudget
+          ? updatedField(profile.budget, nextBudget)
+          : { ...profile.budget, status: 'known', source: 'user', updatedAt: new Date() },
+      };
+    }
+    case 'interests':
+      return { ...profile, interests: updatedField(profile.interests, stringList(value)) };
+    case 'travelStyle':
+      return { ...profile, travelStyle: updatedField(profile.travelStyle, text) };
+    case 'accommodationPreference':
+      return {
+        ...profile,
+        accommodationPreference: updatedField(
+          profile.accommodationPreference,
+          text
+        ),
+      };
+    case 'specialRequirements':
+      return {
+        ...profile,
+        specialRequirements: updatedField(
+          profile.specialRequirements,
+          stringList(value)
+        ),
+      };
+  }
 }
 
 export function apiNextQuestionToQuestion(

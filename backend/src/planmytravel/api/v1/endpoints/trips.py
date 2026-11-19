@@ -1,6 +1,8 @@
+import json
 import uuid
 
 from fastapi import APIRouter, status
+from fastapi.responses import StreamingResponse
 
 from planmytravel.api.deps import GuestSessionId, TripServiceDep
 from planmytravel.schemas.requirements import RequirementsPatch
@@ -53,6 +55,39 @@ async def send_message(
         guest_session_id=guest_session_id,
         content=payload.content,
         client_message_id=payload.client_message_id,
+    )
+
+
+@router.post("/{trip_id}/messages/stream")
+async def send_message_stream(
+    trip_id: uuid.UUID,
+    payload: SendMessageRequest,
+    guest_session_id: GuestSessionId,
+    service: TripServiceDep,
+) -> StreamingResponse:
+    async def event_generator():
+        try:
+            async for event in service.send_message_stream(
+                trip_id=trip_id,
+                guest_session_id=guest_session_id,
+                content=payload.content,
+                client_message_id=payload.client_message_id,
+            ):
+                event_name = event.get("event", "message")
+                data_str = json.dumps(event.get("data", {}))
+                yield f"event: {event_name}\ndata: {data_str}\n\n"
+        except Exception as exc:
+            err_data = json.dumps({"error": str(exc), "code": "stream_error"})
+            yield f"event: message.error\ndata: {err_data}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 

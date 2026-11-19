@@ -11,6 +11,7 @@ from planmytravel.db.base import Base, JSONType, TimestampMixin
 
 if TYPE_CHECKING:
     from planmytravel.models.conversation import Conversation
+    from planmytravel.models.research import ResearchJob, ResearchResult
 
 
 class TripStatus(enum.StrEnum):
@@ -45,6 +46,16 @@ class Trip(TimestampMixin, Base):
         cascade="all, delete-orphan",
         uselist=False,
         lazy="selectin",
+    )
+    research_jobs: Mapped[list["ResearchJob"]] = relationship(
+        back_populates="trip",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    research_results: Mapped[list["ResearchResult"]] = relationship(
+        back_populates="trip",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
     )
 
     __table_args__ = (Index("ix_trips_guest_session_created", "guest_session_id", "created_at"),)

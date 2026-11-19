@@ -8,38 +8,65 @@ import { TripSidebar } from '@/features/trip-creation/components/trip-sidebar';
 import { AssistantChat } from '@/features/trip-creation/components/assistant-chat';
 import { TripContextPanel } from '@/features/trip-creation/components/trip-context-panel';
 import {
+  AttractionsView,
+  BudgetView,
+  ItineraryView,
+  ResearchView,
+} from '@/features/trip-creation/components/trip-sections';
+import {
   apiMessagesToChatMessages,
   apiNextQuestionToQuestion,
   apiRequirementsToProfile,
   apiStatusToCollectionStatus,
+  applyOptimisticField,
   profileUpdateToPatch,
 } from '@/features/trip-creation/services/trip-mapping';
 import {
+  isResearchActive,
+  isResearchOutdated,
+  mapResearchJob,
+  mapResearchResponse,
+} from '@/features/trip-creation/services/research-mapping';
+import {
   clearStoredTripId,
   createTrip,
+  getLatestResearch,
   getStoredGuestSessionId,
   getStoredTripId,
   getTrip,
   patchTripRequirements,
   sendTripMessage,
+  sendTripMessageStream,
+  startResearch,
   storeGuestSessionId,
   storeTripId,
   TripApiError,
   userFacingApiError,
 } from '@/features/trip-creation/services/trip-api';
-import { emptyProfile } from '@/features/trip-creation/types';
+import {
+  emptyProfile,
+  workspaceHref,
+  workspaceViewFromSearch,
+} from '@/features/trip-creation/types';
 import type {
+  ApiAINotice,
   ApiCreateTripResponse,
   ApiTripState,
+  ApiTripStatus,
   ChatMessage,
   CollectionStatus,
+  ResearchState,
   TripProfile,
   TripProfileFieldName,
   TripQuestion,
+  WorkspaceView,
 } from '@/features/trip-creation/types';
 import { cn } from '@/lib/utils';
 
 const INITIAL_PROMPT_STORAGE_KEY = 'planmytravel:initial-prompt';
+const RESEARCH_POLL_INTERVAL_MS = 2500;
+
+const EMPTY_RESEARCH: ResearchState = { job: null, result: null };
 
 interface WorkspaceState {
   tripId: string | null;
@@ -49,8 +76,11 @@ interface WorkspaceState {
   collectionStatus: CollectionStatus;
   currentQuestion: TripQuestion | null;
   isSending: boolean;
+  savingField: TripProfileFieldName | null;
   editField: TripProfileFieldName | null;
   error: string | null;
+  aiNotice: ApiAINotice | null;
+  updatedAt: string | null;
 }
 
 function ThemeToggle() {
@@ -93,8 +123,11 @@ function stateFromTripState(
     collectionStatus: apiStatusToCollectionStatus(data.trip.status),
     currentQuestion: apiNextQuestionToQuestion(data.next_question),
     isSending: false,
+    savingField: null,
     editField: null,
     error: null,
+    aiNotice: data.ai_notice ?? null,
+    updatedAt: data.trip.updated_at,
   };
 }
 
@@ -104,6 +137,7 @@ function stateFromCreate(data: ApiCreateTripResponse): WorkspaceState {
       trip: data.trip,
       messages: data.messages,
       next_question: data.next_question,
+      ai_notice: null,
     },
     data.trip.guest_session_id
   );
@@ -118,8 +152,11 @@ function initialState(): WorkspaceState {
     collectionStatus: 'collecting',
     currentQuestion: null,
     isSending: true,
+    savingField: null,
     editField: null,
     error: null,
+    aiNotice: null,
+    updatedAt: null,
   };
 }
 
@@ -135,6 +172,14 @@ export default function TripNewPage() {
   const [state, setState] = useState<WorkspaceState>(initialState);
   const stateRef = useRef(state);
   const initStartedRef = useRef(false);
+  const [research, setResearch] = useState<ResearchState>(EMPTY_RESEARCH);
+  const [researchError, setResearchError] = useState<string | null>(null);
+  const [view, setView] = useState<WorkspaceView>('overview');
+  const researchRef = useRef<ResearchState>(EMPTY_RESEARCH);
+  const researchStartRef = useRef(false);
+  const researchAutoStartRef = useRef<string | null>(null);
+  const [streamingContent, setStreamingContent] = useState<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const {
     messages,
@@ -151,6 +196,65 @@ export default function TripNewPage() {
     setState(next);
   }, []);
 
+  const applyResearch = useCallback((next: ResearchState) => {
+    researchRef.current = next;
+    setResearch(next);
+  }, []);
+
+  const beginResearch = useCallback(
+    async (tripId: string, guestSessionId: string) => {
+      if (researchStartRef.current) {
+        return;
+      }
+      researchStartRef.current = true;
+      setResearchError(null);
+      try {
+        const job = await startResearch(tripId, guestSessionId);
+        applyResearch({
+          job: mapResearchJob(job),
+          result: researchRef.current.result,
+        });
+      } catch (error) {
+        setResearchError(failureMessage(error));
+      } finally {
+        researchStartRef.current = false;
+      }
+    },
+    [applyResearch]
+  );
+
+  const syncResearch = useCallback(
+    async (
+      tripId: string,
+      guestSessionId: string,
+      tripStatus: ApiTripStatus
+    ) => {
+      if (tripStatus !== 'ready_for_research') {
+        return;
+      }
+      try {
+        const latest = await getLatestResearch(tripId, guestSessionId);
+        const mapped = mapResearchResponse(latest);
+        applyResearch({
+          job: mapped.job,
+          result: mapped.result ?? researchRef.current.result,
+        });
+        if (mapped.job) {
+          researchAutoStartRef.current = tripId;
+          return;
+        }
+        if (researchAutoStartRef.current === tripId) {
+          return;
+        }
+        researchAutoStartRef.current = tripId;
+        await beginResearch(tripId, guestSessionId);
+      } catch {
+        // A transient sync failure is retried the next time the trip state changes.
+      }
+    },
+    [applyResearch, beginResearch]
+  );
+
   const initialize = useCallback(async () => {
     const initialPrompt =
       typeof sessionStorage !== 'undefined'
@@ -164,6 +268,7 @@ export default function TripNewPage() {
       try {
         const data = await getTrip(storedTripId, storedGuestSessionId);
         commit(stateFromTripState(data, storedGuestSessionId));
+        void syncResearch(data.trip.id, storedGuestSessionId, data.trip.status);
         return;
       } catch (error) {
         if (
@@ -210,6 +315,7 @@ export default function TripNewPage() {
         clientMessageId
       );
       commit(stateFromTripState(data, guestSessionId));
+      void syncResearch(data.trip.id, guestSessionId, data.trip.status);
     } catch (error) {
       commit({
         ...stateFromCreate(created),
@@ -218,7 +324,7 @@ export default function TripNewPage() {
         error: failureMessage(error),
       });
     }
-  }, [commit]);
+  }, [commit, syncResearch]);
 
   const runInitialization = useCallback(() => {
     initStartedRef.current = true;
@@ -238,6 +344,23 @@ export default function TripNewPage() {
     runInitialization();
   }, [runInitialization]);
 
+  useEffect(() => {
+    const applyLocation = () => {
+      setView(workspaceViewFromSearch(window.location.search));
+    };
+    applyLocation();
+    window.addEventListener('popstate', applyLocation);
+    return () => window.removeEventListener('popstate', applyLocation);
+  }, []);
+
+  const selectView = useCallback((next: WorkspaceView) => {
+    setView(next);
+    setSidebarOpen(false);
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', workspaceHref(next));
+    }
+  }, []);
+
   const handleRetry = useCallback(() => {
     if (stateRef.current.isSending) {
       return;
@@ -246,6 +369,15 @@ export default function TripNewPage() {
     commit({ ...initialState(), isSending: true });
     runInitialization();
   }, [commit, runInitialization]);
+
+  const handleStopStreaming = useCallback(() => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    setStreamingContent(null);
+    commit({ ...stateRef.current, isSending: false });
+  }, [commit]);
 
   const handleSend = useCallback(
     async (content: string) => {
@@ -271,31 +403,93 @@ export default function TripNewPage() {
         messages: [...current.messages, optimisticMessage],
         isSending: true,
         error: null,
+        aiNotice: null,
       });
+      setStreamingContent('');
+
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
 
       try {
-        const data = await sendTripMessage(
+        let streamText = '';
+        const data = await sendTripMessageStream(
           current.tripId,
           current.guestSessionId,
           trimmed,
-          clientMessageId
+          clientMessageId,
+          {
+            signal: controller.signal,
+            onDelta: (delta) => {
+              streamText += delta;
+              setStreamingContent(streamText);
+            },
+          }
         );
+        abortControllerRef.current = null;
+        setStreamingContent(null);
         commit(stateFromTripState(data, current.guestSessionId));
-      } catch (error) {
-        commit({
-          ...stateRef.current,
-          isSending: false,
-          error: failureMessage(error),
-        });
+        void syncResearch(
+          data.trip.id,
+          current.guestSessionId,
+          data.trip.status
+        );
+      } catch {
+        if (controller.signal.aborted) {
+          abortControllerRef.current = null;
+          setStreamingContent(null);
+          commit({
+            ...stateRef.current,
+            isSending: false,
+          });
+          return;
+        }
+
+        // Streaming failed (e.g. proxy or transport issue). Fall back to non-streaming endpoint.
+        try {
+          const fallbackData = await sendTripMessage(
+            current.tripId,
+            current.guestSessionId,
+            trimmed,
+            clientMessageId
+          );
+          abortControllerRef.current = null;
+          setStreamingContent(null);
+          commit(stateFromTripState(fallbackData, current.guestSessionId));
+          void syncResearch(
+            fallbackData.trip.id,
+            current.guestSessionId,
+            fallbackData.trip.status
+          );
+        } catch (fallbackError) {
+          abortControllerRef.current = null;
+          setStreamingContent(null);
+          commit({
+            ...stateRef.current,
+            isSending: false,
+            error: failureMessage(fallbackError),
+          });
+        }
       }
     },
-    [commit]
+    [commit, syncResearch]
   );
+
+  const handleQuickReply = useCallback((value: string) => {
+    if (stateRef.current.isSending) {
+      return;
+    }
+    setInputValue(value);
+  }, []);
 
   const handleUpdateField = useCallback(
     async (name: TripProfileFieldName, value: unknown) => {
       const current = stateRef.current;
-      if (!current.tripId || !current.guestSessionId || current.isSending) {
+      if (
+        !current.tripId ||
+        !current.guestSessionId ||
+        current.isSending ||
+        current.savingField
+      ) {
         return;
       }
 
@@ -309,30 +503,107 @@ export default function TripNewPage() {
         return;
       }
 
+      const rollbackProfile = current.profile;
+      const patch = update.patch;
+      const guestSessionId = current.guestSessionId;
       commit({
         ...current,
+        profile: applyOptimisticField(current.profile, name, value),
         editField: null,
-        isSending: true,
+        savingField: name,
         error: null,
       });
 
       try {
         const data = await patchTripRequirements(
           current.tripId,
-          current.guestSessionId,
-          update.patch
+          guestSessionId,
+          patch
         );
-        commit(stateFromTripState(data, current.guestSessionId));
+        commit(stateFromTripState(data, guestSessionId));
+        void syncResearch(data.trip.id, guestSessionId, data.trip.status);
       } catch (error) {
         commit({
           ...stateRef.current,
-          isSending: false,
+          profile: rollbackProfile,
+          savingField: null,
           error: failureMessage(error),
         });
       }
     },
-    [commit]
+    [commit, syncResearch]
   );
+
+  const handleRetryResearch = useCallback(() => {
+    const current = stateRef.current;
+    if (!current.tripId || !current.guestSessionId) {
+      return;
+    }
+    setResearchError(null);
+    void beginResearch(current.tripId, current.guestSessionId);
+  }, [beginResearch]);
+
+  const researchStatus = research.job?.status ?? null;
+  const researchJobId = research.job?.id ?? null;
+  const researchOutdated = isResearchOutdated(
+    state.updatedAt,
+    research.job?.createdAt ?? null
+  );
+  const tripId = state.tripId;
+  const guestSessionId = state.guestSessionId;
+
+  useEffect(() => {
+    if (!tripId || !guestSessionId) {
+      return;
+    }
+    if (!isResearchActive(researchStatus)) {
+      return;
+    }
+
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const latest = await getLatestResearch(tripId, guestSessionId);
+        if (cancelled) {
+          return;
+        }
+        const mapped = mapResearchResponse(latest);
+        applyResearch({
+          job: mapped.job,
+          result: mapped.result ?? researchRef.current.result,
+        });
+        if (
+          mapped.job?.status === 'completed' ||
+          mapped.job?.status === 'failed'
+        ) {
+          // The worker adds exactly one completion or failure message.
+          const refreshed = await getTrip(tripId, guestSessionId, 1);
+          if (!cancelled) {
+            commit(stateFromTripState(refreshed, guestSessionId));
+          }
+        }
+      } catch {
+        // Transient polling failures are retried on the next tick.
+      }
+    };
+
+    void poll();
+    const timer = setInterval(() => {
+      void poll();
+    }, RESEARCH_POLL_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [
+    tripId,
+    guestSessionId,
+    researchStatus,
+    researchJobId,
+    applyResearch,
+    commit,
+  ]);
 
   return (
     <div className="bg-background flex h-dvh flex-col overflow-hidden">
@@ -361,6 +632,8 @@ export default function TripNewPage() {
           <TripSidebar
             collapsed={sidebarCollapsed}
             setCollapsed={setSidebarCollapsed}
+            activeView={view}
+            onSelectView={selectView}
           />
         </nav>
         <aside
@@ -419,20 +692,58 @@ export default function TripNewPage() {
             </div>
           </header>
 
-          <AssistantChat
-            messages={messages}
-            isSending={isSending}
-            inputValue={inputValue}
-            onInputChange={setInputValue}
-            onSend={handleSend}
-            currentQuestion={currentQuestion}
-            onQuickReply={(value) => {
-              setInputValue(value);
-            }}
-            collectionStatus={collectionStatus}
-            error={error}
-            onRetry={state.tripId ? undefined : handleRetry}
-          />
+          {view === 'overview' ? (
+            <AssistantChat
+              messages={messages}
+              isSending={isSending}
+              streamingContent={streamingContent}
+              onStopStreaming={handleStopStreaming}
+              inputValue={inputValue}
+              onInputChange={setInputValue}
+              onSend={handleSend}
+              currentQuestion={currentQuestion}
+              onQuickReply={handleQuickReply}
+              collectionStatus={collectionStatus}
+              profile={profile}
+              error={error}
+              aiNotice={state.aiNotice}
+              onRetry={state.tripId ? undefined : handleRetry}
+              research={research}
+              researchOutdated={researchOutdated}
+              researchError={researchError}
+              onRetryResearch={state.tripId ? handleRetryResearch : undefined}
+            />
+          ) : view === 'research' ? (
+            <ResearchView
+              research={research}
+              researchOutdated={researchOutdated}
+              researchError={researchError}
+              loading={!state.tripId && isSending}
+              onRetryResearch={state.tripId ? handleRetryResearch : undefined}
+              onGoToChat={() => selectView('overview')}
+            />
+          ) : view === 'attractions' ? (
+            <AttractionsView
+              research={research}
+              loading={!state.tripId && isSending}
+              onRetryResearch={state.tripId ? handleRetryResearch : undefined}
+              onGoToChat={() => selectView('overview')}
+            />
+          ) : view === 'budget' ? (
+            <BudgetView
+              research={research}
+              profile={profile}
+              loading={!state.tripId && isSending}
+              onRetryResearch={state.tripId ? handleRetryResearch : undefined}
+              onGoToChat={() => selectView('overview')}
+            />
+          ) : (
+            <ItineraryView
+              research={research}
+              loading={!state.tripId && isSending}
+              onGoToChat={() => selectView('overview')}
+            />
+          )}
         </main>
       </div>
     </div>

@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 
 import type { ApiRequirements } from '../../types/api';
 import {
+  apiMessagesToChatMessages,
   apiNextQuestionToQuestion,
   apiRequirementsToProfile,
   apiStatusToCollectionStatus,
+  applyOptimisticField,
   formatBudget,
   formatTravelDates,
   profileUpdateToPatch,
@@ -170,5 +172,70 @@ describe('trip mapping', () => {
       field: 'duration',
       quickReplies: ['3 days', '5 days'],
     });
+  });
+
+  it('deduplicates replayed messages without dropping distinct turns', () => {
+    const messages = apiMessagesToChatMessages([
+      {
+        id: '1',
+        role: 'user',
+        content: 'Japan please',
+        created_at: '2026-11-22T10:00:00Z',
+      },
+      {
+        id: '2',
+        role: 'assistant',
+        content: 'Lovely — Japan it is.',
+        created_at: '2026-11-22T10:00:01Z',
+      },
+      {
+        id: '2',
+        role: 'assistant',
+        content: 'Lovely — Japan it is.',
+        created_at: '2026-11-22T10:00:01Z',
+      },
+    ]);
+
+    expect(messages.map((message) => message.id)).toEqual(['1', '2']);
+  });
+
+  it('collapses consecutive identical turns from a retried request', () => {
+    const messages = apiMessagesToChatMessages([
+      {
+        id: '1',
+        role: 'user',
+        content: 'Japan please',
+        created_at: '2026-11-22T10:00:00Z',
+      },
+      {
+        id: 'local-1',
+        role: 'user',
+        content: 'Japan please',
+        created_at: '2026-11-22T10:00:00Z',
+      },
+    ]);
+
+    expect(messages).toHaveLength(1);
+  });
+
+  it('applies panel edits optimistically and marks them user-sourced', () => {
+    const profile = apiRequirementsToProfile(requirements, 'ready_for_research');
+
+    const updated = applyOptimisticField(profile, 'destination', 'Portugal');
+
+    expect(updated.destination.value).toBe('Portugal');
+    expect(updated.destination.source).toBe('user');
+    expect(updated.destination.status).toBe('confirmed');
+    expect(updated.departureLocation.value).toBe('India');
+  });
+
+  it('coerces optimistic traveller and interest edits', () => {
+    const profile = apiRequirementsToProfile(requirements, 'collecting');
+
+    const travellers = applyOptimisticField(profile, 'travellers', '4 people');
+    const interests = applyOptimisticField(profile, 'interests', 'food, museums');
+
+    expect(travellers.travellers.value).toBe(4);
+    expect(interests.interests.value).toEqual(['food', 'museums']);
   });
 });

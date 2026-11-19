@@ -1,0 +1,236 @@
+from __future__ import annotations
+
+import uuid
+from collections.abc import AsyncIterator
+from datetime import date
+from typing import Any
+
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from planmytravel.ai.research.engine import assemble_research, build_incomplete_research
+from planmytravel.core.config import Settings, get_settings
+from planmytravel.db.session import get_session
+from planmytravel.main import create_app
+from planmytravel.models.research import ResearchJob
+from planmytravel.models.trip import Trip, TripStatus
+from planmytravel.repositories.research import (
+    ResearchJobRepository,
+    ResearchResultRepository,
+)
+from planmytravel.schemas.requirements import (
+    Budget,
+    BudgetBasis,
+    TravelDatePrecision,
+    TravelDates,
+    TripRequirements,
+)
+from tests.unit.test_research_engine import make_draft, make_source
+
+
+@pytest_asyncio.fixture
+async def client(db_session: AsyncSession, settings: Settings) -> AsyncIterator[AsyncClient]:
+    app = create_app()
+    app.dependency_overrides[get_session] = lambda: db_session
+    app.dependency_overrides[get_settings] = lambda: settings
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as async_client:
+        yield async_client
+
+
+def full_requirements() -> TripRequirements:
+    return TripRequirements(
+        destination="Japan",
+        duration_days=5,
+        travel_dates=TravelDates(
+            precision=TravelDatePrecision.EXACT,
+            start_date=date(2027, 4, 1),
+            end_date=date(2027, 4, 6),
+        ),
+        departure_location="Delhi",
+        travellers=2,
+        budget=Budget(amount=3000, currency="USD", basis=BudgetBasis.TOTAL),
+    )
+
+
+async def make_trip(
+    session: AsyncSession,
+    *,
+    guest_session_id: uuid.UUID | None = None,
+    status: TripStatus = TripStatus.READY_FOR_RESEARCH,
+    requirements: dict[str, Any] | None = None,
+) -> Trip:
+    trip = Trip(
+        guest_session_id=guest_session_id or uuid.uuid4(),
+        status=status,
+        requirements=requirements
+        if requirements is not None
+        else full_requirements().model_dump(mode="json"),
+    )
+    session.add(trip)
+    await session.flush()
+    return trip
+
+
+def headers(guest_session_id: uuid.UUID) -> dict[str, str]:
+    return {"X-Guest-Session-Id": str(guest_session_id)}
+
+
+async def test_start_research_returns_202_and_is_idempotent(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    trip = await make_trip(db_session)
+    await db_session.commit()
+
+    response = await client.post(
+        f"/api/v1/trips/{trip.id}/research", headers=headers(trip.guest_session_id)
+    )
+    assert response.status_code == 202
+    payload = response.json()
+    assert payload["status"] == "pending"
+    assert payload["trip_id"] == str(trip.id)
+
+    duplicate = await client.post(
+        f"/api/v1/trips/{trip.id}/research", headers=headers(trip.guest_session_id)
+    )
+    assert duplicate.status_code == 202
+    assert duplicate.json()["id"] == payload["id"]
+
+
+async def test_start_research_requires_ready_trip(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    trip = await make_trip(db_session, status=TripStatus.COLLECTING)
+    await db_session.commit()
+
+    response = await client.post(
+        f"/api/v1/trips/{trip.id}/research", headers=headers(trip.guest_session_id)
+    )
+
+    assert response.status_code == 409
+    assert response.json()["code"] == "invalid_state_transition"
+
+
+async def test_research_endpoints_enforce_ownership(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    trip = await make_trip(db_session)
+    await db_session.commit()
+
+    other_guest = uuid.uuid4()
+    response = await client.post(f"/api/v1/trips/{trip.id}/research", headers=headers(other_guest))
+    assert response.status_code == 404
+
+    missing = await client.get(f"/api/v1/trips/{trip.id}/research")
+    assert missing.status_code == 401
+
+
+async def test_latest_and_specific_research_return_persisted_result(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    trip = await make_trip(db_session)
+    await db_session.commit()
+
+    started = await client.post(
+        f"/api/v1/trips/{trip.id}/research", headers=headers(trip.guest_session_id)
+    )
+    job_id = uuid.UUID(started.json()["id"])
+
+    latest = await client.get(
+        f"/api/v1/trips/{trip.id}/research", headers=headers(trip.guest_session_id)
+    )
+    assert latest.status_code == 200
+    assert latest.json()["job"]["id"] == str(job_id)
+    assert latest.json()["result"] is None
+
+    content = assemble_research(
+        make_draft(),
+        [make_source()],
+        full_requirements(),
+    )
+    payload = content.model_dump(mode="json")
+    sources = payload.pop("sources")
+    jobs = ResearchJobRepository(db_session)
+    results = ResearchResultRepository(db_session)
+    job = await db_session.get(ResearchJob, job_id)
+    assert job is not None
+    await results.add(
+        job_id=job.id,
+        trip_id=trip.id,
+        result=payload,
+        sources=sources,
+        schema_version=content.schema_version,
+    )
+    await jobs.mark_completed(job=job)
+    await db_session.commit()
+
+    latest = await client.get(
+        f"/api/v1/trips/{trip.id}/research", headers=headers(trip.guest_session_id)
+    )
+    assert latest.status_code == 200
+    body = latest.json()
+    assert body["job"]["status"] == "completed"
+    assert body["result"]["destination"] == "Japan"
+    assert body["result"]["sources"][0]["domain"] == "example.com"
+    assert body["result"]["local_experiences"][0]["name"] == "Nishiki Market"
+    assert body["result"]["sources"][0]["verification"] == "unverified"
+    assert body["result"]["synthesis_status"] == "complete"
+
+    specific = await client.get(
+        f"/api/v1/trips/{trip.id}/research/{job_id}",
+        headers=headers(trip.guest_session_id),
+    )
+    assert specific.status_code == 200
+    assert specific.json()["result"]["budget"]["stated_budget"]["currency"] == "USD"
+
+    unknown = await client.get(
+        f"/api/v1/trips/{trip.id}/research/{uuid.uuid4()}",
+        headers=headers(trip.guest_session_id),
+    )
+    assert unknown.status_code == 404
+
+
+async def test_incomplete_research_is_served_without_invented_content(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    trip = await make_trip(db_session)
+    await db_session.commit()
+
+    started = await client.post(
+        f"/api/v1/trips/{trip.id}/research", headers=headers(trip.guest_session_id)
+    )
+    job_id = uuid.UUID(started.json()["id"])
+
+    content = build_incomplete_research(
+        [make_source()],
+        full_requirements(),
+        reason="The personalized summary is temporarily unavailable.",
+    )
+    payload = content.model_dump(mode="json")
+    sources = payload.pop("sources")
+    jobs = ResearchJobRepository(db_session)
+    results = ResearchResultRepository(db_session)
+    job = await db_session.get(ResearchJob, job_id)
+    assert job is not None
+    await results.add(
+        job_id=job.id,
+        trip_id=trip.id,
+        result=payload,
+        sources=sources,
+        schema_version=content.schema_version,
+    )
+    await jobs.mark_completed(job=job)
+    await db_session.commit()
+
+    latest = await client.get(
+        f"/api/v1/trips/{trip.id}/research", headers=headers(trip.guest_session_id)
+    )
+
+    body = latest.json()
+    assert body["job"]["status"] == "completed"
+    assert body["result"]["synthesis_status"] == "incomplete"
+    assert body["result"]["attractions"] == []
+    assert body["result"]["research_notes"]
+    assert body["result"]["sources"][0]["url"] == "https://example.com/s1"

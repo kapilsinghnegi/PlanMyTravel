@@ -45,10 +45,18 @@ class NextQuestion(BaseModel):
     type: Literal["text", "choice", "number"]
 
 
+class AINotice(BaseModel):
+    """A user-safe, non-fatal notice about the AI provider."""
+
+    code: str
+    message: str
+
+
 class TripStateResponse(BaseModel):
     trip: TripResponse
     messages: list[MessageResponse]
     next_question: NextQuestion | None = None
+    ai_notice: AINotice | None = None
 
 
 class MessagesResponse(BaseModel):
