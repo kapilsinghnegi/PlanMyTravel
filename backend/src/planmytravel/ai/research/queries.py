@@ -13,12 +13,13 @@ from datetime import date
 from planmytravel.ai.research.brief import ResearchBrief
 from planmytravel.core.config import Settings
 
-# The six core categories always searched. Visa and weather are added only when
-# the traveller supplied the information needed to make those queries useful.
+# Core categories searched across all trips.
 CORE_SECTIONS: tuple[str, ...] = (
     "overview",
     "attractions",
     "local_experiences",
+    "restaurants",
+    "day_trips",
     "transportation",
     "accommodation",
     "costs",
@@ -104,7 +105,7 @@ def build_queries(brief: ResearchBrief, settings: Settings) -> list[ResearchQuer
             "overview",
             _join(
                 destination,
-                "travel guide overview highlights and local culture",
+                "travel guide overview highlights neighbourhoods and local culture",
                 season,
                 str(year),
             ),
@@ -112,7 +113,7 @@ def build_queries(brief: ResearchBrief, settings: Settings) -> list[ResearchQuer
         (
             "attractions",
             _join(
-                "best attractions and things to do in",
+                "top attractions landmarks opening hours and entry fees in",
                 destination,
                 interests,
                 style,
@@ -123,9 +124,27 @@ def build_queries(brief: ResearchBrief, settings: Settings) -> list[ResearchQuer
             "local_experiences",
             _join(
                 destination,
-                "local food markets neighbourhood experiences and hidden gems",
+                "local experiences tours markets and cultural activities",
                 interests,
                 style,
+                str(year),
+            ),
+        ),
+        (
+            "restaurants",
+            _join(
+                "best restaurants local food cafes and dining areas in",
+                destination,
+                style,
+                str(year),
+            ),
+        ),
+        (
+            "day_trips",
+            _join(
+                "best day trips excursions and nearby hill or scenic spots from",
+                destination,
+                interests,
                 str(year),
             ),
         ),
@@ -133,19 +152,21 @@ def build_queries(brief: ResearchBrief, settings: Settings) -> list[ResearchQuer
             "transportation",
             _join(
                 departure,
-                "travel to",
+                "to",
                 destination,
-                "flights airport transfers public transport and getting around",
+                "flights trains buses airport transfers and local getting around",
             ),
         ),
         (
             "accommodation",
             _join(
-                "where to stay in",
-                destination,
+                "best",
                 accommodation,
+                "and areas to stay in",
+                destination,
                 _traveller_phrase(travellers),
                 budget,
+                "nightly rates",
             ),
         ),
         (
@@ -160,7 +181,7 @@ def build_queries(brief: ResearchBrief, settings: Settings) -> list[ResearchQuer
             "costs",
             _join(
                 destination,
-                "travel costs daily budget food transport and attraction prices",
+                "travel costs daily budget hotels food transport and attraction ticket prices",
                 budget,
                 season,
                 str(year),

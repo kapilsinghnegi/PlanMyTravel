@@ -42,17 +42,32 @@ _SAFETY_HOSTS = (
 _TOURISM_HINTS = ("visit", "tourism", "travelboard", "welcome", "discover")
 _ACCOMMODATION_HOSTS = (
     "booking.com",
-    "airbnb.",
-    "hostelworld",
     "agoda",
     "expedia.",
-    "hotels.com",
     "trivago",
+    "airbnb.",
+    "hostelworld",
+    "hotels.com",
+)
+_BOOKING_HOSTS = (
+    "viator",
+    "getyourguide",
+    "klook",
+    "makemytrip",
+    "goibibo",
+    "skyscanner",
+    "kayak",
+)
+_REVIEW_HOSTS = (
+    "tripadvisor",
+    "yelp",
+    "zomato",
 )
 _TRANSPORT_HOSTS = (
     "rome2rio",
     "seat61",
     "trainline",
+    "irctc",
     "rail",
     "transit",
     "transport",
@@ -61,7 +76,6 @@ _TRANSPORT_HOSTS = (
 )
 _FOOD_HOSTS = ("michelin", "eater", "food", "restaurant", "cafe", "timeout")
 _GUIDE_HOSTS = (
-    "tripadvisor",
     "lonelyplanet",
     "wikivoyage",
     "culturetrip",
@@ -76,7 +90,9 @@ _CATEGORY_BASE_CONFIDENCE: dict[SourceCategory, float] = {
     SourceCategory.TOURISM: 0.8,
     SourceCategory.SAFETY: 0.85,
     SourceCategory.TRANSPORT: 0.75,
+    SourceCategory.BOOKING: 0.72,
     SourceCategory.ACCOMMODATION: 0.7,
+    SourceCategory.REVIEW: 0.65,
     SourceCategory.GUIDE: 0.65,
     SourceCategory.FOOD: 0.6,
     SourceCategory.OTHER: 0.5,
@@ -107,6 +123,10 @@ def classify_source(*, url: str, title: str = "") -> SourceCategory:
         return SourceCategory.SAFETY
     if host.endswith(_OFFICIAL_SUFFIXES):
         return SourceCategory.OFFICIAL
+    if any(marker in host for marker in _BOOKING_HOSTS):
+        return SourceCategory.BOOKING
+    if any(marker in host for marker in _REVIEW_HOSTS):
+        return SourceCategory.REVIEW
     if any(marker in host for marker in _ACCOMMODATION_HOSTS):
         return SourceCategory.ACCOMMODATION
     if any(marker in combined for marker in _TRANSPORT_HOSTS):

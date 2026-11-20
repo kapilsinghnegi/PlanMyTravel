@@ -731,6 +731,8 @@ export default function TripNewPage() {
             />
           ) : view === 'budget' ? (
             <BudgetView
+              tripId={state.tripId}
+              guestSessionId={state.guestSessionId}
               research={research}
               profile={profile}
               loading={!state.tripId && isSending}
@@ -739,6 +741,8 @@ export default function TripNewPage() {
             />
           ) : (
             <ItineraryView
+              tripId={state.tripId}
+              guestSessionId={state.guestSessionId}
               research={research}
               loading={!state.tripId && isSending}
               onGoToChat={() => selectView('overview')}

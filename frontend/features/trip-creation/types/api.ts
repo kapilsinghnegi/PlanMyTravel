@@ -114,12 +114,47 @@ export type ApiResearchJobStatus =
 export type ApiResearchSourceCategory =
   | 'official'
   | 'tourism'
+  | 'booking'
+  | 'review'
   | 'guide'
   | 'transport'
   | 'accommodation'
   | 'food'
   | 'safety'
   | 'other';
+
+export type ApiDataConfidence =
+  | 'verified'
+  | 'outdated_possible'
+  | 'estimated'
+  | 'unknown';
+
+export type ApiPriceScope =
+  | 'per_person'
+  | 'per_room_per_night'
+  | 'per_group'
+  | 'one_time'
+  | 'round_trip'
+  | 'daily'
+  | 'unknown';
+
+export type ApiBudgetCompleteness = 'complete' | 'partial' | 'incomplete';
+
+export interface ApiExternalLink {
+  label: string;
+  url: string;
+  provider: string;
+  link_type?: string;
+}
+
+export interface ApiImageMetadata {
+  image_url?: string | null;
+  image_search_url?: string | null;
+  source_name?: string | null;
+  source_url?: string | null;
+  attribution?: string | null;
+  license?: string | null;
+}
 
 export type ApiResearchVerification = 'verified' | 'estimated' | 'unverified';
 
@@ -143,23 +178,95 @@ export interface ApiResearchInsight {
 }
 
 export interface ApiResearchLocalExperience {
+  id?: string | null;
   name: string;
   category: string;
   description: string;
+  location?: string | null;
+  geographic_zone?: string | null;
+  estimated_duration?: string | null;
   price_note: string | null;
+  price_amount?: number | null;
+  price_currency?: string | null;
+  price_scope?: ApiPriceScope;
   best_for: string | null;
+  is_day_trip?: boolean;
+  rating?: number | null;
+  review_count?: number | null;
   source_ids: string[];
+  source_urls?: string[];
+  booking_links?: ApiExternalLink[];
+  image?: ApiImageMetadata | null;
+  last_researched_at?: string | null;
+  confidence_status?: ApiDataConfidence;
 }
 
 export interface ApiResearchAttraction {
+  id?: string | null;
   name: string;
   category: string;
   description: string;
   location: string | null;
+  geographic_zone?: string | null;
+  address?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  opening_hours?: string | null;
   estimated_duration: string | null;
+  estimated_duration_minutes?: number | null;
   price_note: string | null;
+  price_amount?: number | null;
+  price_currency?: string | null;
+  price_scope?: ApiPriceScope;
   best_time: string | null;
+  is_day_trip?: boolean;
+  rating?: number | null;
+  review_count?: number | null;
   source_ids: string[];
+  source_urls?: string[];
+  booking_links?: ApiExternalLink[];
+  image?: ApiImageMetadata | null;
+  last_researched_at?: string | null;
+  confidence_status?: ApiDataConfidence;
+}
+
+export interface ApiResearchRestaurant {
+  id?: string | null;
+  name: string;
+  cuisine?: string;
+  area?: string | null;
+  geographic_zone?: string | null;
+  description: string;
+  meal_types?: string[];
+  price_note?: string | null;
+  price_amount?: number | null;
+  price_currency?: string | null;
+  price_scope?: ApiPriceScope;
+  rating?: number | null;
+  review_count?: number | null;
+  source_ids: string[];
+  booking_links?: ApiExternalLink[];
+  image?: ApiImageMetadata | null;
+  confidence_status?: ApiDataConfidence;
+}
+
+export interface ApiResearchDayTrip {
+  id?: string | null;
+  name: string;
+  region?: string | null;
+  description: string;
+  distance_note?: string | null;
+  travel_time_note?: string | null;
+  recommended_duration?: string | null;
+  price_note?: string | null;
+  price_amount?: number | null;
+  price_currency?: string | null;
+  price_scope?: ApiPriceScope;
+  highlights?: string[];
+  source_ids: string[];
+  booking_links?: ApiExternalLink[];
+  image?: ApiImageMetadata | null;
+  confidence_status?: ApiDataConfidence;
 }
 
 export interface ApiResearchTransportOption {
@@ -170,9 +277,39 @@ export interface ApiResearchTransportOption {
   source_ids: string[];
 }
 
+export interface ApiResearchTransportRoute {
+  id?: string | null;
+  mode: string;
+  departure_location?: string | null;
+  arrival_location?: string | null;
+  operator?: string | null;
+  duration_note?: string | null;
+  price_note?: string | null;
+  price_amount?: number | null;
+  price_currency?: string | null;
+  price_scope?: ApiPriceScope;
+  listing_url?: string | null;
+  source_ids: string[];
+  booking_links?: ApiExternalLink[];
+  confidence_status?: ApiDataConfidence;
+}
+
+export interface ApiResearchTransferOption {
+  name: string;
+  description: string;
+  duration_note?: string | null;
+  price_note?: string | null;
+  price_amount?: number | null;
+  price_currency?: string | null;
+  price_scope?: ApiPriceScope;
+  source_ids: string[];
+}
+
 export interface ApiResearchTransportation {
   overview: string;
   options: ApiResearchTransportOption[];
+  routes?: ApiResearchTransportRoute[];
+  transfers?: ApiResearchTransferOption[];
 }
 
 export interface ApiResearchAccommodationArea {
@@ -181,11 +318,37 @@ export interface ApiResearchAccommodationArea {
   price_range: string | null;
   best_for: string | null;
   source_ids: string[];
+  booking_links?: ApiExternalLink[];
+}
+
+export interface ApiResearchHotelOption {
+  id?: string | null;
+  name: string;
+  area?: string | null;
+  address?: string | null;
+  accommodation_type?: string;
+  description?: string | null;
+  price_per_night?: number | null;
+  currency?: string | null;
+  price_scope?: ApiPriceScope;
+  price_note?: string | null;
+  taxes_note?: string | null;
+  rating?: number | null;
+  review_count?: number | null;
+  provider?: string | null;
+  listing_url?: string | null;
+  booking_links?: ApiExternalLink[];
+  image?: ApiImageMetadata | null;
+  last_checked_at?: string | null;
+  confidence_status?: ApiDataConfidence;
+  matches_budget?: boolean | null;
+  source_ids: string[];
 }
 
 export interface ApiResearchAccommodation {
   overview: string;
   areas: ApiResearchAccommodationArea[];
+  hotels?: ApiResearchHotelOption[];
 }
 
 export interface ApiResearchPracticalInfo {
@@ -203,6 +366,9 @@ export interface ApiResearchPracticalInfo {
 export interface ApiResearchBudgetItem {
   category: string;
   amount: number | null;
+  currency?: string | null;
+  scope?: ApiPriceScope;
+  is_missing?: boolean;
   note: string | null;
 }
 
@@ -220,6 +386,10 @@ export interface ApiResearchBudget {
   notes: string[];
   stated_budget: ApiResearchStatedBudget | null;
   within_budget: boolean | null;
+  completeness_status?: ApiBudgetCompleteness;
+  missing_categories?: string[];
+  remaining_budget?: number | null;
+  unconverted_currencies?: Record<string, number>;
 }
 
 export interface ApiResearchContent {
@@ -229,13 +399,17 @@ export interface ApiResearchContent {
   insights: ApiResearchInsight[];
   attractions: ApiResearchAttraction[];
   local_experiences: ApiResearchLocalExperience[];
+  restaurants?: ApiResearchRestaurant[];
+  day_trips?: ApiResearchDayTrip[];
   transportation: ApiResearchTransportation;
   accommodation: ApiResearchAccommodation;
   practical_info: ApiResearchPracticalInfo;
   budget: ApiResearchBudget;
   sources: ApiResearchSource[];
+  destination_image?: ApiImageMetadata | null;
   synthesis_status: ApiResearchSynthesisStatus;
   research_notes: string[];
+  last_researched_at?: string | null;
   schema_version: string;
   pricing_disclaimer: string;
 }

@@ -1,8 +1,9 @@
 'use client';
 
+import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
-  CalendarDays,
+  CheckCircle2,
   Compass,
   MapPin,
   Search,
@@ -17,19 +18,25 @@ import {
   AlertDescription,
   AlertTitle,
 } from '@/components/ui/alert';
+import { Item, ItemContent, ItemDescription, ItemGroup, ItemTitle } from '@/components/ui/item';
 import {
   ResearchAttractions,
   ResearchBudgetSummary,
+  ResearchDayTrips,
+  ResearchLocalExperiences,
   ResearchResults,
 } from './research-results';
 import { ResearchProgress } from './research-progress';
 import { Spinner } from '@/components/ui/spinner';
 import { formatBudget } from '@/features/trip-creation/services/trip-mapping';
-import { researchViewState } from '@/features/trip-creation/services/research-mapping';
+import { formatResearchMoney, researchViewState } from '@/features/trip-creation/services/research-mapping';
+import { mapItineraryResponse } from '@/features/trip-creation/services/itinerary-mapping';
+import { getActiveItinerary } from '@/features/trip-creation/services/trip-api';
 import type {
   ResearchState,
   TripProfile,
 } from '@/features/trip-creation/types';
+import type { Itinerary } from '@/features/trip-creation/types/itinerary';
 
 interface SectionShellProps {
   title: string;
@@ -127,7 +134,7 @@ export function ResearchView({
   return (
     <SectionShell
       title="Research"
-      description="What we learned about your destination"
+      description="Structured destination guide, hotel comparison, transport routes, and verified sources"
     >
       {researchError && (
         <Alert variant="destructive" className="mb-4 w-full max-w-xl">
@@ -184,6 +191,10 @@ export function AttractionsView({
 }: SectionProps) {
   const { active, failed, hasResult } = researchViewState(research);
   const attractions = research.result?.attractions ?? [];
+  const experiences = research.result?.localExperiences ?? [];
+  const dayTrips = research.result?.dayTrips ?? [];
+  const destination = research.result?.destination;
+  const hasAny = attractions.length > 0 || experiences.length > 0 || dayTrips.length > 0;
 
   if (loading) {
     return (
@@ -197,7 +208,7 @@ export function AttractionsView({
   return (
     <SectionShell
       title="Attractions"
-      description="Places and experiences worth considering"
+      description="Landmarks, local experiences, and day trips organized with hours and discovery links"
     >
       {(active || failed) && (
         <div className="mb-4">
@@ -207,10 +218,21 @@ export function AttractionsView({
           />
         </div>
       )}
-      {attractions.length > 0 ? (
-        <Card className="w-full max-w-2xl">
-          <CardContent className="pt-6">
-            <ResearchAttractions attractions={attractions} />
+      {hasAny ? (
+        <Card className="w-full max-w-3xl">
+          <CardContent className="flex flex-col gap-6 pt-6">
+            <ResearchAttractions
+              attractions={attractions}
+              destination={destination}
+            />
+            <ResearchLocalExperiences
+              experiences={experiences}
+              destination={destination}
+            />
+            <ResearchDayTrips
+              dayTrips={dayTrips}
+              destination={destination}
+            />
           </CardContent>
         </Card>
       ) : (
@@ -236,55 +258,40 @@ export function AttractionsView({
   );
 }
 
-export function ItineraryView({
-  research,
-  loading,
-  onGoToChat,
-}: Pick<SectionProps, 'research' | 'loading' | 'onGoToChat'>) {
-  const { hasResult } = researchViewState(research);
-
-  if (loading) {
-    return (
-      <LoadingSection
-        title="Itinerary"
-        description="A day-by-day plan built from your confirmed details"
-      />
-    );
-  }
-
-  return (
-    <SectionShell
-      title="Itinerary"
-      description="A day-by-day plan built from your confirmed details"
-    >
-      <EmptySection
-        icon={<CalendarDays size={18} />}
-        title="Itinerary hasn't been generated yet"
-        description={
-          hasResult
-            ? 'Your research is ready. Itinerary generation is the next planning step.'
-            : 'Confirm your trip details and complete research before building an itinerary.'
-        }
-        action={
-          <Button type="button" variant="outline" onClick={onGoToChat}>
-            Back to the assistant
-          </Button>
-        }
-      />
-    </SectionShell>
-  );
-}
+export { ItineraryView } from './itinerary-view';
 
 export function BudgetView({
+  tripId,
+  guestSessionId,
   research,
   profile,
   loading,
   onRetryResearch,
   onGoToChat,
-}: SectionProps & { profile: TripProfile }) {
+}: SectionProps & {
+  tripId?: string | null;
+  guestSessionId?: string | null;
+  profile: TripProfile;
+}) {
   const { active, failed, hasResult } = researchViewState(research);
   const researchBudget = research.result?.budget;
   const statedBudget = profile.budget.value;
+  const [activeItinerary, setActiveItinerary] = useState<Itinerary | null>(null);
+
+  useEffect(() => {
+    if (!tripId || !guestSessionId) return;
+    let cancelled = false;
+    void getActiveItinerary(tripId, guestSessionId)
+      .then((res) => {
+        if (!cancelled && res) {
+          setActiveItinerary(mapItineraryResponse(res));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [tripId, guestSessionId]);
 
   if (loading) {
     return (
@@ -295,10 +302,30 @@ export function BudgetView({
     );
   }
 
+  const itineraryBudgetMeta = activeItinerary?.generationMetadata?.budget_analysis as
+    | {
+        total_estimated_cost?: number;
+        currency?: string;
+        completeness_status?: string;
+        is_within_budget?: boolean | null;
+        missing_categories?: string[];
+        explanation?: string;
+        suggestions?: string[];
+        breakdown?: Array<{
+          category: string;
+          amount: number;
+          percentage: number;
+          currency?: string;
+          is_missing?: boolean;
+          note?: string | null;
+        }>;
+      }
+    | undefined;
+
   return (
     <SectionShell
       title="Budget"
-      description="Estimated costs and your stated budget"
+      description="Reconciled cost estimates across flights, stays, meals, transport, and activities"
     >
       {(active || failed) && (
         <div className="mb-4">
@@ -308,48 +335,126 @@ export function BudgetView({
           />
         </div>
       )}
-      {researchBudget ? (
-        <Card className="w-full max-w-2xl">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <Wallet className="text-accent size-4" />
-              Estimated budget
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <ResearchBudgetSummary budget={researchBudget} />
-          </CardContent>
-        </Card>
-      ) : statedBudget ? (
-        <Card className="w-full max-w-lg">
-          <CardHeader>
-            <CardTitle>Your stated budget</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <p className="text-lg font-semibold">{formatBudget(statedBudget)}</p>
-            {!hasResult && (
-              <p className="text-muted-foreground mt-2 text-sm">
-                Research estimates will appear here once research completes.
-              </p>
-            )}
-          </CardContent>
-        </Card>
-      ) : (
-        !active &&
-        !failed && (
-          <EmptySection
-            icon={<Wallet size={18} />}
-            title="No budget yet"
-            description="Share a budget in the conversation, or complete research to see cost estimates."
-            action={
-              <Button type="button" variant="outline" onClick={onGoToChat}>
-                <Compass />
-                Back to the assistant
-              </Button>
-            }
-          />
-        )
-      )}
+
+      <div className="flex flex-col gap-5">
+        {itineraryBudgetMeta && (
+          <Card className="w-full max-w-3xl">
+            <CardHeader>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <CardTitle className="flex items-center gap-2">
+                  <Wallet className="text-accent size-4" />
+                  Active itinerary budget ({activeItinerary?.title})
+                </CardTitle>
+                {itineraryBudgetMeta.completeness_status && (
+                  <Badge variant="outline" className="capitalize">
+                    {itineraryBudgetMeta.completeness_status}
+                  </Badge>
+                )}
+              </div>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-4">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <span className="text-foreground text-xl font-bold">
+                  {formatResearchMoney(
+                    itineraryBudgetMeta.total_estimated_cost ?? activeItinerary?.totalCost ?? null,
+                    itineraryBudgetMeta.currency ?? activeItinerary?.currency ?? 'USD'
+                  ) ?? 'Unavailable'}
+                </span>
+                {itineraryBudgetMeta.is_within_budget === true && (
+                  <Badge variant="secondary" className="gap-1">
+                    <CheckCircle2 className="size-3" />
+                    Within budget
+                  </Badge>
+                )}
+                {itineraryBudgetMeta.is_within_budget === false && (
+                  <Badge variant="destructive">Exceeds target budget</Badge>
+                )}
+              </div>
+
+              {itineraryBudgetMeta.explanation && (
+                <p className="text-muted-foreground text-xs leading-relaxed">
+                  {itineraryBudgetMeta.explanation}
+                </p>
+              )}
+
+              {itineraryBudgetMeta.breakdown && itineraryBudgetMeta.breakdown.length > 0 && (
+                <ItemGroup className="gap-2">
+                  {itineraryBudgetMeta.breakdown.map((b) => (
+                    <Item key={b.category} variant="outline" size="sm">
+                      <ItemContent>
+                        <ItemTitle>{b.category}</ItemTitle>
+                        {b.note && <ItemDescription>{b.note}</ItemDescription>}
+                      </ItemContent>
+                      <span className="text-sm font-medium">
+                        {b.is_missing
+                          ? 'Unverified'
+                          : (formatResearchMoney(
+                              b.amount,
+                              b.currency ?? itineraryBudgetMeta.currency ?? 'USD'
+                            ) ?? '—')}
+                      </span>
+                    </Item>
+                  ))}
+                </ItemGroup>
+              )}
+
+              {itineraryBudgetMeta.suggestions && itineraryBudgetMeta.suggestions.length > 0 && (
+                <div className="bg-muted/40 rounded-md p-3 text-xs">
+                  <p className="text-foreground font-medium">Cost-saving suggestions</p>
+                  <ul className="text-muted-foreground mt-1 list-disc space-y-1 pl-4">
+                    {itineraryBudgetMeta.suggestions.map((tip) => (
+                      <li key={tip}>{tip}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        )}
+
+        {researchBudget ? (
+          <Card className="w-full max-w-3xl">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Wallet className="text-accent size-4" />
+                Destination research budget estimate
+              </CardTitle>
+            </CardHeader>
+            <CardContent>
+              <ResearchBudgetSummary budget={researchBudget} />
+            </CardContent>
+          </Card>
+        ) : statedBudget ? (
+          <Card className="w-full max-w-lg">
+            <CardHeader>
+              <CardTitle>Your stated budget</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <p className="text-lg font-semibold">{formatBudget(statedBudget)}</p>
+              {!hasResult && (
+                <p className="text-muted-foreground mt-2 text-sm">
+                  Research estimates will appear here once research completes.
+                </p>
+              )}
+            </CardContent>
+          </Card>
+        ) : (
+          !active &&
+          !failed && (
+            <EmptySection
+              icon={<Wallet size={18} />}
+              title="No budget yet"
+              description="Share a budget in the conversation, or complete research to see cost estimates."
+              action={
+                <Button type="button" variant="outline" onClick={onGoToChat}>
+                  <Compass />
+                  Back to the assistant
+                </Button>
+              }
+            />
+          )
+        )}
+      </div>
     </SectionShell>
   );
 }

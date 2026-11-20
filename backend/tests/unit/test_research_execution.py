@@ -253,8 +253,8 @@ async def test_executor_continues_when_one_query_fails(
     content = await executor.run(job_id, requirements)
 
     assert content.destination == "Japan"
-    assert len(web.queries) == 7
-    assert await evidence_count(session_factory) == 6
+    assert len(web.queries) == 9
+    assert await evidence_count(session_factory) == 8
 
 
 async def test_executor_raises_when_no_web_results_are_available(
@@ -366,6 +366,6 @@ async def test_executor_limits_search_concurrency(
 
     await executor.run(job_id, requirements)
 
-    assert len(web.queries) == 7
+    assert len(web.queries) == 9
     assert len(set(web.queries)) == len(web.queries)
     assert web.max_active == 2

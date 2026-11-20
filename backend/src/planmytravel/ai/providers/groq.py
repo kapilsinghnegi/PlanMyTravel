@@ -62,7 +62,9 @@ def to_strict_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
             ref = node.get("$ref")
             if isinstance(ref, str) and ref.startswith("#/$defs/"):
                 name = ref.removeprefix("#/$defs/")
-                return resolve(copy.deepcopy(definitions.get(name, node)))
+                if name in definitions:
+                    return resolve(copy.deepcopy(definitions[name]))
+                return {key: value for key, value in node.items() if key != "$ref"}
             return {key: resolve(value) for key, value in node.items()}
         if isinstance(node, list):
             return [resolve(item) for item in node]
@@ -130,6 +132,28 @@ def _parse_json_content(content: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise json.JSONDecodeError("Expected a JSON object", text, 0)
     return value
+
+
+def _compact_schema_outline(node: Any) -> Any:
+    """Summarize a strict JSON schema into a tiny type/field-name outline for fallback."""
+    if not isinstance(node, dict):
+        return "any"
+    if "enum" in node and isinstance(node["enum"], list):
+        return "|".join("null" if item is None else str(item) for item in node["enum"])
+    if "anyOf" in node and isinstance(node["anyOf"], list):
+        parts = [_compact_schema_outline(variant) for variant in node["anyOf"]]
+        return "|".join(part for part in parts if isinstance(part, str)) or parts[0]
+    node_type = node.get("type")
+    if node_type == "object" or "properties" in node:
+        props = node.get("properties")
+        if isinstance(props, dict):
+            return {key: _compact_schema_outline(val) for key, val in props.items()}
+        return "object"
+    if node_type == "array" or "items" in node:
+        return [_compact_schema_outline(node.get("items", {}))]
+    if isinstance(node_type, str):
+        return node_type
+    return "any"
 
 
 def _is_format_related_bad_request(message: str) -> bool:
@@ -292,7 +316,9 @@ class GroqProvider:
                     and _is_format_related_bad_request(exc.message)
                 ):
                     logger.warning(
-                        "Groq rejected response format strategy %s; trying fallback", strategy
+                        "Groq rejected response format strategy %s (%s); trying fallback",
+                        strategy,
+                        exc.message[:240],
                     )
                     continue
                 raise
@@ -374,6 +400,15 @@ class GroqProvider:
         reasoning_effort: str | None = None,
     ) -> tuple[dict[str, Any], TokenUsage]:
         schema_text = json.dumps(schema, ensure_ascii=False)
+        if len(schema_text) > 4000:
+            fallback_schema_hint = json.dumps(
+                _compact_schema_outline(schema),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        else:
+            fallback_schema_hint = schema_text
+
         prompt = system_prompt
         response_format: dict[str, Any] | None
         if strategy == "json_schema":
@@ -387,18 +422,16 @@ class GroqProvider:
             }
         elif strategy == "json_object":
             prompt = (
-                f"{prompt}\n\nReturn only a complete JSON object matching this schema. "
-                "Include all required sections: destination, overview, highlights, insights, "
-                "attractions, local_experiences, transportation, accommodation, practical_info, "
-                f"budget, and source_usage.\n{schema_text}"
+                f"{prompt}\n\nReturn ONLY a valid JSON object strictly following every exact "
+                "field name and nested object/array structure in this schema outline:\n"
+                f"{fallback_schema_hint}"
             )
             response_format = {"type": "json_object"}
         else:
             prompt = (
-                f"{prompt}\n\nReturn only a complete JSON object matching this schema. "
-                "Include all required sections: destination, overview, highlights, insights, "
-                "attractions, local_experiences, transportation, accommodation, practical_info, "
-                f"budget, and source_usage.\n{schema_text}"
+                f"{prompt}\n\nReturn ONLY a valid JSON object strictly following every exact "
+                "field name and nested object/array structure in this schema outline:\n"
+                f"{fallback_schema_hint}"
             )
             response_format = None
 

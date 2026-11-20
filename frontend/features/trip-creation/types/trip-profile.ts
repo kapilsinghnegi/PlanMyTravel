@@ -60,12 +60,47 @@ export type ResearchJobStatus =
 export type ResearchSourceCategory =
   | 'official'
   | 'tourism'
+  | 'booking'
+  | 'review'
   | 'guide'
   | 'transport'
   | 'accommodation'
   | 'food'
   | 'safety'
   | 'other';
+
+export type DataConfidence =
+  | 'verified'
+  | 'outdated_possible'
+  | 'estimated'
+  | 'unknown';
+
+export type PriceScope =
+  | 'per_person'
+  | 'per_room_per_night'
+  | 'per_group'
+  | 'one_time'
+  | 'round_trip'
+  | 'daily'
+  | 'unknown';
+
+export type BudgetCompleteness = 'complete' | 'partial' | 'incomplete';
+
+export interface ExternalLink {
+  label: string;
+  url: string;
+  provider: string;
+  linkType: string;
+}
+
+export interface ImageMetadata {
+  imageUrl: string | null;
+  imageSearchUrl: string | null;
+  sourceName: string | null;
+  sourceUrl: string | null;
+  attribution: string | null;
+  license: string | null;
+}
 
 export type ResearchVerification = 'verified' | 'estimated' | 'unverified';
 
@@ -89,23 +124,79 @@ export interface ResearchInsight {
 }
 
 export interface ResearchAttraction {
+  id?: string | null;
   name: string;
   category: string;
   description: string;
   location: string | null;
+  geographicZone?: string | null;
+  openingHours?: string | null;
   estimatedDuration: string | null;
   priceNote: string | null;
+  priceAmount?: number | null;
+  priceCurrency?: string | null;
+  priceScope?: PriceScope;
   bestTime: string | null;
+  isDayTrip?: boolean;
+  rating?: number | null;
+  reviewCount?: number | null;
   sourceIds: string[];
+  sourceUrls?: string[];
+  bookingLinks?: ExternalLink[];
+  image?: ImageMetadata | null;
+  confidenceStatus?: DataConfidence;
 }
 
 export interface ResearchLocalExperience {
+  id?: string | null;
   name: string;
   category: string;
   description: string;
+  location?: string | null;
+  geographicZone?: string | null;
+  estimatedDuration?: string | null;
   priceNote: string | null;
   bestFor: string | null;
+  isDayTrip?: boolean;
+  rating?: number | null;
+  reviewCount?: number | null;
   sourceIds: string[];
+  bookingLinks?: ExternalLink[];
+  image?: ImageMetadata | null;
+  confidenceStatus?: DataConfidence;
+}
+
+export interface ResearchRestaurant {
+  id?: string | null;
+  name: string;
+  cuisine: string;
+  area: string | null;
+  geographicZone: string | null;
+  description: string;
+  mealTypes: string[];
+  priceNote: string | null;
+  rating: number | null;
+  reviewCount: number | null;
+  sourceIds: string[];
+  bookingLinks: ExternalLink[];
+  image: ImageMetadata | null;
+  confidenceStatus: DataConfidence;
+}
+
+export interface ResearchDayTrip {
+  id?: string | null;
+  name: string;
+  region: string | null;
+  description: string;
+  distanceNote: string | null;
+  travelTimeNote: string | null;
+  recommendedDuration: string | null;
+  priceNote: string | null;
+  highlights: string[];
+  sourceIds: string[];
+  bookingLinks: ExternalLink[];
+  image: ImageMetadata | null;
+  confidenceStatus: DataConfidence;
 }
 
 export interface ResearchTransportOption {
@@ -116,9 +207,36 @@ export interface ResearchTransportOption {
   sourceIds: string[];
 }
 
+export interface ResearchTransportRoute {
+  id?: string | null;
+  mode: string;
+  departureLocation: string | null;
+  arrivalLocation: string | null;
+  operator: string | null;
+  durationNote: string | null;
+  priceNote: string | null;
+  priceAmount: number | null;
+  priceCurrency: string | null;
+  priceScope: PriceScope;
+  listingUrl: string | null;
+  sourceIds: string[];
+  bookingLinks: ExternalLink[];
+  confidenceStatus: DataConfidence;
+}
+
+export interface ResearchTransferOption {
+  name: string;
+  description: string;
+  durationNote: string | null;
+  priceNote: string | null;
+  sourceIds: string[];
+}
+
 export interface ResearchTransportation {
   overview: string;
   options: ResearchTransportOption[];
+  routes?: ResearchTransportRoute[];
+  transfers?: ResearchTransferOption[];
 }
 
 export interface ResearchAccommodationArea {
@@ -127,11 +245,37 @@ export interface ResearchAccommodationArea {
   priceRange: string | null;
   bestFor: string | null;
   sourceIds: string[];
+  bookingLinks?: ExternalLink[];
+}
+
+export interface ResearchHotelOption {
+  id?: string | null;
+  name: string;
+  area: string | null;
+  address: string | null;
+  accommodationType: string;
+  description: string | null;
+  pricePerNight: number | null;
+  currency: string | null;
+  priceScope: PriceScope;
+  priceNote: string | null;
+  taxesNote: string | null;
+  rating: number | null;
+  reviewCount: number | null;
+  provider: string | null;
+  listingUrl: string | null;
+  bookingLinks: ExternalLink[];
+  image: ImageMetadata | null;
+  lastCheckedAt: string | null;
+  confidenceStatus: DataConfidence;
+  matchesBudget: boolean | null;
+  sourceIds: string[];
 }
 
 export interface ResearchAccommodation {
   overview: string;
   areas: ResearchAccommodationArea[];
+  hotels?: ResearchHotelOption[];
 }
 
 export interface ResearchPracticalInfo {
@@ -149,6 +293,9 @@ export interface ResearchPracticalInfo {
 export interface ResearchBudgetItem {
   category: string;
   amount: number | null;
+  currency?: string | null;
+  scope?: PriceScope;
+  isMissing?: boolean;
   note: string | null;
 }
 
@@ -166,6 +313,10 @@ export interface ResearchBudget {
   notes: string[];
   statedBudget: ResearchStatedBudget | null;
   withinBudget: boolean | null;
+  completenessStatus?: BudgetCompleteness;
+  missingCategories?: string[];
+  remainingBudget?: number | null;
+  unconvertedCurrencies?: Record<string, number>;
 }
 
 export interface ResearchResult {
@@ -175,13 +326,17 @@ export interface ResearchResult {
   insights: ResearchInsight[];
   attractions: ResearchAttraction[];
   localExperiences: ResearchLocalExperience[];
+  restaurants?: ResearchRestaurant[];
+  dayTrips?: ResearchDayTrip[];
   transportation: ResearchTransportation;
   accommodation: ResearchAccommodation;
   practicalInfo: ResearchPracticalInfo;
   budget: ResearchBudget;
   sources: ResearchSource[];
+  destinationImage?: ImageMetadata | null;
   synthesisStatus: ResearchSynthesisStatus;
   researchNotes: string[];
+  lastResearchedAt?: string | null;
   schemaVersion: string;
   pricingDisclaimer: string;
 }

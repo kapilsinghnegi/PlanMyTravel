@@ -11,6 +11,7 @@ import {
   researchStatusLabel,
   researchViewState,
   sourceCategoryLabel,
+  googleImagesSearchUrl,
 } from '../research-mapping';
 
 function content(): ApiResearchContent {
@@ -241,5 +242,58 @@ describe('research mapping', () => {
     expect(mapped.stages).toHaveLength(2);
     expect(mapped.stages?.[0].status).toBe('completed');
     expect(mapped.stages?.[1].status).toBe('running');
+  });
+
+  it('maps v2 structured hotels, restaurants, day trips, and Google Images links', () => {
+    const raw = content();
+    raw.restaurants = [
+      {
+        name: 'Orchard',
+        cuisine: 'Tibetan & Asian',
+        area: 'Rajpur Road',
+        description: 'Popular hill-view dining spot.',
+        source_ids: ['s1'],
+        booking_links: [
+          {
+            label: 'Tripadvisor',
+            url: 'https://www.tripadvisor.com/Search?q=Orchard',
+            provider: 'Tripadvisor',
+          },
+        ],
+      },
+    ];
+    raw.day_trips = [
+      {
+        name: 'Tiger Falls Excursion',
+        region: 'Chakrata',
+        description: 'Scenic waterfall excursion.',
+        distance_note: '~90 km',
+        source_ids: ['s1'],
+      },
+    ];
+    raw.accommodation.hotels = [
+      {
+        name: 'Seyfert Sarovar Premiere',
+        area: 'Rajpur Road',
+        price_per_night: 4200,
+        currency: 'INR',
+        matches_budget: true,
+        rating: 4.3,
+        review_count: 450,
+        source_ids: ['s1'],
+      },
+    ];
+    raw.budget.completeness_status = 'complete';
+    raw.budget.remaining_budget = 500;
+
+    const result = apiResearchToResult(raw);
+    expect(result?.restaurants?.[0].name).toBe('Orchard');
+    expect(result?.dayTrips?.[0].region).toBe('Chakrata');
+    expect(result?.accommodation.hotels?.[0].matchesBudget).toBe(true);
+    expect(result?.budget.completenessStatus).toBe('complete');
+    expect(result?.budget.remainingBudget).toBe(500);
+    expect(googleImagesSearchUrl('Robbers Cave', 'Dehradun')).toBe(
+      'https://www.google.com/search?tbm=isch&q=Robbers%20Cave%20Dehradun'
+    );
   });
 });

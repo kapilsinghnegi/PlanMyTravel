@@ -18,6 +18,7 @@ from planmytravel.core.exceptions import (
     GuestSessionRequiredError,
 )
 from planmytravel.db.session import get_session
+from planmytravel.services.itinerary_service import ItineraryService
 from planmytravel.services.research_service import ResearchService
 from planmytravel.services.trip_service import TripService
 
@@ -78,6 +79,14 @@ def get_research_service(
     return ResearchService(session=session, settings=settings)
 
 
+def get_itinerary_service(
+    session: Annotated[AsyncSession, Depends(get_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ItineraryService:
+    return ItineraryService(session=session, settings=settings)
+
+
 GuestSessionId = Annotated[uuid.UUID, Depends(get_guest_session_id)]
 TripServiceDep = Annotated[TripService, Depends(get_trip_service)]
 ResearchServiceDep = Annotated[ResearchService, Depends(get_research_service)]
+ItineraryServiceDep = Annotated[ItineraryService, Depends(get_itinerary_service)]

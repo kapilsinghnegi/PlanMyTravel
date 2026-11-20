@@ -144,11 +144,19 @@ class ResearchExecutor:
                 completion=completion,
             )
 
+        evidence_dicts = [
+            {
+                "url": str(getattr(item, "url", "") or ""),
+                "title": str(getattr(item, "title", "") or ""),
+            }
+            for item in evidence
+        ]
         return assemble_research(
             draft,
             sources,
             requirements,
             cost_evidence=cost_evidence,
+            evidence=evidence_dicts,
         )
 
     async def _collect(

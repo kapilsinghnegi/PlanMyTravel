@@ -352,3 +352,58 @@ async def test_stream_text_maps_rate_limit_error() -> None:
 
     assert info.value.category is LLMErrorCategory.RATE_LIMIT_GENERIC
     assert info.value.retry_after == 5.0
+
+
+def test_strict_schema_ignores_missing_defs_without_recursing() -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "item": {"$ref": "#/$defs/MissingDef", "type": "string"},
+        },
+        "$defs": {},
+    }
+
+    strict = to_strict_json_schema(schema)
+
+    assert "$ref" not in strict["properties"]["item"]
+    assert strict["properties"]["item"]["type"] == "string"
+
+
+async def test_generate_json_large_schema_fallback_preserves_nested_fields() -> None:
+    large_schema = {
+        "type": "object",
+        "properties": {
+            "attractions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "category": {"type": "string"},
+                        "geographic_zone": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    },
+                },
+            },
+            **{f"extra_padding_field_{idx}": {"type": "string"} for idx in range(120)},
+        },
+    }
+    client = FakeClient(
+        [
+            bad_request("invalid JSON schema for response_format"),
+            Completion(json.dumps({"attractions": []})),
+        ]
+    )
+    provider = GroqProvider(make_settings(), client=client)
+
+    result = await provider.generate_json(
+        system_prompt="prompt",
+        messages=[{"role": "user", "content": "hi"}],
+        schema=large_schema,
+        schema_name="large_schema",
+    )
+
+    assert result == {"attractions": []}
+    fallback_prompt = client.chat.completions.requests[1]["messages"][0]["content"]
+    assert '"geographic_zone":"string|null"' in fallback_prompt
+    assert '"category":"string"' in fallback_prompt
+    assert len(fallback_prompt) < len(json.dumps(large_schema))

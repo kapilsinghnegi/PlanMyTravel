@@ -10,9 +10,10 @@ from planmytravel.ai.research.web.factory import build_web_research_provider
 from planmytravel.core.config import get_settings
 from planmytravel.core.logging import configure_logging
 from planmytravel.db.session import create_engine, create_session_factory
+from planmytravel.services.itinerary_execution import ItineraryExecutor
 from planmytravel.services.research_execution import ResearchExecutor
 from planmytravel.services.usage import UsageRecorder
-from planmytravel.worker.runner import ResearchWorker
+from planmytravel.worker.runner import ItineraryWorker, ResearchWorker
 
 
 async def run_worker(*, check_only: bool = False, run_once: bool = False) -> None:
@@ -56,12 +57,24 @@ async def run_worker(*, check_only: bool = False, run_once: bool = False) -> Non
             session_factory=session_factory,
             executor=executor,
         )
+        itinerary_executor = ItineraryExecutor(session_factory=session_factory)
+        itinerary_worker = ItineraryWorker(
+            settings=settings,
+            session_factory=session_factory,
+            executor=itinerary_executor,
+        )
+
         if run_once:
-            processed = await worker.run_once()
-            if not processed:
-                print("No pending research jobs found to process.")
+            processed_res = await worker.run_once()
+            processed_itin = await itinerary_worker.run_once()
+            if not processed_res and not processed_itin:
+                print("No pending research or itinerary jobs found to process.")
         else:
-            await worker.run()
+            stop_event = asyncio.Event()
+            await asyncio.gather(
+                worker.run(stop=stop_event),
+                itinerary_worker.run(stop=stop_event),
+            )
     finally:
         await executor.aclose()
         await engine.dispose()

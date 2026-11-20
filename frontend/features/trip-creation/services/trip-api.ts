@@ -6,6 +6,18 @@ import type {
   ApiTripState,
   RequirementsPatchPayload,
 } from '../types/api';
+import type {
+  ApiActivityCreateRequest,
+  ApiActivityResponse,
+  ApiActivityUpdateRequest,
+  ApiItineraryCreateRequest,
+  ApiItineraryJobResponse,
+  ApiItineraryResponse,
+  ApiItineraryUpdateRequest,
+  ApiItineraryVersionSummary,
+  ItineraryJob,
+} from '../types/itinerary';
+import { mapItineraryJobResponse } from './itinerary-mapping';
 
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, '') ??
@@ -109,7 +121,7 @@ async function parseError(response: Response): Promise<TripApiError> {
 }
 
 interface RequestOptions {
-  method?: 'GET' | 'POST' | 'PATCH';
+  method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
   body?: unknown;
   guestSessionId?: string | null;
   retries?: number;
@@ -147,6 +159,10 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
           continue;
         }
         throw error;
+      }
+
+      if (response.status === 204) {
+        return undefined as T;
       }
 
       return (await response.json()) as T;
@@ -359,6 +375,178 @@ export async function getResearch(
     `/trips/${tripId}/research/${researchId}`,
     { guestSessionId }
   );
+}
+
+export async function getActiveItinerary(
+  tripId: string,
+  guestSessionId: string
+): Promise<ApiItineraryResponse | null> {
+  return request<ApiItineraryResponse | null>(
+    `/trips/${tripId}/itineraries/active`,
+    { guestSessionId }
+  );
+}
+
+export async function listItineraryVersions(
+  tripId: string,
+  guestSessionId: string
+): Promise<ApiItineraryVersionSummary[]> {
+  return request<ApiItineraryVersionSummary[]>(
+    `/trips/${tripId}/itineraries`,
+    { guestSessionId }
+  );
+}
+
+export async function getItinerary(
+  tripId: string,
+  itineraryId: string,
+  guestSessionId: string
+): Promise<ApiItineraryResponse> {
+  return request<ApiItineraryResponse>(
+    `/trips/${tripId}/itineraries/${itineraryId}`,
+    { guestSessionId }
+  );
+}
+
+export async function createItinerary(
+  tripId: string,
+  guestSessionId: string,
+  payload: ApiItineraryCreateRequest
+): Promise<ApiItineraryResponse> {
+  return request<ApiItineraryResponse>(`/trips/${tripId}/itineraries`, {
+    method: 'POST',
+    guestSessionId,
+    body: payload,
+  });
+}
+
+export async function updateItinerary(
+  tripId: string,
+  itineraryId: string,
+  guestSessionId: string,
+  payload: ApiItineraryUpdateRequest
+): Promise<ApiItineraryResponse> {
+  return request<ApiItineraryResponse>(
+    `/trips/${tripId}/itineraries/${itineraryId}`,
+    {
+      method: 'PATCH',
+      guestSessionId,
+      body: payload,
+    }
+  );
+}
+
+export async function addItineraryActivity(
+  tripId: string,
+  itineraryId: string,
+  dayNumber: number,
+  guestSessionId: string,
+  payload: ApiActivityCreateRequest
+): Promise<ApiActivityResponse> {
+  return request<ApiActivityResponse>(
+    `/trips/${tripId}/itineraries/${itineraryId}/days/${dayNumber}/activities`,
+    {
+      method: 'POST',
+      guestSessionId,
+      body: payload,
+    }
+  );
+}
+
+export async function updateItineraryActivity(
+  tripId: string,
+  itineraryId: string,
+  activityId: string,
+  guestSessionId: string,
+  payload: ApiActivityUpdateRequest
+): Promise<ApiActivityResponse> {
+  return request<ApiActivityResponse>(
+    `/trips/${tripId}/itineraries/${itineraryId}/activities/${activityId}`,
+    {
+      method: 'PATCH',
+      guestSessionId,
+      body: payload,
+    }
+  );
+}
+
+export async function deleteItineraryActivity(
+  tripId: string,
+  itineraryId: string,
+  activityId: string,
+  guestSessionId: string
+): Promise<void> {
+  return request<void>(
+    `/trips/${tripId}/itineraries/${itineraryId}/activities/${activityId}`,
+    {
+      method: 'DELETE',
+      guestSessionId,
+    }
+  );
+}
+
+export async function reorderItineraryActivities(
+  tripId: string,
+  itineraryId: string,
+  dayNumber: number,
+  guestSessionId: string,
+  activityIds: string[]
+): Promise<ApiActivityResponse[]> {
+  return request<ApiActivityResponse[]>(
+    `/trips/${tripId}/itineraries/${itineraryId}/days/${dayNumber}/reorder`,
+    {
+      method: 'POST',
+      guestSessionId,
+      body: { activity_ids: activityIds },
+    }
+  );
+}
+
+export async function startItineraryGeneration(
+  tripId: string,
+  guestSessionId: string
+): Promise<ItineraryJob> {
+  const response = await request<ApiItineraryJobResponse>(
+    `/trips/${tripId}/itinerary-jobs`,
+    {
+      method: 'POST',
+      guestSessionId,
+    }
+  );
+  return mapItineraryJobResponse(response);
+}
+
+export async function getLatestItineraryJob(
+  tripId: string,
+  guestSessionId: string
+): Promise<ItineraryJob | null> {
+  const response = await request<ApiItineraryJobResponse | null>(
+    `/trips/${tripId}/itinerary-jobs/latest`,
+    {
+      guestSessionId,
+    }
+  );
+  if (!response) {
+    return null;
+  }
+  return mapItineraryJobResponse(response);
+}
+
+export async function submitAttractionReview(
+  tripId: string,
+  guestSessionId: string,
+  jobId: string,
+  selections: Record<string, string>
+): Promise<ItineraryJob> {
+  const response = await request<ApiItineraryJobResponse>(
+    `/trips/${tripId}/itinerary-jobs/${jobId}/review`,
+    {
+      method: 'POST',
+      guestSessionId,
+      body: { selections },
+    }
+  );
+  return mapItineraryJobResponse(response);
 }
 
 const SAFE_ERROR_MESSAGES: Record<string, string> = {

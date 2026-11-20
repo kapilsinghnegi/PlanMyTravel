@@ -18,10 +18,12 @@ from planmytravel.ai.research.engine import build_incomplete_research
 from planmytravel.ai.research.sources import sources_from_evidence
 from planmytravel.ai.research.web.types import WebResearchFailure
 from planmytravel.core.config import Settings
+from planmytravel.models.itinerary import ItineraryGenerationJob
 from planmytravel.models.message import MessageRole
 from planmytravel.models.research import ResearchJob, ResearchJobStatus
 from planmytravel.models.trip import Trip
 from planmytravel.repositories.conversations import ConversationRepository
+from planmytravel.repositories.itinerary_job import ItineraryJobRepository
 from planmytravel.repositories.messages import MessageRepository
 from planmytravel.repositories.research import (
     ResearchEvidenceRepository,
@@ -30,6 +32,7 @@ from planmytravel.repositories.research import (
 )
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import ResearchContent, SynthesisStatus
+from planmytravel.services.itinerary_execution import ItineraryExecutor
 from planmytravel.services.research_execution import ResearchExecutor
 
 logger = logging.getLogger(__name__)
@@ -433,4 +436,135 @@ class ResearchJobTimeoutError(Exception):
     """Raised when a research job exceeds its processing budget."""
 
 
-__all__ = ["LeaseLostError", "ResearchJobTimeoutError", "ResearchWorker"]
+class ItineraryWorker:
+    """Polls the durable queue and executes itinerary generation and attraction shortlisting."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        session_factory: async_sessionmaker[AsyncSession],
+        executor: ItineraryExecutor,
+        worker_id: str | None = None,
+    ) -> None:
+        self.settings = settings
+        self.session_factory = session_factory
+        self.executor = executor
+        self.worker_id = worker_id or ResearchWorker._default_worker_id()
+        self._stop = asyncio.Event()
+
+    async def run(self, *, stop: asyncio.Event | None = None) -> None:
+        if stop is not None:
+            self._stop = stop
+
+        logger.info("Itinerary worker %s started", self.worker_id)
+        stop_task = asyncio.create_task(self._stop.wait())
+        try:
+            while not self._stop.is_set():
+                await self._reap_exhausted()
+                job = await self._claim()
+                if job is not None:
+                    await self._process(job)
+                else:
+                    await asyncio.wait({stop_task}, timeout=self.settings.research_poll_interval)
+        finally:
+            stop_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await stop_task
+            logger.info("Itinerary worker %s stopped", self.worker_id)
+
+    async def run_once(self) -> bool:
+        await self._reap_exhausted()
+        job = await self._claim()
+        if job is None:
+            return False
+        await self._process(job)
+        return True
+
+    async def _reap_exhausted(self) -> None:
+        async with self.session_factory() as session:
+            jobs = ItineraryJobRepository(session)
+            reaped = await jobs.reap_exhausted()
+            await session.commit()
+        if reaped:
+            logger.info("Marked %s exhausted itinerary job(s) as failed", reaped)
+
+    async def _claim(self) -> ItineraryGenerationJob | None:
+        async with self.session_factory() as session:
+            jobs = ItineraryJobRepository(session)
+            job = await jobs.claim_next(
+                worker_id=self.worker_id,
+                lease_seconds=self.settings.research_lease_seconds,
+            )
+            await session.commit()
+        if job is not None:
+            logger.info(
+                "Claimed itinerary job %s for trip %s (status: %s, attempt %s/%s)",
+                job.id,
+                job.trip_id,
+                job.status,
+                job.attempts,
+                job.max_attempts,
+            )
+        return job
+
+    async def _process(self, job: ItineraryGenerationJob) -> None:
+        work = asyncio.create_task(self.executor.execute_job(job.id, self.worker_id))
+        renew = asyncio.create_task(self._renew_lease_loop(job.id))
+        try:
+            done, _ = await asyncio.wait({work, renew}, return_when=asyncio.FIRST_COMPLETED)
+            if work in done:
+                error = work.exception()
+                if error is not None:
+                    logger.warning("Itinerary job %s failed: %s", job.id, error)
+                    async with self.session_factory() as session:
+                        jobs = ItineraryJobRepository(session)
+                        retryable = job.attempts < job.max_attempts
+                        await jobs.mark_failed(
+                            job_id=job.id,
+                            error=str(error)[:MAX_ERROR_LENGTH],
+                            retryable=retryable,
+                            delay_seconds=min(10 * max(1, job.attempts), 60),
+                        )
+                        await session.commit()
+            else:
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+                async with self.session_factory() as session:
+                    jobs = ItineraryJobRepository(session)
+                    await jobs.release_lease(job_id=job.id, worker_id=self.worker_id)
+                    await session.commit()
+        finally:
+            renew.cancel()
+            await asyncio.gather(renew, return_exceptions=True)
+            if not work.done():
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+
+    async def _renew_lease_loop(self, job_id: uuid.UUID) -> None:
+        interval = max(self.settings.research_lease_seconds / 3, 1.0)
+        while True:
+            await asyncio.sleep(interval)
+            if self._stop.is_set():
+                return
+            async with self.session_factory() as session:
+                jobs = ItineraryJobRepository(session)
+                renewed = await jobs.renew_lease(
+                    job_id=job_id,
+                    worker_id=self.worker_id,
+                    lease_seconds=self.settings.research_lease_seconds,
+                )
+                await session.commit()
+            if not renewed:
+                logger.warning(
+                    "Itinerary worker %s lost its lease on job %s", self.worker_id, job_id
+                )
+                return
+
+
+__all__ = [
+    "ItineraryWorker",
+    "LeaseLostError",
+    "ResearchJobTimeoutError",
+    "ResearchWorker",
+]

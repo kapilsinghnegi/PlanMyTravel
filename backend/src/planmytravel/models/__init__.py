@@ -1,4 +1,15 @@
 from planmytravel.models.conversation import Conversation
+from planmytravel.models.itinerary import (
+    ACTIVE_ITINERARY_JOB_STATUSES,
+    CLAIMABLE_ITINERARY_JOB_STATUSES,
+    ActivityType,
+    Itinerary,
+    ItineraryActivity,
+    ItineraryDay,
+    ItineraryGenerationJob,
+    ItineraryJobStatus,
+    ItineraryStatus,
+)
 from planmytravel.models.message import Message, MessageRole
 from planmytravel.models.research import (
     ACTIVE_RESEARCH_JOB_STATUSES,
@@ -12,10 +23,19 @@ from planmytravel.models.trip import Trip, TripStatus
 from planmytravel.models.usage import AIUsageLog
 
 __all__ = [
+    "ACTIVE_ITINERARY_JOB_STATUSES",
     "ACTIVE_RESEARCH_JOB_STATUSES",
+    "CLAIMABLE_ITINERARY_JOB_STATUSES",
     "CLAIMABLE_RESEARCH_JOB_STATUSES",
     "AIUsageLog",
+    "ActivityType",
     "Conversation",
+    "Itinerary",
+    "ItineraryActivity",
+    "ItineraryDay",
+    "ItineraryGenerationJob",
+    "ItineraryJobStatus",
+    "ItineraryStatus",
     "Message",
     "MessageRole",
     "ResearchEvidence",

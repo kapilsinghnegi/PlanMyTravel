@@ -26,6 +26,26 @@ class NotFoundError(AppError):
     code = "not_found"
 
 
+class TripNotFoundError(NotFoundError):
+    def __init__(self, message: str = "Trip not found") -> None:
+        super().__init__(message, code="trip_not_found")
+
+
+class ItineraryNotFoundError(NotFoundError):
+    def __init__(self, message: str = "Itinerary not found") -> None:
+        super().__init__(message, code="itinerary_not_found")
+
+
+class ItineraryDayNotFoundError(NotFoundError):
+    def __init__(self, message: str = "Itinerary day not found") -> None:
+        super().__init__(message, code="itinerary_day_not_found")
+
+
+class ItineraryActivityNotFoundError(NotFoundError):
+    def __init__(self, message: str = "Itinerary activity not found") -> None:
+        super().__init__(message, code="itinerary_activity_not_found")
+
+
 class GuestSessionRequiredError(AppError):
     status_code = status.HTTP_401_UNAUTHORIZED
     code = "guest_session_required"

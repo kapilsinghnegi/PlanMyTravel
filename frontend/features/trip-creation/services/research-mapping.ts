@@ -1,9 +1,14 @@
 import type {
+  ApiExternalLink,
+  ApiImageMetadata,
   ApiResearchContent,
   ApiResearchJob,
   ApiResearchResponse,
 } from '../types/api';
 import type {
+  DataConfidence,
+  ExternalLink,
+  ImageMetadata,
   ResearchJob,
   ResearchJobStatus,
   ResearchResult,
@@ -15,6 +20,8 @@ import type {
 const SOURCE_CATEGORY_LABELS: Record<ResearchSourceCategory, string> = {
   official: 'Official',
   tourism: 'Tourism',
+  booking: 'Booking',
+  review: 'Review',
   guide: 'Guide',
   transport: 'Transport',
   accommodation: 'Stay',
@@ -28,6 +35,66 @@ const VERIFICATION_LABELS: Record<ResearchVerification, string> = {
   estimated: 'Estimated',
   unverified: 'Unverified',
 };
+
+const CONFIDENCE_LABELS: Record<DataConfidence, string> = {
+  verified: 'Verified',
+  outdated_possible: 'Check currency',
+  estimated: 'Estimated',
+  unknown: 'Unverified',
+};
+
+export function googleImagesSearchUrl(
+  name: string,
+  destination?: string | null,
+  category?: string | null
+): string {
+  const parts = [name.trim()];
+  if (destination && destination.trim()) {
+    const dest = destination.trim();
+    if (!name.toLowerCase().includes(dest.toLowerCase())) {
+      parts.push(dest);
+    }
+  }
+  if (category && category.trim()) {
+    const cat = category.trim();
+    if (
+      !name.toLowerCase().includes(cat.toLowerCase()) &&
+      !['attraction', 'landmark', 'experience', 'activity'].includes(cat.toLowerCase())
+    ) {
+      parts.push(cat);
+    }
+  }
+  return `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(parts.join(' '))}`;
+}
+
+function mapExternalLinks(links?: ApiExternalLink[]): ExternalLink[] {
+  return (links ?? []).map((l) => ({
+    label: l.label,
+    url: l.url,
+    provider: l.provider,
+    linkType: l.link_type ?? 'search',
+  }));
+}
+
+function mapImageMetadata(
+  img?: ApiImageMetadata | null,
+  fallbackName?: string,
+  destination?: string
+): ImageMetadata | null {
+  if (!img && !fallbackName) {
+    return null;
+  }
+  return {
+    imageUrl: img?.image_url ?? null,
+    imageSearchUrl:
+      img?.image_search_url ??
+      (fallbackName ? googleImagesSearchUrl(fallbackName, destination) : null),
+    sourceName: img?.source_name ?? null,
+    sourceUrl: img?.source_url ?? null,
+    attribution: img?.attribution ?? null,
+    license: img?.license ?? null,
+  };
+}
 
 export function mapResearchJob(job: ApiResearchJob): ResearchJob {
   return {
@@ -51,8 +118,9 @@ export function apiResearchToResult(
   if (!content) {
     return null;
   }
+  const dest = content.destination;
   return {
-    destination: content.destination,
+    destination: dest,
     overview: content.overview,
     highlights: content.highlights,
     insights: (content.insights ?? []).map((insight) => ({
@@ -60,22 +128,76 @@ export function apiResearchToResult(
       detail: insight.detail,
     })),
     attractions: (content.attractions ?? []).map((attraction) => ({
+      id: attraction.id ?? null,
       name: attraction.name,
       category: attraction.category,
       description: attraction.description,
       location: attraction.location,
+      geographicZone: attraction.geographic_zone ?? null,
+      openingHours: attraction.opening_hours ?? null,
       estimatedDuration: attraction.estimated_duration,
       priceNote: attraction.price_note,
+      priceAmount: attraction.price_amount ?? null,
+      priceCurrency: attraction.price_currency ?? null,
+      priceScope: attraction.price_scope ?? 'per_person',
       bestTime: attraction.best_time,
+      isDayTrip: attraction.is_day_trip ?? false,
+      rating: attraction.rating ?? null,
+      reviewCount: attraction.review_count ?? null,
       sourceIds: attraction.source_ids ?? [],
+      sourceUrls: attraction.source_urls ?? [],
+      bookingLinks: mapExternalLinks(attraction.booking_links),
+      image: mapImageMetadata(attraction.image, attraction.name, dest),
+      confidenceStatus: attraction.confidence_status ?? 'estimated',
     })),
     localExperiences: (content.local_experiences ?? []).map((experience) => ({
+      id: experience.id ?? null,
       name: experience.name,
       category: experience.category,
       description: experience.description,
+      location: experience.location ?? null,
+      geographicZone: experience.geographic_zone ?? null,
+      estimatedDuration: experience.estimated_duration ?? null,
       priceNote: experience.price_note,
       bestFor: experience.best_for,
+      isDayTrip: experience.is_day_trip ?? false,
+      rating: experience.rating ?? null,
+      reviewCount: experience.review_count ?? null,
       sourceIds: experience.source_ids ?? [],
+      bookingLinks: mapExternalLinks(experience.booking_links),
+      image: mapImageMetadata(experience.image, experience.name, dest),
+      confidenceStatus: experience.confidence_status ?? 'estimated',
+    })),
+    restaurants: (content.restaurants ?? []).map((rest) => ({
+      id: rest.id ?? null,
+      name: rest.name,
+      cuisine: rest.cuisine ?? 'Local Cuisine',
+      area: rest.area ?? null,
+      geographicZone: rest.geographic_zone ?? null,
+      description: rest.description,
+      mealTypes: rest.meal_types ?? [],
+      priceNote: rest.price_note ?? null,
+      rating: rest.rating ?? null,
+      reviewCount: rest.review_count ?? null,
+      sourceIds: rest.source_ids ?? [],
+      bookingLinks: mapExternalLinks(rest.booking_links),
+      image: mapImageMetadata(rest.image, rest.name, dest),
+      confidenceStatus: rest.confidence_status ?? 'estimated',
+    })),
+    dayTrips: (content.day_trips ?? []).map((dt) => ({
+      id: dt.id ?? null,
+      name: dt.name,
+      region: dt.region ?? null,
+      description: dt.description,
+      distanceNote: dt.distance_note ?? null,
+      travelTimeNote: dt.travel_time_note ?? null,
+      recommendedDuration: dt.recommended_duration ?? null,
+      priceNote: dt.price_note ?? null,
+      highlights: dt.highlights ?? [],
+      sourceIds: dt.source_ids ?? [],
+      bookingLinks: mapExternalLinks(dt.booking_links),
+      image: mapImageMetadata(dt.image, dt.name, dest),
+      confidenceStatus: dt.confidence_status ?? 'estimated',
     })),
     transportation: {
       overview: content.transportation?.overview ?? '',
@@ -86,6 +208,29 @@ export function apiResearchToResult(
         tips: option.tips,
         sourceIds: option.source_ids ?? [],
       })),
+      routes: (content.transportation?.routes ?? []).map((route) => ({
+        id: route.id ?? null,
+        mode: route.mode,
+        departureLocation: route.departure_location ?? null,
+        arrivalLocation: route.arrival_location ?? null,
+        operator: route.operator ?? null,
+        durationNote: route.duration_note ?? null,
+        priceNote: route.price_note ?? null,
+        priceAmount: route.price_amount ?? null,
+        priceCurrency: route.price_currency ?? null,
+        priceScope: route.price_scope ?? 'round_trip',
+        listingUrl: route.listing_url ?? null,
+        sourceIds: route.source_ids ?? [],
+        bookingLinks: mapExternalLinks(route.booking_links),
+        confidenceStatus: route.confidence_status ?? 'estimated',
+      })),
+      transfers: (content.transportation?.transfers ?? []).map((tr) => ({
+        name: tr.name,
+        description: tr.description,
+        durationNote: tr.duration_note ?? null,
+        priceNote: tr.price_note ?? null,
+        sourceIds: tr.source_ids ?? [],
+      })),
     },
     accommodation: {
       overview: content.accommodation?.overview ?? '',
@@ -95,6 +240,30 @@ export function apiResearchToResult(
         priceRange: area.price_range,
         bestFor: area.best_for,
         sourceIds: area.source_ids ?? [],
+        bookingLinks: mapExternalLinks(area.booking_links),
+      })),
+      hotels: (content.accommodation?.hotels ?? []).map((h) => ({
+        id: h.id ?? null,
+        name: h.name,
+        area: h.area ?? null,
+        address: h.address ?? null,
+        accommodationType: h.accommodation_type ?? 'Hotel',
+        description: h.description ?? null,
+        pricePerNight: h.price_per_night ?? null,
+        currency: h.currency ?? null,
+        priceScope: h.price_scope ?? 'per_room_per_night',
+        priceNote: h.price_note ?? null,
+        taxesNote: h.taxes_note ?? null,
+        rating: h.rating ?? null,
+        reviewCount: h.review_count ?? null,
+        provider: h.provider ?? null,
+        listingUrl: h.listing_url ?? null,
+        bookingLinks: mapExternalLinks(h.booking_links),
+        image: mapImageMetadata(h.image, h.name, dest),
+        lastCheckedAt: h.last_checked_at ?? null,
+        confidenceStatus: h.confidence_status ?? 'estimated',
+        matchesBudget: h.matches_budget ?? null,
+        sourceIds: h.source_ids ?? [],
       })),
     },
     practicalInfo: {
@@ -115,6 +284,9 @@ export function apiResearchToResult(
       breakdown: (content.budget?.breakdown ?? []).map((item) => ({
         category: item.category,
         amount: item.amount,
+        currency: item.currency ?? content.budget?.currency ?? null,
+        scope: item.scope ?? 'one_time',
+        isMissing: item.is_missing ?? false,
         note: item.note,
       })),
       notes: content.budget?.notes ?? [],
@@ -126,6 +298,10 @@ export function apiResearchToResult(
           }
         : null,
       withinBudget: content.budget?.within_budget ?? null,
+      completenessStatus: content.budget?.completeness_status ?? 'partial',
+      missingCategories: content.budget?.missing_categories ?? [],
+      remainingBudget: content.budget?.remaining_budget ?? null,
+      unconvertedCurrencies: content.budget?.unconverted_currencies ?? {},
     },
     sources: (content.sources ?? []).map((source) => ({
       id: source.id,
@@ -138,8 +314,10 @@ export function apiResearchToResult(
       retrievedAt: source.retrieved_at,
       section: source.section,
     })),
+    destinationImage: mapImageMetadata(content.destination_image, dest),
     synthesisStatus: content.synthesis_status ?? 'complete',
     researchNotes: content.research_notes ?? [],
+    lastResearchedAt: content.last_researched_at ?? null,
     schemaVersion: content.schema_version ?? '1.0',
     pricingDisclaimer: content.pricing_disclaimer ?? '',
   };
@@ -248,6 +426,11 @@ export function researchVerificationLabel(
   verification: ResearchVerification
 ): string {
   return VERIFICATION_LABELS[verification] ?? 'Unverified';
+}
+
+export function dataConfidenceLabel(confidence?: DataConfidence | string): string {
+  if (!confidence) return 'Estimated';
+  return CONFIDENCE_LABELS[confidence as DataConfidence] ?? 'Estimated';
 }
 
 export function isResearchIncomplete(result: ResearchResult | null): boolean {

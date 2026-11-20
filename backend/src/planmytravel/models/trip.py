@@ -11,6 +11,7 @@ from planmytravel.db.base import Base, JSONType, TimestampMixin
 
 if TYPE_CHECKING:
     from planmytravel.models.conversation import Conversation
+    from planmytravel.models.itinerary import Itinerary, ItineraryGenerationJob
     from planmytravel.models.research import ResearchJob, ResearchResult
 
 
@@ -56,6 +57,14 @@ class Trip(TimestampMixin, Base):
         back_populates="trip",
         cascade="all, delete-orphan",
         passive_deletes=True,
+    )
+    itineraries: Mapped[list["Itinerary"]] = relationship(
+        back_populates="trip",
+        cascade="all, delete-orphan",
+    )
+    itinerary_jobs: Mapped[list["ItineraryGenerationJob"]] = relationship(
+        back_populates="trip",
+        cascade="all, delete-orphan",
     )
 
     __table_args__ = (Index("ix_trips_guest_session_created", "guest_session_id", "created_at"),)

@@ -5,11 +5,13 @@ import logging
 import re
 from collections.abc import Iterable
 from datetime import date
+from typing import Any
 
 from pydantic import ValidationError
 
 from planmytravel.ai.llm.base import LLMProvider
 from planmytravel.ai.llm.types import LLMCompletion
+from planmytravel.ai.providers.groq import to_strict_json_schema
 from planmytravel.ai.research.brief import ResearchBrief
 from planmytravel.ai.research.findings import format_findings
 from planmytravel.ai.research.prompts import load_research_prompt
@@ -18,6 +20,72 @@ from planmytravel.core.exceptions import AIResponseValidationError
 from planmytravel.schemas.research import ResearchDraft, ResearchSource
 
 logger = logging.getLogger(__name__)
+
+_COMPUTED_ONLY_SCHEMA_FIELDS = frozenset(
+    {
+        "id",
+        "source_urls",
+        "booking_links",
+        "image",
+        "last_researched_at",
+        "last_checked_at",
+        "confidence_status",
+        "matches_budget",
+        "estimated_duration_minutes",
+        "is_missing",
+        # Redundant/secondary fields kept optional on Pydantic ResearchDraft while
+        # keeping Groq's strict json_schema compact under its 8000 TPM budget:
+        "address",
+        "latitude",
+        "longitude",
+        "price_amount",
+        "price_currency",
+        "price_scope",
+        "taxes_note",
+        "listing_url",
+        "highlights",
+        "meal_types",
+    }
+)
+
+_SCHEMA_NOISE_KEYS = frozenset(
+    {
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "minimum",
+        "maximum",
+        "description",
+    }
+)
+
+
+def _prune_schema_node(node: Any, *, root: bool = True) -> Any:
+    """Strip computed fields and verbose validation constraints from LLM JSON schema."""
+    if isinstance(node, dict):
+        cleaned: dict[str, Any] = {}
+        for key, value in node.items():
+            if not root and key in _SCHEMA_NOISE_KEYS:
+                continue
+            if key == "properties" and isinstance(value, dict):
+                cleaned[key] = {
+                    prop_name: _prune_schema_node(prop_schema, root=False)
+                    for prop_name, prop_schema in value.items()
+                    if root or prop_name not in _COMPUTED_ONLY_SCHEMA_FIELDS
+                }
+            elif key == "required" and isinstance(value, list):
+                cleaned[key] = [
+                    item
+                    for item in value
+                    if root or item not in _COMPUTED_ONLY_SCHEMA_FIELDS
+                ]
+            else:
+                cleaned[key] = _prune_schema_node(value, root=False)
+        return cleaned
+    if isinstance(node, list):
+        return [_prune_schema_node(item, root=False) for item in node]
+    return node
 
 
 class ResearchSynthesizer:
@@ -34,9 +102,10 @@ class ResearchSynthesizer:
         evidence: Iterable[object],
         sources: list[ResearchSource],
     ) -> tuple[ResearchDraft, LLMCompletion]:
+        findings_cap = min(self.settings.research_evidence_max_chars, 2000)
         findings = format_findings(
             evidence,
-            max_chars=self.settings.research_evidence_max_chars,
+            max_chars=findings_cap,
         )
         if not findings.strip():
             raise AIResponseValidationError("No research evidence was available to synthesize")
@@ -46,16 +115,15 @@ class ResearchSynthesizer:
             source
             for source in sources
             if not findings_source_ids or source.id in findings_source_ids
-        ][:25]
+        ][:14]
         if not relevant_sources:
-            relevant_sources = sources[:25]
+            relevant_sources = sources[:14]
 
         source_payload = [
             {
                 "id": source.id,
-                "title": source.title[:80],
+                "title": source.title[:65],
                 "verification": source.verification.value,
-                "confidence": source.confidence,
                 "section": source.section,
             }
             for source in relevant_sources
@@ -70,13 +138,19 @@ class ResearchSynthesizer:
                 json.dumps(source_payload, ensure_ascii=False, separators=(",", ":")),
             )
         )
-        schema_dict = ResearchDraft.model_json_schema()
-        schema_json = json.dumps(schema_dict, ensure_ascii=False, separators=(",", ":"))
-        # Groq counts system prompt + schema in the upfront TPM reservation.
-        # Estimate total prompt tokens realistically:
-        total_prompt_chars = len(system_prompt) + len(schema_json)
-        estimated_prompt_tokens = max(1, int(total_prompt_chars / 3.2))
-        available_completion = max(1024, 7500 - estimated_prompt_tokens)
+
+        raw_schema = ResearchDraft.model_json_schema()
+        schema_dict = _prune_schema_node(raw_schema)
+
+        strict_schema_json = json.dumps(
+            to_strict_json_schema(schema_dict),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        # Measure realistic strict-schema + prompt size so Groq stays comfortably under 8000 TPM.
+        total_prompt_chars = len(system_prompt) + len(strict_schema_json)
+        estimated_prompt_tokens = max(1, int(total_prompt_chars / 3.0))
+        available_completion = max(1800, 7400 - estimated_prompt_tokens)
         max_completion_tokens = min(
             self.settings.research_synthesis_max_completion_tokens,
             available_completion,
@@ -86,7 +160,11 @@ class ResearchSynthesizer:
             messages=[
                 {
                     "role": "user",
-                    "content": "Produce the destination research JSON for this traveller now.",
+                    "content": (
+                        "Produce concise, complete destination research JSON including "
+                        "attractions, hotels, restaurants, day_trips, transportation, "
+                        "accommodation, practical_info, and budget."
+                    ),
                 }
             ],
             schema=schema_dict,
