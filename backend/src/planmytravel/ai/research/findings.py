@@ -4,7 +4,26 @@ from collections.abc import Iterable
 
 from planmytravel.ai.research.sources import source_id_for_url
 
-_MAX_CONTENT_PER_ITEM = 500
+_MAX_CONTENT_PER_ITEM = 280
+_LOW_SIGNAL_HOSTS = (
+    "instagram.com",
+    "facebook.com",
+    "tiktok.com",
+    "pinterest.com",
+    "youtube.com",
+    "youtu.be",
+)
+_SECTION_PRIORITY = {
+    "attractions": 0,
+    "day_trips": 1,
+    "accommodation": 2,
+    "costs": 3,
+    "transportation": 4,
+    "restaurants": 5,
+    "local_experiences": 6,
+    "overview": 7,
+    "practical": 8,
+}
 
 
 def _clip(text: str, limit: int) -> str:
@@ -14,12 +33,14 @@ def _clip(text: str, limit: int) -> str:
     return cleaned[: limit - 1].rstrip() + "…"
 
 
-def _evidence_sort_key(item: object) -> tuple[float, float]:
+def _evidence_sort_key(item: object) -> tuple[int, float, float]:
+    url = str(getattr(item, "url", "") or "").lower()
+    is_low_signal = 0 if any(host in url for host in _LOW_SIGNAL_HOSTS) else 1
     ver = str(getattr(item, "verification", "") or "")
     ver_score = 1.0 if ver == "verified" else (0.5 if ver == "estimated" else 0.0)
     conf = getattr(item, "confidence", None)
     conf_score = float(conf) if isinstance(conf, (int, float)) else 0.0
-    return (ver_score, conf_score)
+    return (is_low_signal, ver_score, conf_score)
 
 
 def format_findings(
@@ -30,7 +51,8 @@ def format_findings(
     """Render persisted evidence as bounded, source-linked text for synthesis.
 
     Every block carries the deterministic source id so the model can reference
-    only ids that exist in the retrieved source list.
+    only ids that exist in the retrieved source list, with balanced per-section
+    allocation across all retrieved sections.
     """
     grouped: dict[str, list[object]] = {}
     for item in evidence:
@@ -40,43 +62,47 @@ def format_findings(
     for items in grouped.values():
         items.sort(key=_evidence_sort_key, reverse=True)
 
-    num_sections = max(1, len(grouped))
-    per_section_budget = max(350, max_chars // num_sections)
+    ordered_sections = sorted(
+        grouped.items(),
+        key=lambda pair: (_SECTION_PRIORITY.get(pair[0], 99), pair[0]),
+    )
+    num_sections = max(1, len(ordered_sections))
+    per_section_budget = max(120, max_chars // num_sections)
 
     blocks: list[str] = []
     remaining = max_chars
-    for section, items in grouped.items():
+    for idx, (section, items) in enumerate(ordered_sections):
         heading = f"## {section}"
-        if remaining <= len(heading) + 2:
+        if remaining <= len(heading) + 4:
             break
+        remaining_sections = max(1, num_sections - idx)
+        dynamic_cap = max(per_section_budget, remaining // remaining_sections)
+        section_cap = min(remaining, dynamic_cap)
         section_lines = [heading]
         used = len(heading)
-        section_cap = min(remaining, per_section_budget)
         for item in items:
             if used >= section_cap:
                 break
             url = str(getattr(item, "url", "") or "")
             source_id = source_id_for_url(url) if url else "unknown"
-            title = " ".join(str(getattr(item, "title", "") or "").split()) or url
-            source_type = str(getattr(item, "source_type", "") or "other")
-            confidence = getattr(item, "confidence", None)
-            verification = str(getattr(item, "verification", "") or "unverified")
-            metadata = f"Type: {source_type}; verification: {verification}"
-            if isinstance(confidence, (int, float)):
-                metadata += f"; confidence: {float(confidence):.2f}"
-            header = f"[{source_id}] {title}\nURL: {url}\n{metadata}"
+            title = _clip(str(getattr(item, "title", "") or url), 55)
+            header = f"[{source_id}] {title} ({url})"
             budget = min(remaining - used - 2, section_cap - used - 2)
             if budget <= len(header) + 2:
                 break
             raw_content = str(getattr(item, "content", "") or "")
-            content_space = max(0, min(_MAX_CONTENT_PER_ITEM, budget - len(header) - 12))
-            content = _clip(raw_content, content_space) if raw_content and content_space else ""
-            block = header + (f"\nContent: {content}" if content else "")
+            content_space = max(0, min(_MAX_CONTENT_PER_ITEM, budget - len(header) - 4))
+            content = (
+                _clip(raw_content, content_space)
+                if raw_content and content_space >= 24
+                else ""
+            )
+            block = f"{header}: {content}" if content else header
             section_lines.append(block)
             used += len(block) + 2
 
         if len(section_lines) > 1:
-            rendered = "\n\n".join(section_lines)
+            rendered = "\n".join(section_lines)
             blocks.append(rendered)
             remaining -= len(rendered) + 2
             if remaining <= 0:

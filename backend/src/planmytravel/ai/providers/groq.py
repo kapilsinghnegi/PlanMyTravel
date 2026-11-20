@@ -410,6 +410,14 @@ class GroqProvider:
             fallback_schema_hint = schema_text
 
         prompt = system_prompt
+        top_keys = ", ".join((schema.get("properties") or {}).keys())
+        key_reminder = (
+            f" Keep items concise and include ALL top-level keys ({top_keys})."
+            if 0 < len(top_keys) <= 240
+            else " Keep items concise and include every schema key."
+        )
+        base_completion_tokens = max_completion_tokens or self.settings.llm_max_completion_tokens
+        effective_completion_tokens = base_completion_tokens
         response_format: dict[str, Any] | None
         if strategy == "json_schema":
             response_format = {
@@ -421,17 +429,21 @@ class GroqProvider:
                 },
             }
         elif strategy == "json_object":
+            if len(schema_text) > 4000:
+                effective_completion_tokens = min(4096, base_completion_tokens + 600)
             prompt = (
-                f"{prompt}\n\nReturn ONLY a valid JSON object strictly following every exact "
-                "field name and nested object/array structure in this schema outline:\n"
-                f"{fallback_schema_hint}"
+                f"{prompt}\n\nReturn ONLY a complete JSON object strictly following every exact "
+                "field name and nested structure in this schema outline."
+                f"{key_reminder}\n{fallback_schema_hint}"
             )
             response_format = {"type": "json_object"}
         else:
+            if len(schema_text) > 4000:
+                effective_completion_tokens = min(4096, base_completion_tokens + 600)
             prompt = (
-                f"{prompt}\n\nReturn ONLY a valid JSON object strictly following every exact "
-                "field name and nested object/array structure in this schema outline:\n"
-                f"{fallback_schema_hint}"
+                f"{prompt}\n\nReturn ONLY a complete JSON object strictly following every exact "
+                "field name and nested structure in this schema outline."
+                f"{key_reminder}\n{fallback_schema_hint}"
             )
             response_format = None
 
@@ -444,9 +456,7 @@ class GroqProvider:
                     model=self.model,
                     messages=request_messages,
                     temperature=self.settings.llm_temperature,
-                    max_completion_tokens=(
-                        max_completion_tokens or self.settings.llm_max_completion_tokens
-                    ),
+                    max_completion_tokens=effective_completion_tokens,
                     reasoning_effort=reasoning_effort or self.settings.llm_reasoning_effort,
                     response_format=response_format,
                     timeout=self.settings.llm_timeout,

@@ -45,6 +45,12 @@ _COMPUTED_ONLY_SCHEMA_FIELDS = frozenset(
         "listing_url",
         "highlights",
         "meal_types",
+        "best_for",
+        "tips",
+        "price_range",
+        "local_customs",
+        "packing",
+        "review_count",
     }
 )
 
@@ -102,7 +108,7 @@ class ResearchSynthesizer:
         evidence: Iterable[object],
         sources: list[ResearchSource],
     ) -> tuple[ResearchDraft, LLMCompletion]:
-        findings_cap = min(self.settings.research_evidence_max_chars, 2000)
+        findings_cap = min(self.settings.research_evidence_max_chars, 2600)
         findings = format_findings(
             evidence,
             max_chars=findings_cap,
@@ -115,14 +121,14 @@ class ResearchSynthesizer:
             source
             for source in sources
             if not findings_source_ids or source.id in findings_source_ids
-        ][:14]
+        ][:18]
         if not relevant_sources:
-            relevant_sources = sources[:14]
+            relevant_sources = sources[:18]
 
         source_payload = [
             {
                 "id": source.id,
-                "title": source.title[:65],
+                "title": source.title[:42],
                 "verification": source.verification.value,
                 "section": source.section,
             }
@@ -149,8 +155,8 @@ class ResearchSynthesizer:
         )
         # Measure realistic strict-schema + prompt size so Groq stays comfortably under 8000 TPM.
         total_prompt_chars = len(system_prompt) + len(strict_schema_json)
-        estimated_prompt_tokens = max(1, int(total_prompt_chars / 3.0))
-        available_completion = max(1800, 7400 - estimated_prompt_tokens)
+        estimated_prompt_tokens = max(1, int(total_prompt_chars / 3.5))
+        available_completion = max(2400, 7500 - estimated_prompt_tokens)
         max_completion_tokens = min(
             self.settings.research_synthesis_max_completion_tokens,
             available_completion,

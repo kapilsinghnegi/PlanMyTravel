@@ -110,7 +110,7 @@ export function AssistantChat({
       {(error || aiNotice || researchError) && (
         <div className="flex shrink-0 flex-col gap-2 px-4 pt-4">
           {error && (
-            <Alert variant="destructive" className="w-full max-w-xl">
+            <Alert variant="destructive" className="w-full max-w-2xl">
               <AlertTitle>We hit a snag</AlertTitle>
               <AlertDescription>{error}</AlertDescription>
               {onRetry && (

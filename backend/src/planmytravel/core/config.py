@@ -60,7 +60,7 @@ class Settings(BaseSettings):
 
     # Destination research.
     research_reasoning_effort: str = "low"
-    research_synthesis_max_completion_tokens: int = Field(default=2800, ge=256, le=4096)
+    research_synthesis_max_completion_tokens: int = Field(default=3400, ge=256, le=4096)
     research_max_sources: int = Field(default=40, ge=1, le=100)
     research_evidence_max_chars: int = Field(default=3500, ge=500, le=20_000)
     research_max_concurrent_jobs: int = Field(default=1, ge=1, le=16)

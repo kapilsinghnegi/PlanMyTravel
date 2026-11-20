@@ -316,6 +316,45 @@ def test_format_findings_includes_source_ids_and_is_bounded() -> None:
     assert len(text) <= 1_200
 
 
+def test_format_findings_covers_all_nine_sections_and_deprioritizes_social() -> None:
+    sections = [
+        "overview",
+        "attractions",
+        "local_experiences",
+        "restaurants",
+        "day_trips",
+        "accommodation",
+        "transportation",
+        "costs",
+        "practical",
+    ]
+    evidence = [
+        FakeEvidence(
+            title=f"Guide {sec}",
+            url=f"https://example.com/{sec}",
+            section=sec,
+            content=f"Important travel facts for {sec} " * 8,
+        )
+        for sec in sections
+    ] + [
+        FakeEvidence(
+            title="Instagram Reel",
+            url="https://www.instagram.com/reel/abc123",
+            section="restaurants",
+            content="Social reel snippet",
+        )
+    ]
+
+    text = format_findings(evidence, max_chars=3_200)
+
+    for sec in sections:
+        assert f"## {sec}" in text
+    rest_block = text.split("## restaurants")[1].split("## ")[0]
+    assert "Guide restaurants" in rest_block
+    if "Instagram Reel" in rest_block:
+        assert rest_block.index("Guide restaurants") < rest_block.index("Instagram Reel")
+
+
 @pytest.mark.parametrize("marker", ["https://example.com/x", "http://10.0.0.1/x", "mailto:a@b.com"])
 def test_normalize_url_rejects_unsafe_schemes(marker: str) -> None:
     if marker.startswith("https://"):
