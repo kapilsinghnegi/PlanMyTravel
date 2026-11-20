@@ -4,6 +4,7 @@ from fastapi import APIRouter, status
 
 from planmytravel.api.deps import GuestSessionId, ResearchServiceDep
 from planmytravel.schemas.research import (
+    BookingSelectionRequest,
     ResearchDetailResponse,
     ResearchJobResponse,
     ResearchLatestResponse,
@@ -28,6 +29,16 @@ async def get_latest_research(
     service: ResearchServiceDep,
 ) -> ResearchLatestResponse:
     return await service.latest(trip_id, guest_session_id)
+
+
+@router.patch("/selection", response_model=ResearchLatestResponse)
+async def select_booking_option(
+    trip_id: uuid.UUID,
+    selection: BookingSelectionRequest,
+    guest_session_id: GuestSessionId,
+    service: ResearchServiceDep,
+) -> ResearchLatestResponse:
+    return await service.select_booking_option(trip_id, guest_session_id, selection)
 
 
 @router.get("/{research_id}", response_model=ResearchDetailResponse)

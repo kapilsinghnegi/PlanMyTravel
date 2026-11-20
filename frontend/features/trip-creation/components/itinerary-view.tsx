@@ -30,7 +30,13 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
-import { Item, ItemContent, ItemDescription, ItemGroup, ItemTitle } from '@/components/ui/item';
+import {
+  Item,
+  ItemContent,
+  ItemDescription,
+  ItemGroup,
+  ItemTitle,
+} from '@/components/ui/item';
 import { Spinner } from '@/components/ui/spinner';
 import { Textarea } from '@/components/ui/textarea';
 import {
@@ -89,14 +95,17 @@ export function ItineraryView({
 
   const [itinerary, setItinerary] = useState<Itinerary | null>(null);
   const [job, setJob] = useState<ItineraryJob | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(Boolean(tripId && guestSessionId));
+  const [isLoading, setIsLoading] = useState<boolean>(
+    Boolean(tripId && guestSessionId)
+  );
   const [isStartingJob, setIsStartingJob] = useState<boolean>(false);
   const [isSubmittingReview, setIsSubmittingReview] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedDayNumber, setSelectedDayNumber] = useState<number>(1);
   const [reloadKey, setReloadKey] = useState<number>(0);
 
-  const [editingActivity, setEditingActivity] = useState<ItineraryActivity | null>(null);
+  const [editingActivity, setEditingActivity] =
+    useState<ItineraryActivity | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [editStartTime, setEditStartTime] = useState('');
   const [editEndTime, setEditEndTime] = useState('');
@@ -129,7 +138,9 @@ export function ItineraryView({
           setItinerary(mapped);
           if (mapped.days.length > 0) {
             setSelectedDayNumber((prev) =>
-              mapped.days.some((d) => d.dayNumber === prev) ? prev : mapped.days[0].dayNumber
+              mapped.days.some((d) => d.dayNumber === prev)
+                ? prev
+                : mapped.days[0].dayNumber
             );
           }
         } else {
@@ -157,7 +168,12 @@ export function ItineraryView({
   const jobStatus = job?.status;
 
   useEffect(() => {
-    if (!tripId || !guestSessionId || !jobStatus || !ACTIVE_JOB_STATUSES.has(jobStatus)) {
+    if (
+      !tripId ||
+      !guestSessionId ||
+      !jobStatus ||
+      !ACTIVE_JOB_STATUSES.has(jobStatus)
+    ) {
       return;
     }
 
@@ -261,7 +277,12 @@ export function ItineraryView({
   const handleDeleteActivity = async (activityId: string) => {
     if (!tripId || !guestSessionId || !itinerary) return;
     try {
-      await deleteItineraryActivity(tripId, itinerary.id, activityId, guestSessionId);
+      await deleteItineraryActivity(
+        tripId,
+        itinerary.id,
+        activityId,
+        guestSessionId
+      );
       setReloadKey((k) => k + 1);
     } catch {
       setError('Could not remove activity. Please try again.');
@@ -295,10 +316,12 @@ export function ItineraryView({
     null;
 
   const isAwaitingReview =
-    job?.status === 'awaiting_attraction_review' && (job.shortlist?.length ?? 0) > 0;
+    job?.status === 'awaiting_attraction_review' &&
+    (job.shortlist?.length ?? 0) > 0;
   const isJobRunning = job !== null && ACTIVE_JOB_STATUSES.has(job.status);
 
-  const dayDetailsMap = (itinerary?.generationMetadata?.day_details ?? {}) as Record<
+  const dayDetailsMap = (itinerary?.generationMetadata?.day_details ??
+    {}) as Record<
     string,
     {
       geographic_zone?: string;
@@ -320,8 +343,7 @@ export function ItineraryView({
       }
     | undefined;
   const feasibilityScore = itinerary?.generationMetadata?.feasibility_score as
-    | number
-    | undefined;
+    number | undefined;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -349,11 +371,19 @@ export function ItineraryView({
 
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
         {error && (
-          <Alert variant="destructive" className="mx-auto mb-4 w-full max-w-3xl">
+          <Alert
+            variant="destructive"
+            className="mx-auto mb-4 w-full max-w-3xl"
+          >
             <AlertTitle>Itinerary could not be updated</AlertTitle>
             <AlertDescription className="flex items-center justify-between gap-4">
               <span>{error}</span>
-              <Button type="button" variant="outline" size="sm" onClick={handleRetry}>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleRetry}
+              >
                 <RotateCcw className="size-3.5" />
                 Retry
               </Button>
@@ -364,15 +394,16 @@ export function ItineraryView({
         {isJobRunning && !itinerary && (
           <Card className="border-primary/30 bg-primary/5 mx-auto my-6 w-full max-w-xl shadow-sm">
             <CardContent className="flex flex-col items-center gap-3 py-8 text-center">
-              <div className="bg-primary/20 text-primary flex size-12 items-center justify-center rounded-full">
-                <Sparkles className="size-6" />
+              <div className="bg-primary/20 text-primary flex size-12 animate-pulse items-center justify-center rounded-full">
+                <Sparkles className="size-5" />
               </div>
               <div>
                 <h3 className="text-base font-semibold">
                   Crafting Your Personalized Itinerary
                 </h3>
                 <p className="text-muted-foreground mt-1 text-sm">
-                  {job.status === 'queued' && 'Initializing itinerary planning engine...'}
+                  {job.status === 'queued' &&
+                    'Initializing itinerary planning engine...'}
                   {job.status === 'selecting_attractions' &&
                     'Grouping attractions by area and preparing your shortlist...'}
                   {job.status === 'scheduling' &&
@@ -407,7 +438,9 @@ export function ItineraryView({
                 <CalendarDays size={18} />
               </div>
               <div>
-                <p className="font-medium">Itinerary hasn&apos;t been generated yet</p>
+                <p className="font-medium">
+                  Itinerary hasn&apos;t been generated yet
+                </p>
                 <p className="text-muted-foreground mt-1 text-sm">
                   {hasResult
                     ? 'Your research is ready! Generate a practical itinerary organized by zone and realistic travel times.'
@@ -422,8 +455,10 @@ export function ItineraryView({
                     onClick={handleStartGeneration}
                     className="gap-2"
                   >
-                    <Sparkles className="size-4" />
-                    {isStartingJob ? 'Starting Planner...' : 'Generate Itinerary with AI'}
+                    <Sparkles className="size-3.5" />
+                    {isStartingJob
+                      ? 'Starting Planner...'
+                      : 'Generate Itinerary with AI'}
                   </Button>
                 ) : (
                   <Button type="button" variant="outline" onClick={onGoToChat}>
@@ -451,8 +486,12 @@ export function ItineraryView({
                         Feasibility {feasibilityScore}/100
                       </Badge>
                     )}
-                    <Badge variant="secondary">v{itinerary.versionNumber}</Badge>
-                    {itinerary.isActive && <Badge variant="outline">Active</Badge>}
+                    <Badge variant="secondary">
+                      v{itinerary.versionNumber}
+                    </Badge>
+                    {itinerary.isActive && (
+                      <Badge variant="outline">Active</Badge>
+                    )}
                   </div>
                 </div>
                 {itinerary.description && (
@@ -465,17 +504,24 @@ export function ItineraryView({
                 <div className="flex flex-wrap items-center gap-4">
                   <span className="text-muted-foreground flex items-center gap-1">
                     <CalendarDays className="size-3.5" />
-                    {itinerary.daysCount} {itinerary.daysCount === 1 ? 'day' : 'days'}
+                    {itinerary.daysCount}{' '}
+                    {itinerary.daysCount === 1 ? 'day' : 'days'}
                   </span>
                   <span className="text-muted-foreground flex items-center gap-1">
                     <Tag className="size-3.5" />
                     {itinerary.activitiesCount}{' '}
-                    {itinerary.activitiesCount === 1 ? 'activity' : 'activities'}
+                    {itinerary.activitiesCount === 1
+                      ? 'activity'
+                      : 'activities'}
                   </span>
                   {itinerary.totalCost !== null && (
                     <span className="text-foreground flex items-center gap-1 font-medium">
                       <Wallet className="size-3.5" />
-                      Est. {formatResearchMoney(itinerary.totalCost, itinerary.currency)}
+                      Est.{' '}
+                      {formatResearchMoney(
+                        itinerary.totalCost,
+                        itinerary.currency
+                      )}
                     </span>
                   )}
                 </div>
@@ -499,21 +545,27 @@ export function ItineraryView({
                         </>
                       )}
                       {budgetMeta.completeness_status && (
-                        <Badge variant="outline" className="text-[10px] capitalize">
+                        <Badge
+                          variant="outline"
+                          className="text-[10px] capitalize"
+                        >
                           {budgetMeta.completeness_status}
                         </Badge>
                       )}
                     </div>
                     {budgetMeta.explanation && (
-                      <p className="text-muted-foreground mt-1">{budgetMeta.explanation}</p>
+                      <p className="text-muted-foreground mt-1">
+                        {budgetMeta.explanation}
+                      </p>
                     )}
-                    {budgetMeta.suggestions && budgetMeta.suggestions.length > 0 && (
-                      <ul className="text-muted-foreground mt-1.5 list-disc space-y-0.5 pl-4">
-                        {budgetMeta.suggestions.map((tip) => (
-                          <li key={tip}>{tip}</li>
-                        ))}
-                      </ul>
-                    )}
+                    {budgetMeta.suggestions &&
+                      budgetMeta.suggestions.length > 0 && (
+                        <ul className="text-muted-foreground mt-1.5 list-disc space-y-0.5 pl-4">
+                          {budgetMeta.suggestions.map((tip) => (
+                            <li key={tip}>{tip}</li>
+                          ))}
+                        </ul>
+                      )}
                   </div>
                 )}
               </CardContent>
@@ -677,7 +729,11 @@ export function ItineraryView({
             >
               Cancel
             </Button>
-            <Button type="button" disabled={isSavingEdit} onClick={handleSaveEdit}>
+            <Button
+              type="button"
+              disabled={isSavingEdit}
+              onClick={handleSaveEdit}
+            >
               {isSavingEdit ? 'Saving...' : 'Save changes'}
             </Button>
           </DialogFooter>
@@ -700,20 +756,25 @@ function ActivityItem({
   onEdit: () => void;
   onDelete: () => void;
 }) {
-  const timeFormatted = formatActivityTime(activity.startTime, activity.endTime);
+  const timeFormatted = formatActivityTime(
+    activity.startTime,
+    activity.endTime
+  );
   const durationFormatted = formatActivityDuration(activity.durationMinutes);
 
   const imageUrl = (activity.metadata?.image_url as string) || null;
   const imageSearchUrl =
     (activity.metadata?.image_search_url as string) ||
-    (activity.activityType === 'attraction' || activity.activityType === 'activity'
+    (activity.activityType === 'attraction' ||
+    activity.activityType === 'activity'
       ? googleImagesSearchUrl(activity.title, destination)
       : null);
-  const bookingLinks = (activity.metadata?.booking_links as Array<{
-    label: string;
-    url: string;
-    provider: string;
-  }>) || [];
+  const bookingLinks =
+    (activity.metadata?.booking_links as Array<{
+      label: string;
+      url: string;
+      provider: string;
+    }>) || [];
   const transitMins =
     (activity.metadata?.travel_from_prev_duration_minutes as number) || null;
   const transitDist =
@@ -722,7 +783,8 @@ function ActivityItem({
   const travelDisclaimer =
     (activity.metadata?.travel_disclaimer as string) || null;
   const openingHours = (activity.metadata?.opening_hours as string) || null;
-  const hoursVerified = activity.metadata?.opening_hours_verified as boolean | undefined;
+  const hoursVerified = activity.metadata?.opening_hours_verified as
+    boolean | undefined;
 
   return (
     <div className="flex flex-col gap-1.5">
@@ -734,7 +796,8 @@ function ActivityItem({
           <Car className="size-3" />
           <span>
             ~{transitMins} mins{transitDist ? ` (${transitDist} km)` : ''}{' '}
-            {travelMode ? `via ${travelMode.replace(/_/g, ' ')}` : 'transit'} (approx.)
+            {travelMode ? `via ${travelMode.replace(/_/g, ' ')}` : 'transit'}{' '}
+            (approx.)
           </span>
         </div>
       )}
@@ -754,7 +817,9 @@ function ActivityItem({
 
         <ItemContent className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <ItemTitle className="text-sm font-semibold">{activity.title}</ItemTitle>
+            <ItemTitle className="text-sm font-semibold">
+              {activity.title}
+            </ItemTitle>
             <div className="flex flex-wrap items-center gap-1.5">
               <Badge variant="secondary" className="text-[11px]">
                 {activityTypeLabel(activity.activityType)}
@@ -817,7 +882,10 @@ function ActivityItem({
                 <Wallet className="size-3" />
                 {activity.costAmount === 0
                   ? 'Free'
-                  : formatResearchMoney(activity.costAmount, activity.currency ?? 'USD')}
+                  : formatResearchMoney(
+                      activity.costAmount,
+                      activity.currency ?? 'USD'
+                    )}
               </span>
             )}
             {openingHours ? (

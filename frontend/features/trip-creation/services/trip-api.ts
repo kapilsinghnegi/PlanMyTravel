@@ -377,6 +377,18 @@ export async function getResearch(
   );
 }
 
+export async function selectResearchBookingOption(
+  tripId: string,
+  guestSessionId: string,
+  payload: { hotel_id?: string | null; route_id?: string | null }
+): Promise<ApiResearchResponse> {
+  return request<ApiResearchResponse>(`/trips/${tripId}/research/selection`, {
+    method: 'PATCH',
+    guestSessionId,
+    body: payload,
+  });
+}
+
 export async function getActiveItinerary(
   tripId: string,
   guestSessionId: string

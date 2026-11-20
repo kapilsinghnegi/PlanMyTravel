@@ -87,12 +87,13 @@ export function ExternalLinksBar({
           Google Images
         </a>
       )}
-      {links?.slice(0, 3).map((link) => (
+      {links?.slice(0, 4).map((link) => (
         <a
           key={`${link.provider}-${link.url}`}
           href={link.url}
           target="_blank"
           rel="noopener noreferrer"
+          title="Opens external provider website in a new tab"
           className="border-border bg-background hover:bg-muted text-muted-foreground hover:text-foreground inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition-colors"
         >
           <ExternalLinkIcon className="size-3" />

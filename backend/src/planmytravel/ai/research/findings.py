@@ -17,12 +17,15 @@ _SECTION_PRIORITY = {
     "attractions": 0,
     "day_trips": 1,
     "accommodation": 2,
-    "costs": 3,
-    "transportation": 4,
-    "restaurants": 5,
-    "local_experiences": 6,
-    "overview": 7,
-    "practical": 8,
+    "flights": 3,
+    "trains": 4,
+    "transfers": 5,
+    "costs": 6,
+    "transportation": 7,
+    "restaurants": 8,
+    "local_experiences": 9,
+    "overview": 10,
+    "practical": 11,
 }
 
 

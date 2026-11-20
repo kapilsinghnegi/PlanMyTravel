@@ -15,12 +15,10 @@ import type {
 import {
   formatResearchDate,
   formatResearchMoney,
+  priceStatusLabel,
 } from '@/features/trip-creation/services/research-mapping';
-import {
-  Alert,
-  AlertDescription,
-  AlertTitle,
-} from '@/components/ui/alert';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
 import {
   Card,
   CardContent,
@@ -46,6 +44,8 @@ import {
 } from '@/components/ui/item';
 import {
   BedDouble,
+  Car,
+  Check,
   Clock,
   Compass,
   Info,
@@ -53,6 +53,7 @@ import {
   PlaneTakeoff,
   Sparkles,
   Star,
+  TrainFront,
   Utensils,
   Wallet,
 } from 'lucide-react';
@@ -60,6 +61,11 @@ import { ConfidenceBadge, EntityImage, ExternalLinksBar } from './entity-image';
 
 interface ResearchResultsProps {
   result: ResearchResult;
+  onSelectBookingOption?: (selection: {
+    hotelId?: string;
+    routeId?: string;
+  }) => void;
+  selectingOptionId?: string | null;
 }
 
 function SectionTitle({ children }: { children: React.ReactNode }) {
@@ -95,7 +101,9 @@ function Attractions({
             <ItemContent className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-1.5">
                 <ItemTitle>{attraction.name}</ItemTitle>
-                <Badge variant="outline">{attraction.category}</Badge>
+                <Badge variant="outline" className="capitalize">
+                  {attraction.category}
+                </Badge>
                 {attraction.isDayTrip && (
                   <Badge variant="secondary">Day trip</Badge>
                 )}
@@ -106,7 +114,7 @@ function Attractions({
               </ItemDescription>
               <div className="text-muted-foreground mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs">
                 {(attraction.geographicZone || attraction.location) && (
-                  <span className="inline-flex items-center gap-1">
+                  <span className="inline-flex items-center gap-1 capitalize">
                     <MapPin className="size-3" />
                     {attraction.geographicZone ?? attraction.location}
                   </span>
@@ -120,18 +128,23 @@ function Attractions({
                 {attraction.openingHours ? (
                   <span>Hours: {attraction.openingHours}</span>
                 ) : (
-                  <span>Hours: verify locally</span>
+                  <span>Hours: Verify locally</span>
                 )}
-                {attraction.rating !== null && attraction.rating !== undefined && (
-                  <span className="inline-flex items-center gap-1">
-                    <Star className="size-3" />
-                    {attraction.rating}
-                    {attraction.reviewCount ? ` (${attraction.reviewCount})` : ''}
-                  </span>
-                )}
+                {attraction.rating !== null &&
+                  attraction.rating !== undefined && (
+                    <span className="inline-flex items-center gap-1">
+                      <Star className="size-3" />
+                      {attraction.rating}
+                      {attraction.reviewCount
+                        ? ` (${attraction.reviewCount})`
+                        : ''}
+                    </span>
+                  )}
               </div>
               {attraction.priceNote && (
-                <p className="text-muted-foreground mt-1 text-xs">{attraction.priceNote}</p>
+                <p className="text-muted-foreground mt-1 text-xs">
+                  {attraction.priceNote}
+                </p>
               )}
               <ExternalLinksBar
                 links={attraction.bookingLinks}
@@ -180,8 +193,12 @@ function LocalExperiences({
             <ItemContent className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-1.5">
                 <ItemTitle>{experience.name}</ItemTitle>
-                <Badge variant="outline">{experience.category}</Badge>
-                {experience.isDayTrip && <Badge variant="secondary">Excursion</Badge>}
+                <Badge variant="outline" className="capitalize">
+                  {experience.category}
+                </Badge>
+                {experience.isDayTrip && (
+                  <Badge variant="secondary">Excursion</Badge>
+                )}
                 <ConfidenceBadge confidence={experience.confidenceStatus} />
               </div>
               <ItemDescription className="line-clamp-none">
@@ -189,12 +206,14 @@ function LocalExperiences({
               </ItemDescription>
               <div className="text-muted-foreground mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs">
                 {experience.geographicZone && (
-                  <span className="inline-flex items-center gap-1">
+                  <span className="inline-flex items-center gap-1 capitalize">
                     <MapPin className="size-3" />
                     {experience.geographicZone}
                   </span>
                 )}
-                {experience.bestFor && <span>Best for {experience.bestFor}</span>}
+                {experience.bestFor && (
+                  <span>Best for {experience.bestFor}</span>
+                )}
                 {experience.priceNote && <span>{experience.priceNote}</span>}
               </div>
               <ExternalLinksBar
@@ -244,15 +263,21 @@ function DayTrips({
             <ItemContent className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-1.5">
                 <ItemTitle>{trip.name}</ItemTitle>
-                {trip.region && <Badge variant="secondary">{trip.region}</Badge>}
+                {trip.region && (
+                  <Badge variant="secondary">{trip.region}</Badge>
+                )}
                 <ConfidenceBadge confidence={trip.confidenceStatus} />
               </div>
               <ItemDescription className="line-clamp-none">
                 {trip.description}
               </ItemDescription>
               <div className="text-muted-foreground mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs">
-                {trip.distanceNote && <span>Distance: {trip.distanceNote}</span>}
-                {trip.travelTimeNote && <span>Travel: {trip.travelTimeNote}</span>}
+                {trip.distanceNote && (
+                  <span>Distance: {trip.distanceNote}</span>
+                )}
+                {trip.travelTimeNote && (
+                  <span>Travel: {trip.travelTimeNote}</span>
+                )}
                 {trip.recommendedDuration && (
                   <span className="inline-flex items-center gap-1">
                     <Clock className="size-3" />
@@ -347,14 +372,23 @@ function Restaurants({
   );
 }
 
-function Budget({ budget }: { budget: ResearchBudget }) {
+function Budget({
+  budget,
+  selectionNote,
+}: {
+  budget: ResearchBudget;
+  selectionNote?: string | null;
+}) {
   const total = formatResearchMoney(budget.totalEstimate, budget.currency);
   const perPerson = formatResearchMoney(
     budget.perPersonEstimate,
     budget.currency
   );
   const stated = budget.statedBudget
-    ? formatResearchMoney(budget.statedBudget.amount, budget.statedBudget.currency)
+    ? formatResearchMoney(
+        budget.statedBudget.amount,
+        budget.statedBudget.currency
+      )
     : null;
   const remaining =
     budget.remainingBudget !== null && budget.remainingBudget !== undefined
@@ -375,6 +409,9 @@ function Budget({ budget }: { budget: ResearchBudget }) {
           </Badge>
         )}
       </div>
+      {selectionNote && (
+        <p className="text-muted-foreground text-xs">{selectionNote}</p>
+      )}
 
       <div className="grid gap-2 sm:grid-cols-2">
         <Item variant="muted">
@@ -414,7 +451,9 @@ function Budget({ budget }: { budget: ResearchBudget }) {
           )}
           {budget.withinBudget === null &&
             budget.completenessStatus === 'incomplete' && (
-              <Badge variant="outline">Needs missing costs to confirm fit</Badge>
+              <Badge variant="outline">
+                Needs missing costs to confirm fit
+              </Badge>
             )}
         </div>
       )}
@@ -423,7 +462,8 @@ function Budget({ budget }: { budget: ResearchBudget }) {
         <Alert>
           <AlertTitle>Unpriced budget categories</AlertTitle>
           <AlertDescription className="text-xs">
-            Missing or unverified: {budget.missingCategories.join(', ')}. Verify live provider prices before finalizing.
+            Missing or unverified: {budget.missingCategories.join(', ')}. Verify
+            live provider prices before finalizing.
           </AlertDescription>
         </Alert>
       )}
@@ -436,7 +476,10 @@ function Budget({ budget }: { budget: ResearchBudget }) {
                 <div className="flex flex-wrap items-center gap-1.5">
                   <ItemTitle>{item.category}</ItemTitle>
                   {item.scope && item.scope !== 'one_time' && (
-                    <Badge variant="outline" className="text-[10px] font-normal">
+                    <Badge
+                      variant="outline"
+                      className="text-[10px] font-normal"
+                    >
                       {item.scope.replace(/_/g, ' ')}
                     </Badge>
                   )}
@@ -467,69 +510,223 @@ function Budget({ budget }: { budget: ResearchBudget }) {
   );
 }
 
-function Transportation({
-  transportation,
+function RouteGroup({
+  title,
+  routes,
+  icon,
+  onSelectRoute,
+  selectingOptionId,
 }: {
-  transportation: ResearchTransportation;
+  title: string;
+  routes: NonNullable<ResearchTransportation['routes']>;
+  icon: React.ReactNode;
+  onSelectRoute?: (routeId: string) => void;
+  selectingOptionId?: string | null;
 }) {
-  const routes = transportation.routes ?? [];
-  const transfers = transportation.transfers ?? [];
+  if (routes.length === 0) return null;
 
   return (
-    <div className="flex flex-col gap-3">
-      <p className="text-muted-foreground leading-6">{transportation.overview}</p>
-
-      {routes.length > 0 && (
-        <div className="flex flex-col gap-2">
-          <p className="text-foreground text-xs font-semibold">
-            Flights, trains and intercity routes
-          </p>
-          <ItemGroup className="gap-2">
-            {routes.map((route, idx) => (
-              <Item key={route.id ?? `${route.mode}-${idx}`} variant="outline" size="sm">
-                <ItemMedia variant="icon">
-                  <PlaneTakeoff />
-                </ItemMedia>
-                <ItemContent className="min-w-0 flex-1">
+    <div className="flex flex-col gap-2">
+      <p className="text-foreground text-xs font-semibold">{title}</p>
+      <ItemGroup className="gap-2">
+        {routes.map((route, idx) => {
+          const fare =
+            route.priceAmount !== null
+              ? formatResearchMoney(route.priceAmount, route.priceCurrency)
+              : null;
+          return (
+            <Item
+              key={route.id ?? `${route.mode}-${idx}`}
+              variant={route.isSelected ? 'muted' : 'outline'}
+              size="sm"
+            >
+              <ItemMedia variant="icon">{icon}</ItemMedia>
+              <ItemContent className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <ItemTitle>
+                    <ItemTitle className="capitalize">
                       {route.mode}
                       {route.departureLocation && route.arrivalLocation
                         ? `: ${route.departureLocation} to ${route.arrivalLocation}`
                         : ''}
                     </ItemTitle>
-                    {route.operator && <Badge variant="outline">{route.operator}</Badge>}
+                    {route.operator && (
+                      <Badge variant="outline">{route.operator}</Badge>
+                    )}
+                    {route.trainNumber && (
+                      <Badge variant="outline">#{route.trainNumber}</Badge>
+                    )}
+                    {route.cabinOrClass && (
+                      <Badge variant="outline">{route.cabinOrClass}</Badge>
+                    )}
+                    {route.priceStatus && (
+                      <Badge
+                        variant="outline"
+                        className="text-[10px] font-normal"
+                      >
+                        {priceStatusLabel(route.priceStatus)}
+                      </Badge>
+                    )}
                     <ConfidenceBadge confidence={route.confidenceStatus} />
                   </div>
-                  <div className="text-muted-foreground mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs">
-                    {route.durationNote && <span>Duration: {route.durationNote}</span>}
-                    {route.priceNote && <span>{route.priceNote}</span>}
-                  </div>
-                  <ExternalLinksBar links={route.bookingLinks} className="mt-2" />
-                </ItemContent>
-              </Item>
-            ))}
-          </ItemGroup>
-        </div>
-      )}
+                  {onSelectRoute && route.id && route.priceAmount !== null && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={route.isSelected ? 'default' : 'outline'}
+                      disabled={selectingOptionId === route.id}
+                      onClick={() => onSelectRoute(route.id!)}
+                      className="h-7 px-2 text-xs"
+                    >
+                      {route.isSelected && <Check className="mr-1 size-3" />}
+                      {route.isSelected ? 'Selected' : 'Use in budget'}
+                    </Button>
+                  )}
+                </div>
+                <div className="text-muted-foreground mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs">
+                  {(route.originCode || route.destinationCode) && (
+                    <span>
+                      {route.originCode ?? '—'} → {route.destinationCode ?? '—'}
+                    </span>
+                  )}
+                  {(route.departureTime || route.arrivalTime) && (
+                    <span>
+                      {route.departureTime ?? '—'} – {route.arrivalTime ?? '—'}
+                    </span>
+                  )}
+                  {route.durationNote && (
+                    <span>Duration: {route.durationNote}</span>
+                  )}
+                  {route.stops !== null && route.stops !== undefined && (
+                    <span>
+                      {route.stops === 0
+                        ? 'Non-stop'
+                        : `${route.stops} stop(s)`}
+                    </span>
+                  )}
+                  {fare ? (
+                    <span className="text-foreground font-medium">
+                      {fare} ({route.priceScope.replace(/_/g, ' ')})
+                    </span>
+                  ) : (
+                    route.priceNote && <span>{route.priceNote}</span>
+                  )}
+                  {route.lastResearchedAt && (
+                    <span>
+                      Checked {formatResearchDate(route.lastResearchedAt)}
+                    </span>
+                  )}
+                </div>
+                <ExternalLinksBar links={route.bookingLinks} className="mt-2" />
+              </ItemContent>
+            </Item>
+          );
+        })}
+      </ItemGroup>
+    </div>
+  );
+}
+
+function Transportation({
+  transportation,
+  onSelectRoute,
+  selectingOptionId,
+}: {
+  transportation: ResearchTransportation;
+  onSelectRoute?: (routeId: string) => void;
+  selectingOptionId?: string | null;
+}) {
+  const routes = transportation.routes ?? [];
+  const transfers = transportation.transfers ?? [];
+  const flightRoutes = routes.filter((r) => /flight|air/i.test(r.mode));
+  const trainRoutes = routes.filter((r) => /train|rail/i.test(r.mode));
+  const otherRoutes = routes.filter(
+    (r) => !/flight|air|train|rail/i.test(r.mode)
+  );
+
+  return (
+    <div className="flex flex-col gap-3">
+      <p className="text-muted-foreground leading-6">
+        {transportation.overview}
+      </p>
+
+      <RouteGroup
+        title="Flights"
+        routes={flightRoutes}
+        icon={<PlaneTakeoff />}
+        onSelectRoute={onSelectRoute}
+        selectingOptionId={selectingOptionId}
+      />
+      <RouteGroup
+        title="Trains & rail"
+        routes={trainRoutes}
+        icon={<TrainFront />}
+        onSelectRoute={onSelectRoute}
+        selectingOptionId={selectingOptionId}
+      />
+      <RouteGroup
+        title="Buses & intercity routes"
+        routes={otherRoutes}
+        icon={<Compass />}
+        onSelectRoute={onSelectRoute}
+        selectingOptionId={selectingOptionId}
+      />
 
       {transfers.length > 0 && (
         <div className="flex flex-col gap-2">
           <p className="text-foreground text-xs font-semibold">
-            Airport and station transfers
+            Airport, station & local transfers
           </p>
           <ItemGroup className="gap-2">
             {transfers.map((tr) => (
-              <Item key={tr.name} variant="outline" size="sm">
-                <ItemContent>
-                  <ItemTitle>{tr.name}</ItemTitle>
+              <Item key={tr.id ?? tr.name} variant="outline" size="sm">
+                <ItemMedia variant="icon">
+                  <Car />
+                </ItemMedia>
+                <ItemContent className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <ItemTitle>{tr.name}</ItemTitle>
+                    {tr.provider && (
+                      <Badge variant="outline">{tr.provider}</Badge>
+                    )}
+                    {tr.isApproximate && (
+                      <Badge
+                        variant="outline"
+                        className="text-[10px] font-normal"
+                      >
+                        Approximate route
+                      </Badge>
+                    )}
+                    {tr.priceStatus && (
+                      <Badge
+                        variant="outline"
+                        className="text-[10px] font-normal"
+                      >
+                        {priceStatusLabel(tr.priceStatus)}
+                      </Badge>
+                    )}
+                  </div>
+                  {tr.route && (
+                    <p className="text-muted-foreground text-xs">{tr.route}</p>
+                  )}
                   <ItemDescription className="line-clamp-none">
                     {tr.description}
                   </ItemDescription>
                   <div className="text-muted-foreground mt-1 flex flex-wrap gap-x-3 text-xs">
                     {tr.durationNote && <span>{tr.durationNote}</span>}
-                    {tr.priceNote && <span>{tr.priceNote}</span>}
+                    {tr.priceAmount !== null && tr.priceAmount !== undefined ? (
+                      <span className="text-foreground font-medium">
+                        {formatResearchMoney(
+                          tr.priceAmount,
+                          tr.priceCurrency ?? null
+                        )}{' '}
+                        ({(tr.priceScope ?? 'one_time').replace(/_/g, ' ')})
+                      </span>
+                    ) : (
+                      tr.priceNote && <span>{tr.priceNote}</span>
+                    )}
                   </div>
+                  <ExternalLinksBar links={tr.bookingLinks} className="mt-2" />
                 </ItemContent>
               </Item>
             ))}
@@ -545,12 +742,14 @@ function Transportation({
                 <Compass />
               </ItemMedia>
               <ItemContent>
-                <ItemTitle>{option.mode}</ItemTitle>
+                <ItemTitle className="capitalize">{option.mode}</ItemTitle>
                 <ItemDescription className="line-clamp-none">
                   {option.description}
                 </ItemDescription>
                 {option.costEstimate && (
-                  <p className="text-muted-foreground text-xs">{option.costEstimate}</p>
+                  <p className="text-muted-foreground text-xs">
+                    {option.costEstimate}
+                  </p>
                 )}
                 {option.tips && (
                   <p className="text-muted-foreground text-xs">{option.tips}</p>
@@ -567,26 +766,37 @@ function Transportation({
 function Accommodation({
   accommodation,
   destination,
+  onSelectHotel,
+  selectingOptionId,
 }: {
   accommodation: ResearchAccommodation;
   destination?: string;
+  onSelectHotel?: (hotelId: string) => void;
+  selectingOptionId?: string | null;
 }) {
   const hotels = accommodation.hotels ?? [];
 
   return (
     <div className="flex flex-col gap-3">
-      <p className="text-muted-foreground leading-6">{accommodation.overview}</p>
+      <p className="text-muted-foreground leading-6">
+        {accommodation.overview}
+      </p>
 
       {hotels.length > 0 && (
         <div className="flex flex-col gap-2">
-          <p className="text-foreground text-xs font-semibold">
-            Recommended properties and booking comparison
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-foreground text-xs font-semibold">
+              Recommended properties and booking comparison
+            </p>
+            <span className="text-muted-foreground text-[11px]">
+              Booking links open external provider sites
+            </span>
+          </div>
           <ItemGroup className="gap-2">
             {hotels.map((hotel) => (
               <Item
                 key={hotel.id ?? hotel.name}
-                variant="outline"
+                variant={hotel.isSelected ? 'muted' : 'outline'}
                 className="items-start gap-3"
               >
                 <EntityImage
@@ -595,13 +805,52 @@ function Accommodation({
                   className="size-16 shrink-0"
                 />
                 <ItemContent className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <ItemTitle>{hotel.name}</ItemTitle>
-                    <Badge variant="outline">{hotel.accommodationType}</Badge>
-                    {hotel.matchesBudget === true && (
-                      <Badge variant="secondary">Within budget target</Badge>
-                    )}
-                    <ConfidenceBadge confidence={hotel.confidenceStatus} />
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <ItemTitle>{hotel.name}</ItemTitle>
+                      <Badge
+                        variant="outline"
+                        className="text-[10px] capitalize"
+                      >
+                        {hotel.accommodationType}
+                      </Badge>
+                      {hotel.recommendationLabel && (
+                        <Badge variant="default" className="text-[10px]">
+                          {hotel.recommendationLabel}
+                        </Badge>
+                      )}
+                      {hotel.matchesBudget === true && (
+                        <Badge variant="secondary" className="text-[10px]">
+                          Within budget target
+                        </Badge>
+                      )}
+                      {hotel.priceStatus && (
+                        <Badge
+                          variant="outline"
+                          className="text-[10px] font-normal"
+                        >
+                          {priceStatusLabel(hotel.priceStatus)}
+                        </Badge>
+                      )}
+                      <ConfidenceBadge confidence={hotel.confidenceStatus} />
+                    </div>
+                    {onSelectHotel &&
+                      hotel.id &&
+                      hotel.pricePerNight !== null && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={hotel.isSelected ? 'default' : 'outline'}
+                          disabled={selectingOptionId === hotel.id}
+                          onClick={() => onSelectHotel(hotel.id!)}
+                          className="h-7 px-2 text-xs"
+                        >
+                          {hotel.isSelected && (
+                            <Check className="mr-1 size-3" />
+                          )}
+                          {hotel.isSelected ? 'Selected' : 'Use in budget'}
+                        </Button>
+                      )}
                   </div>
                   {hotel.description && (
                     <ItemDescription className="line-clamp-none">
@@ -617,23 +866,65 @@ function Accommodation({
                     )}
                     {hotel.pricePerNight !== null ? (
                       <span className="text-foreground font-medium">
-                        {formatResearchMoney(hotel.pricePerNight, hotel.currency)} / night
+                        {formatResearchMoney(
+                          hotel.pricePerNight,
+                          hotel.currency
+                        )}{' '}
+                        / night
+                        {hotel.priceScope !== 'per_room_per_night'
+                          ? ` (${hotel.priceScope.replace(/_/g, ' ')})`
+                          : ''}
                       </span>
                     ) : (
-                      <span>{hotel.priceNote ?? 'Price unavailable — check live rates'}</span>
+                      <span>
+                        {hotel.priceNote ??
+                          'Price unavailable — check live rates'}
+                      </span>
                     )}
                     {hotel.taxesNote && <span>({hotel.taxesNote})</span>}
                     {hotel.rating !== null && (
                       <span className="inline-flex items-center gap-1">
                         <Star className="size-3" />
                         {hotel.rating}
-                        {hotel.reviewCount ? ` (${hotel.reviewCount} reviews)` : ''}
+                        {hotel.reviewCount
+                          ? ` (${hotel.reviewCount} reviews)`
+                          : ''}
+                        {hotel.ratingSource ? ` · ${hotel.ratingSource}` : ''}
                       </span>
                     )}
+                    {hotel.checkinDate && hotel.checkoutDate && (
+                      <span>
+                        {hotel.checkinDate} to {hotel.checkoutDate}
+                      </span>
+                    )}
+                    {hotel.guests && (
+                      <span>
+                        {hotel.guests} guest{hotel.guests > 1 ? 's' : ''}
+                        {hotel.rooms
+                          ? `, ${hotel.rooms} room${hotel.rooms > 1 ? 's' : ''}`
+                          : ''}
+                      </span>
+                    )}
+                    {hotel.roomInfo && <span>{hotel.roomInfo}</span>}
                     {hotel.lastCheckedAt && (
-                      <span>Checked {formatResearchDate(hotel.lastCheckedAt)}</span>
+                      <span>
+                        Checked {formatResearchDate(hotel.lastCheckedAt)}
+                      </span>
                     )}
                   </div>
+                  {hotel.amenities && hotel.amenities.length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {hotel.amenities.map((amenity) => (
+                        <Badge
+                          key={amenity}
+                          variant="outline"
+                          className="text-[10px] font-normal"
+                        >
+                          {amenity}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
                   <ExternalLinksBar
                     links={hotel.bookingLinks}
                     imageSearchUrl={
@@ -653,7 +944,9 @@ function Accommodation({
 
       {accommodation.areas.length > 0 && (
         <div className="flex flex-col gap-2">
-          <p className="text-foreground text-xs font-semibold">Recommended areas to stay</p>
+          <p className="text-foreground text-xs font-semibold">
+            Recommended areas to stay
+          </p>
           <ItemGroup className="gap-2">
             {accommodation.areas.map((area) => (
               <Item key={area.name} variant="outline" size="sm">
@@ -666,12 +959,19 @@ function Accommodation({
                     {area.description}
                   </ItemDescription>
                   {area.priceRange && (
-                    <p className="text-muted-foreground text-xs">{area.priceRange}</p>
+                    <p className="text-muted-foreground text-xs">
+                      {area.priceRange}
+                    </p>
                   )}
                   {area.bestFor && (
-                    <p className="text-muted-foreground text-xs">Best for {area.bestFor}</p>
+                    <p className="text-muted-foreground text-xs">
+                      Best for {area.bestFor}
+                    </p>
                   )}
-                  <ExternalLinksBar links={area.bookingLinks} className="mt-2" />
+                  <ExternalLinksBar
+                    links={area.bookingLinks}
+                    className="mt-2"
+                  />
                 </ItemContent>
               </Item>
             ))}
@@ -709,7 +1009,9 @@ function PracticalInfo({ info }: { info: ResearchPracticalInfo }) {
         <Item key={entry.label} variant="outline" size="sm">
           <ItemContent>
             <ItemTitle>{entry.label}</ItemTitle>
-            <ItemDescription className="line-clamp-none">{entry.value}</ItemDescription>
+            <ItemDescription className="line-clamp-none">
+              {entry.value}
+            </ItemDescription>
           </ItemContent>
         </Item>
       ))}
@@ -730,7 +1032,15 @@ function Sources({ sources }: { sources: ResearchSource[] }) {
   );
 }
 
-export function ResearchResults({ result }: ResearchResultsProps) {
+export function ResearchResults({
+  result,
+  onSelectBookingOption,
+  selectingOptionId,
+}: ResearchResultsProps) {
+  const partialCategories = (result.categoryStatuses ?? []).filter(
+    (c) => c.status === 'partial' || c.status === 'failed'
+  );
+
   return (
     <Card className="w-full max-w-3xl">
       <CardHeader className="gap-3">
@@ -762,9 +1072,27 @@ export function ResearchResults({ result }: ResearchResultsProps) {
           <Alert className="w-full">
             <AlertTitle>Partial research results</AlertTitle>
             <AlertDescription>
-              Some categories could not be synthesized because the AI provider was temporarily unavailable. Available evidence and sources are shown below.
+              Some categories could not be synthesized because the AI provider
+              was temporarily unavailable. Available evidence and sources are
+              shown below.
             </AlertDescription>
           </Alert>
+        )}
+
+        {partialCategories.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {partialCategories.map((cat) => (
+              <Badge
+                key={cat.category}
+                variant="outline"
+                title={cat.message ?? undefined}
+                className="text-xs capitalize"
+              >
+                {cat.category}:{' '}
+                {cat.status === 'failed' ? 'unavailable' : 'search links only'}
+              </Badge>
+            ))}
+          </div>
         )}
 
         {result.highlights.length > 0 && (
@@ -814,7 +1142,10 @@ export function ResearchResults({ result }: ResearchResultsProps) {
           restaurants={result.restaurants ?? []}
           destination={result.destination}
         />
-        <Budget budget={result.budget} />
+        <Budget
+          budget={result.budget}
+          selectionNote={result.bookingSelectionNote}
+        />
 
         <Accordion defaultValue={['accommodation', 'transportation']}>
           <AccordionItem value="accommodation">
@@ -828,6 +1159,12 @@ export function ResearchResults({ result }: ResearchResultsProps) {
               <Accommodation
                 accommodation={result.accommodation}
                 destination={result.destination}
+                onSelectHotel={
+                  onSelectBookingOption
+                    ? (hotelId) => onSelectBookingOption({ hotelId })
+                    : undefined
+                }
+                selectingOptionId={selectingOptionId}
               />
             </AccordionContent>
           </AccordionItem>
@@ -835,11 +1172,19 @@ export function ResearchResults({ result }: ResearchResultsProps) {
             <AccordionTrigger>
               <span className="flex items-center gap-2">
                 <PlaneTakeoff className="text-muted-foreground size-4" />
-                Flights, trains and getting around
+                Flights, trains, transfers and getting around
               </span>
             </AccordionTrigger>
             <AccordionContent>
-              <Transportation transportation={result.transportation} />
+              <Transportation
+                transportation={result.transportation}
+                onSelectRoute={
+                  onSelectBookingOption
+                    ? (routeId) => onSelectBookingOption({ routeId })
+                    : undefined
+                }
+                selectingOptionId={selectingOptionId}
+              />
             </AccordionContent>
           </AccordionItem>
           <AccordionItem value="practical-info">
@@ -857,7 +1202,9 @@ export function ResearchResults({ result }: ResearchResultsProps) {
 
         <Sources sources={result.sources} />
 
-        <p className="text-muted-foreground text-xs">{result.pricingDisclaimer}</p>
+        <p className="text-muted-foreground text-xs">
+          {result.pricingDisclaimer}
+        </p>
       </CardContent>
     </Card>
   );

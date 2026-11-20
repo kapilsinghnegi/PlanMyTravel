@@ -42,7 +42,7 @@ class AttractionCandidateResponse(BaseModel):
     image_source_url: str | None = None
     image_attribution: str | None = None
     image_license: str | None = None
-    booking_links: list[dict[str, str]] = Field(default_factory=list)
+    booking_links: list[dict[str, Any]] = Field(default_factory=list)
     rating: float | None = None
     review_count: int | None = None
     confidence_status: str = "estimated"

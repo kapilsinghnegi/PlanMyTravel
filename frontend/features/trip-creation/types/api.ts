@@ -139,12 +139,31 @@ export type ApiPriceScope =
   | 'unknown';
 
 export type ApiBudgetCompleteness = 'complete' | 'partial' | 'incomplete';
+export type ApiBookingPriceStatus =
+  | 'verified_offer'
+  | 'sourced_indicative'
+  | 'estimated'
+  | 'unavailable';
+export type ApiBookingCategoryState =
+  | 'completed'
+  | 'partial'
+  | 'failed'
+  | 'skipped';
+
+export interface ApiCategoryResearchStatus {
+  category: string;
+  status: ApiBookingCategoryState;
+  message?: string | null;
+  option_count: number;
+  last_researched_at?: string | null;
+}
 
 export interface ApiExternalLink {
   label: string;
   url: string;
   provider: string;
   link_type?: string;
+  is_external?: boolean;
 }
 
 export interface ApiImageMetadata {
@@ -282,27 +301,47 @@ export interface ApiResearchTransportRoute {
   mode: string;
   departure_location?: string | null;
   arrival_location?: string | null;
+  origin_code?: string | null;
+  destination_code?: string | null;
   operator?: string | null;
+  train_number?: string | null;
+  departure_time?: string | null;
+  arrival_time?: string | null;
   duration_note?: string | null;
+  stops?: number | null;
+  cabin_or_class?: string | null;
   price_note?: string | null;
   price_amount?: number | null;
   price_currency?: string | null;
   price_scope?: ApiPriceScope;
+  price_status?: ApiBookingPriceStatus;
+  is_selected?: boolean;
   listing_url?: string | null;
   source_ids: string[];
+  source_urls?: string[];
   booking_links?: ApiExternalLink[];
+  last_researched_at?: string | null;
   confidence_status?: ApiDataConfidence;
 }
 
 export interface ApiResearchTransferOption {
+  id?: string | null;
+  transfer_category?: string;
   name: string;
+  provider?: string | null;
+  route?: string | null;
   description: string;
   duration_note?: string | null;
   price_note?: string | null;
   price_amount?: number | null;
   price_currency?: string | null;
   price_scope?: ApiPriceScope;
+  price_status?: ApiBookingPriceStatus;
+  is_approximate?: boolean;
   source_ids: string[];
+  source_urls?: string[];
+  booking_links?: ApiExternalLink[];
+  last_researched_at?: string | null;
 }
 
 export interface ApiResearchTransportation {
@@ -326,15 +365,25 @@ export interface ApiResearchHotelOption {
   name: string;
   area?: string | null;
   address?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
   accommodation_type?: string;
   description?: string | null;
+  amenities?: string[];
+  room_info?: string | null;
   price_per_night?: number | null;
   currency?: string | null;
   price_scope?: ApiPriceScope;
+  price_status?: ApiBookingPriceStatus;
   price_note?: string | null;
   taxes_note?: string | null;
+  checkin_date?: string | null;
+  checkout_date?: string | null;
+  guests?: number | null;
+  rooms?: number | null;
   rating?: number | null;
   review_count?: number | null;
+  rating_source?: string | null;
   provider?: string | null;
   listing_url?: string | null;
   booking_links?: ApiExternalLink[];
@@ -342,7 +391,11 @@ export interface ApiResearchHotelOption {
   last_checked_at?: string | null;
   confidence_status?: ApiDataConfidence;
   matches_budget?: boolean | null;
+  recommendation_label?: string | null;
+  rank_score?: number | null;
+  is_selected?: boolean;
   source_ids: string[];
+  source_urls?: string[];
 }
 
 export interface ApiResearchAccommodation {
@@ -407,6 +460,8 @@ export interface ApiResearchContent {
   budget: ApiResearchBudget;
   sources: ApiResearchSource[];
   destination_image?: ApiImageMetadata | null;
+  category_statuses?: ApiCategoryResearchStatus[];
+  booking_selection_note?: string | null;
   synthesis_status: ApiResearchSynthesisStatus;
   research_notes: string[];
   last_researched_at?: string | null;

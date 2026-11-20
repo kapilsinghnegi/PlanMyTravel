@@ -224,9 +224,31 @@ async def test_itinerary_jobs_api_lifecycle(client: AsyncClient, db_session: Asy
     await repo.pause_for_review(
         job_id=uuid.UUID(job_id),
         worker_id="test-worker",
-        shortlist=[{"id": "c1", "name": "Temple", "selection_state": "recommended"}],
+        shortlist=[
+            {
+                "id": "c1",
+                "name": "Temple",
+                "selection_state": "recommended",
+                "booking_links": [
+                    {
+                        "label": "View on Google Maps",
+                        "url": "https://www.google.com/maps/search/?api=1&query=Temple",
+                        "provider": "Google Maps",
+                        "link_type": "map",
+                        "is_external": True,
+                    }
+                ],
+            }
+        ],
     )
     await db_session.commit()
+
+    paused_latest = await client.get(
+        f"/api/v1/trips/{trip.id}/itinerary-jobs/latest",
+        headers=headers(trip.guest_session_id),
+    )
+    assert paused_latest.status_code == 200
+    assert paused_latest.json()["shortlist"][0]["booking_links"][0]["is_external"] is True
 
     # 5. Submit review
     review_res = await client.post(

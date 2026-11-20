@@ -60,6 +60,30 @@ class SynthesisStatus(enum.StrEnum):
     INCOMPLETE = "incomplete"
 
 
+class BookingPriceStatus(enum.StrEnum):
+    VERIFIED_OFFER = "verified_offer"
+    SOURCED_INDICATIVE = "sourced_indicative"
+    ESTIMATED = "estimated"
+    UNAVAILABLE = "unavailable"
+
+
+class BookingCategoryState(enum.StrEnum):
+    COMPLETED = "completed"
+    PARTIAL = "partial"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+
+
+class CategoryResearchStatus(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    category: str = Field(min_length=1, max_length=60)
+    status: BookingCategoryState = BookingCategoryState.COMPLETED
+    message: str | None = Field(default=None, max_length=300)
+    option_count: int = Field(default=0, ge=0)
+    last_researched_at: datetime | None = None
+
+
 class ExternalLinkSchema(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -67,6 +91,7 @@ class ExternalLinkSchema(BaseModel):
     url: str = Field(min_length=1, max_length=2000)
     provider: str = Field(min_length=1, max_length=80)
     link_type: str = Field(default="search", max_length=32)
+    is_external: bool = True
 
 
 class ImageMetadataSchema(BaseModel):
@@ -238,15 +263,26 @@ class TransportRouteOption(BaseModel):
     mode: str = Field(min_length=1, max_length=60)
     departure_location: str | None = Field(default=None, max_length=160)
     arrival_location: str | None = Field(default=None, max_length=160)
+    origin_code: str | None = Field(default=None, max_length=16)
+    destination_code: str | None = Field(default=None, max_length=16)
     operator: str | None = Field(default=None, max_length=160)
+    train_number: str | None = Field(default=None, max_length=40)
+    departure_time: str | None = Field(default=None, max_length=40)
+    arrival_time: str | None = Field(default=None, max_length=40)
     duration_note: str | None = Field(default=None, max_length=120)
+    stops: int | None = Field(default=None, ge=0, le=10)
+    cabin_or_class: str | None = Field(default=None, max_length=80)
     price_note: str | None = Field(default=None, max_length=200)
     price_amount: float | None = Field(default=None, ge=0)
     price_currency: str | None = Field(default=None, max_length=8)
     price_scope: PriceScope = PriceScope.ROUND_TRIP
+    price_status: BookingPriceStatus = BookingPriceStatus.ESTIMATED
+    is_selected: bool = False
     listing_url: str | None = Field(default=None, max_length=2000)
     source_ids: list[str] = Field(default_factory=list, max_length=4)
+    source_urls: list[str] = Field(default_factory=list, max_length=4)
     booking_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
+    last_researched_at: datetime | None = None
     confidence_status: DataConfidence = DataConfidence.ESTIMATED
 
 
@@ -255,14 +291,23 @@ class TransferOption(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    id: str | None = Field(default=None, max_length=80)
+    transfer_category: str = Field(default="transfer", max_length=40)
     name: str = Field(min_length=1, max_length=160)
+    provider: str | None = Field(default=None, max_length=100)
+    route: str | None = Field(default=None, max_length=240)
     description: str = Field(min_length=1, max_length=600)
     duration_note: str | None = Field(default=None, max_length=120)
     price_note: str | None = Field(default=None, max_length=200)
     price_amount: float | None = Field(default=None, ge=0)
     price_currency: str | None = Field(default=None, max_length=8)
     price_scope: PriceScope = PriceScope.ONE_TIME
+    price_status: BookingPriceStatus = BookingPriceStatus.ESTIMATED
+    is_approximate: bool = True
     source_ids: list[str] = Field(default_factory=list, max_length=4)
+    source_urls: list[str] = Field(default_factory=list, max_length=4)
+    booking_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
+    last_researched_at: datetime | None = None
 
 
 class Transportation(BaseModel):
@@ -294,15 +339,25 @@ class HotelOption(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     area: str | None = Field(default=None, max_length=160)
     address: str | None = Field(default=None, max_length=300)
+    latitude: float | None = Field(default=None, ge=-90.0, le=90.0)
+    longitude: float | None = Field(default=None, ge=-180.0, le=180.0)
     accommodation_type: str = Field(default="Hotel", max_length=80)
     description: str | None = Field(default=None, max_length=800)
+    amenities: list[str] = Field(default_factory=list, max_length=12)
+    room_info: str | None = Field(default=None, max_length=200)
     price_per_night: float | None = Field(default=None, ge=0)
     currency: str | None = Field(default=None, max_length=8)
     price_scope: PriceScope = PriceScope.PER_ROOM_PER_NIGHT
+    price_status: BookingPriceStatus = BookingPriceStatus.ESTIMATED
     price_note: str | None = Field(default=None, max_length=200)
     taxes_note: str | None = Field(default=None, max_length=200)
+    checkin_date: str | None = Field(default=None, max_length=20)
+    checkout_date: str | None = Field(default=None, max_length=20)
+    guests: int | None = Field(default=None, ge=1, le=50)
+    rooms: int | None = Field(default=None, ge=1, le=20)
     rating: float | None = Field(default=None, ge=0, le=5)
     review_count: int | None = Field(default=None, ge=0)
+    rating_source: str | None = Field(default=None, max_length=100)
     provider: str | None = Field(default=None, max_length=100)
     listing_url: str | None = Field(default=None, max_length=2000)
     booking_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
@@ -310,7 +365,11 @@ class HotelOption(BaseModel):
     last_checked_at: datetime | None = None
     confidence_status: DataConfidence = DataConfidence.ESTIMATED
     matches_budget: bool | None = None
+    recommendation_label: str | None = Field(default=None, max_length=60)
+    rank_score: float | None = Field(default=None, ge=0, le=100)
+    is_selected: bool = False
     source_ids: list[str] = Field(default_factory=list, max_length=4)
+    source_urls: list[str] = Field(default_factory=list, max_length=4)
 
 
 class Accommodation(BaseModel):
@@ -412,6 +471,8 @@ class ResearchContent(ResearchBody):
     budget: BudgetEstimate
     sources: list[ResearchSource] = Field(default_factory=list)
     destination_image: ImageMetadataSchema | None = None
+    category_statuses: list[CategoryResearchStatus] = Field(default_factory=list, max_length=12)
+    booking_selection_note: str | None = Field(default=None, max_length=400)
     synthesis_status: SynthesisStatus = SynthesisStatus.COMPLETE
     research_notes: list[str] = Field(default_factory=list, max_length=8)
     last_researched_at: datetime | None = None
@@ -455,3 +516,10 @@ class ResearchLatestResponse(BaseModel):
 
 class ResearchDetailResponse(ResearchLatestResponse):
     pass
+
+
+class BookingSelectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    hotel_id: str | None = Field(default=None, max_length=80)
+    route_id: str | None = Field(default=None, max_length=80)

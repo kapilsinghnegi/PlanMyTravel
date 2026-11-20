@@ -234,3 +234,86 @@ async def test_incomplete_research_is_served_without_invented_content(
     assert body["result"]["attractions"] == []
     assert body["result"]["research_notes"]
     assert body["result"]["sources"][0]["url"] == "https://example.com/s1"
+
+
+async def test_booking_selection_updates_budget_and_enforces_guest_ownership(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    trip = await make_trip(
+        db_session,
+        requirements=full_requirements()
+        .model_copy(
+            update={
+                "destination": "Dehradun",
+                "duration_days": 4,
+                "travellers": 2,
+                "budget": Budget(amount=30000, currency="INR", basis=BudgetBasis.TOTAL),
+            }
+        )
+        .model_dump(mode="json"),
+    )
+    await db_session.commit()
+
+    started = await client.post(
+        f"/api/v1/trips/{trip.id}/research", headers=headers(trip.guest_session_id)
+    )
+    job_id = uuid.UUID(started.json()["id"])
+
+    from planmytravel.schemas.research import HotelOption
+
+    draft = make_draft().model_copy(
+        update={
+            "destination": "Dehradun",
+            "budget": make_draft().budget.model_copy(update={"currency": "INR", "breakdown": []}),
+            "accommodation": make_draft().accommodation.model_copy(
+                update={
+                    "hotels": [
+                        HotelOption(name="Stay One", price_per_night=2500.0, currency="INR"),
+                        HotelOption(name="Stay Two", price_per_night=4500.0, currency="INR"),
+                    ]
+                }
+            ),
+        }
+    )
+    content = assemble_research(
+        draft,
+        [make_source()],
+        TripRequirements.model_validate(trip.requirements),
+    )
+    payload = content.model_dump(mode="json")
+    sources = payload.pop("sources")
+    jobs = ResearchJobRepository(db_session)
+    results = ResearchResultRepository(db_session)
+    job = await db_session.get(ResearchJob, job_id)
+    assert job is not None
+    await results.add(
+        job_id=job.id,
+        trip_id=trip.id,
+        result=payload,
+        sources=sources,
+        schema_version=content.schema_version,
+    )
+    await jobs.mark_completed(job=job)
+    await db_session.commit()
+
+    stay_two_id = next(h.id for h in content.accommodation.hotels if h.name == "Stay Two")
+
+    # Wrong guest session must be rejected cleanly
+    forbidden = await client.patch(
+        f"/api/v1/trips/{trip.id}/research/selection",
+        headers=headers(uuid.uuid4()),
+        json={"hotel_id": stay_two_id},
+    )
+    assert forbidden.status_code == 404
+
+    updated = await client.patch(
+        f"/api/v1/trips/{trip.id}/research/selection",
+        headers=headers(trip.guest_session_id),
+        json={"hotel_id": stay_two_id},
+    )
+    assert updated.status_code == 200
+    result_json = updated.json()["result"]
+    selected = [h for h in result_json["accommodation"]["hotels"] if h["is_selected"]]
+    assert len(selected) == 1
+    assert selected[0]["name"] == "Stay Two"
+    assert "Stay Two" in result_json["booking_selection_note"]

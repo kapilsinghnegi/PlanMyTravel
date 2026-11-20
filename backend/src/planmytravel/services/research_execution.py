@@ -69,7 +69,7 @@ class ResearchExecutor:
 
     async def run(self, job_id: uuid.UUID, requirements: TripRequirements) -> ResearchContent:
         brief = build_brief(requirements)
-        queries = _dedupe_queries(build_queries(brief, self.settings))
+        queries = _dedupe_queries(build_queries(brief, self.settings, requirements=requirements))
 
         existing = await self._load_evidence(job_id)
         completed = {str(getattr(item, "query", "") or "") for item in existing}

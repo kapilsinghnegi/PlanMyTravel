@@ -35,10 +35,10 @@ const DEFAULT_STAGES: Array<{ key: string; label: string; description: string }>
   { key: 'preferences', label: 'Understanding preferences', description: 'Trip details and constraints confirmed' },
   { key: 'destination', label: 'Researching destination', description: 'Overview, practical info, and destination vibe' },
   { key: 'attractions', label: 'Finding attractions', description: 'Top sights, cultural spots, and local experiences' },
-  { key: 'transportation', label: 'Evaluating transportation', description: 'Getting around, transit, and transfers' },
-  { key: 'accommodation', label: 'Checking accommodation', description: 'Recommended neighbourhoods and lodging options' },
-  { key: 'budget', label: 'Estimating budget', description: 'Analysing costs and calculating category estimates' },
-  { key: 'synthesis', label: 'Synthesizing recommendations', description: 'Compiling personalized travel recommendations' },
+  { key: 'transportation', label: 'Comparing travel options', description: 'Flights, trains, and local transfers' },
+  { key: 'accommodation', label: 'Finding suitable accommodation', description: 'Hotels, stay areas, and booking links' },
+  { key: 'budget', label: 'Estimating budget', description: 'Analysing scoped costs and category totals' },
+  { key: 'synthesis', label: 'Organizing booking links', description: 'Compiling structured recommendations and provider links' },
 ];
 
 export function ResearchProgress({

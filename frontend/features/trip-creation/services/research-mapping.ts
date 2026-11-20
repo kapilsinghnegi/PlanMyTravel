@@ -6,6 +6,7 @@ import type {
   ApiResearchResponse,
 } from '../types/api';
 import type {
+  BookingPriceStatus,
   DataConfidence,
   ExternalLink,
   ImageMetadata,
@@ -73,6 +74,7 @@ function mapExternalLinks(links?: ApiExternalLink[]): ExternalLink[] {
     url: l.url,
     provider: l.provider,
     linkType: l.link_type ?? 'search',
+    isExternal: l.is_external ?? true,
   }));
 }
 
@@ -213,23 +215,46 @@ export function apiResearchToResult(
         mode: route.mode,
         departureLocation: route.departure_location ?? null,
         arrivalLocation: route.arrival_location ?? null,
+        originCode: route.origin_code ?? null,
+        destinationCode: route.destination_code ?? null,
         operator: route.operator ?? null,
+        trainNumber: route.train_number ?? null,
+        departureTime: route.departure_time ?? null,
+        arrivalTime: route.arrival_time ?? null,
         durationNote: route.duration_note ?? null,
+        stops: route.stops ?? null,
+        cabinOrClass: route.cabin_or_class ?? null,
         priceNote: route.price_note ?? null,
         priceAmount: route.price_amount ?? null,
         priceCurrency: route.price_currency ?? null,
         priceScope: route.price_scope ?? 'round_trip',
+        priceStatus: route.price_status ?? 'estimated',
+        isSelected: route.is_selected ?? false,
         listingUrl: route.listing_url ?? null,
         sourceIds: route.source_ids ?? [],
+        sourceUrls: route.source_urls ?? [],
         bookingLinks: mapExternalLinks(route.booking_links),
+        lastResearchedAt: route.last_researched_at ?? null,
         confidenceStatus: route.confidence_status ?? 'estimated',
       })),
       transfers: (content.transportation?.transfers ?? []).map((tr) => ({
+        id: tr.id ?? null,
+        transferCategory: tr.transfer_category ?? 'transfer',
         name: tr.name,
+        provider: tr.provider ?? null,
+        route: tr.route ?? null,
         description: tr.description,
         durationNote: tr.duration_note ?? null,
         priceNote: tr.price_note ?? null,
+        priceAmount: tr.price_amount ?? null,
+        priceCurrency: tr.price_currency ?? null,
+        priceScope: tr.price_scope ?? 'one_time',
+        priceStatus: tr.price_status ?? 'estimated',
+        isApproximate: tr.is_approximate ?? true,
         sourceIds: tr.source_ids ?? [],
+        sourceUrls: tr.source_urls ?? [],
+        bookingLinks: mapExternalLinks(tr.booking_links),
+        lastResearchedAt: tr.last_researched_at ?? null,
       })),
     },
     accommodation: {
@@ -247,15 +272,25 @@ export function apiResearchToResult(
         name: h.name,
         area: h.area ?? null,
         address: h.address ?? null,
+        latitude: h.latitude ?? null,
+        longitude: h.longitude ?? null,
         accommodationType: h.accommodation_type ?? 'Hotel',
         description: h.description ?? null,
+        amenities: h.amenities ?? [],
+        roomInfo: h.room_info ?? null,
         pricePerNight: h.price_per_night ?? null,
         currency: h.currency ?? null,
         priceScope: h.price_scope ?? 'per_room_per_night',
+        priceStatus: h.price_status ?? 'estimated',
         priceNote: h.price_note ?? null,
         taxesNote: h.taxes_note ?? null,
+        checkinDate: h.checkin_date ?? null,
+        checkoutDate: h.checkout_date ?? null,
+        guests: h.guests ?? null,
+        rooms: h.rooms ?? null,
         rating: h.rating ?? null,
         reviewCount: h.review_count ?? null,
+        ratingSource: h.rating_source ?? null,
         provider: h.provider ?? null,
         listingUrl: h.listing_url ?? null,
         bookingLinks: mapExternalLinks(h.booking_links),
@@ -263,7 +298,11 @@ export function apiResearchToResult(
         lastCheckedAt: h.last_checked_at ?? null,
         confidenceStatus: h.confidence_status ?? 'estimated',
         matchesBudget: h.matches_budget ?? null,
+        recommendationLabel: h.recommendation_label ?? null,
+        rankScore: h.rank_score ?? null,
+        isSelected: h.is_selected ?? false,
         sourceIds: h.source_ids ?? [],
+        sourceUrls: h.source_urls ?? [],
       })),
     },
     practicalInfo: {
@@ -315,6 +354,14 @@ export function apiResearchToResult(
       section: source.section,
     })),
     destinationImage: mapImageMetadata(content.destination_image, dest),
+    categoryStatuses: (content.category_statuses ?? []).map((c) => ({
+      category: c.category,
+      status: c.status,
+      message: c.message ?? null,
+      optionCount: c.option_count ?? 0,
+      lastResearchedAt: c.last_researched_at ?? null,
+    })),
+    bookingSelectionNote: content.booking_selection_note ?? null,
     synthesisStatus: content.synthesis_status ?? 'complete',
     researchNotes: content.research_notes ?? [],
     lastResearchedAt: content.last_researched_at ?? null,
@@ -431,6 +478,18 @@ export function researchVerificationLabel(
 export function dataConfidenceLabel(confidence?: DataConfidence | string): string {
   if (!confidence) return 'Estimated';
   return CONFIDENCE_LABELS[confidence as DataConfidence] ?? 'Estimated';
+}
+
+const PRICE_STATUS_LABELS: Record<BookingPriceStatus, string> = {
+  verified_offer: 'Verified offer',
+  sourced_indicative: 'Indicative price',
+  estimated: 'Estimated',
+  unavailable: 'Price unavailable',
+};
+
+export function priceStatusLabel(status?: BookingPriceStatus | string | null): string {
+  if (!status) return 'Estimated';
+  return PRICE_STATUS_LABELS[status as BookingPriceStatus] ?? 'Estimated';
 }
 
 export function isResearchIncomplete(result: ResearchResult | null): boolean {

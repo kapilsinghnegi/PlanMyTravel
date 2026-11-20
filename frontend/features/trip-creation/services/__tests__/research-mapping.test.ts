@@ -8,6 +8,7 @@ import {
   isResearchOutdated,
   mapResearchJob,
   mapResearchResponse,
+  priceStatusLabel,
   researchStatusLabel,
   researchViewState,
   sourceCategoryLabel,
@@ -295,5 +296,67 @@ describe('research mapping', () => {
     expect(googleImagesSearchUrl('Robbers Cave', 'Dehradun')).toBe(
       'https://www.google.com/search?tbm=isch&q=Robbers%20Cave%20Dehradun'
     );
+  });
+
+  it('maps Task 5.3B hotel ranking, flights/trains, transfers, and category statuses', () => {
+    const raw = content();
+    raw.accommodation.hotels = [
+      {
+        id: 'hotel-1',
+        name: 'Rajpur Stay',
+        area: 'Rajpur Road',
+        price_per_night: 3500,
+        currency: 'INR',
+        price_status: 'verified_offer',
+        recommendation_label: 'Best value',
+        amenities: ['Wifi', 'Breakfast'],
+        checkin_date: '2026-12-10',
+        checkout_date: '2026-12-15',
+        guests: 2,
+        rooms: 1,
+        is_selected: true,
+        source_ids: ['s1'],
+      },
+    ];
+    raw.transportation.routes = [
+      {
+        id: 'train-1',
+        mode: 'Train',
+        departure_location: 'Delhi',
+        arrival_location: 'Dehradun',
+        train_number: '12017',
+        cabin_or_class: 'CC',
+        price_status: 'sourced_indicative',
+        source_ids: ['s1'],
+      },
+    ];
+    raw.transportation.transfers = [
+      {
+        id: 'tx-1',
+        transfer_category: 'airport_transfer',
+        name: 'Jolly Grant Airport Cab',
+        route: 'DED -> Central Dehradun',
+        description: 'Prepaid taxi counter outside terminal.',
+        price_status: 'unavailable',
+        is_approximate: true,
+        source_ids: ['s1'],
+      },
+    ];
+    raw.category_statuses = [
+      { category: 'accommodation', status: 'completed', option_count: 1 },
+      { category: 'flights', status: 'partial', message: 'Search links only', option_count: 1 },
+    ];
+    raw.booking_selection_note = 'Accommodation uses your selected stay: Rajpur Stay.';
+
+    const mapped = apiResearchToResult(raw);
+    expect(mapped?.accommodation.hotels?.[0].recommendationLabel).toBe('Best value');
+    expect(mapped?.accommodation.hotels?.[0].isSelected).toBe(true);
+    expect(mapped?.accommodation.hotels?.[0].amenities).toEqual(['Wifi', 'Breakfast']);
+    expect(mapped?.transportation.routes?.[0].trainNumber).toBe('12017');
+    expect(mapped?.transportation.transfers?.[0].isApproximate).toBe(true);
+    expect(mapped?.categoryStatuses).toHaveLength(2);
+    expect(mapped?.bookingSelectionNote).toContain('Rajpur Stay');
+    expect(priceStatusLabel('verified_offer')).toBe('Verified offer');
+    expect(priceStatusLabel('unavailable')).toBe('Price unavailable');
   });
 });

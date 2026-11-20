@@ -8,13 +8,63 @@ on external provider platforms.
 
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass
 from datetime import date
-from urllib.parse import quote, quote_plus, urlencode
+from urllib.parse import quote, quote_plus, urlencode, urlparse
 
 EXTERNAL_BOOKING_DISCLAIMER = (
     "External link — confirm live pricing, availability, and terms directly on the provider site."
 )
+
+_PROVIDER_TEMPLATES: dict[str, str] = {
+    "google_images": "https://www.google.com/search?tbm=isch&q={query}",
+    "google_maps": "https://www.google.com/maps/search/?api=1&query={query}",
+    "google_maps_dir": "https://www.google.com/maps/dir/?api=1&origin={origin}&destination={destination}",
+    "booking_hotels": "https://www.booking.com/searchresults.html?{params}",
+    "google_hotels": "https://www.google.com/travel/hotels?{params}",
+    "agoda_hotels": "https://www.agoda.com/search?{params}",
+    "makemytrip_hotels": "https://www.makemytrip.com/hotels/hotel-listing/?{params}",
+    "tripadvisor_search": "https://www.tripadvisor.com/Search?q={query}",
+    "google_flights": "https://www.google.com/travel/flights?q={query}",
+    "makemytrip_flights": "https://www.google.com/search?q=site:makemytrip.com+{query}",
+    "rome2rio_route": "https://www.rome2rio.com/map/{origin}/{destination}",
+    "irctc_trains": "https://www.irctc.co.in/nget/train-search",
+    "rail_search": "https://www.google.com/search?q={query}",
+    "viator_search": "https://www.viator.com/searchResults/all?text={query}",
+    "getyourguide_search": "https://www.getyourguide.com/s/?q={query}",
+}
+
+
+def sanitize_external_url(raw: str | None) -> str | None:
+    """Validate that an external booking/source URL uses safe HTTP(S) and a public host."""
+    if not raw:
+        return None
+    candidate = raw.strip()
+    if not candidate or len(candidate) > 2000 or any(ch.isspace() for ch in candidate):
+        return None
+    try:
+        parsed = urlparse(candidate)
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"}:
+        return None
+    host = (parsed.hostname or "").lower()
+    if not host or host == "localhost" or host.endswith(".local"):
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if "." not in host:
+            return None
+        return candidate
+    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+        return None
+    return candidate
+
+
+def _slug_part(value: str) -> str:
+    return " ".join((value or "").strip().split())
 
 
 @dataclass(frozen=True)
@@ -25,6 +75,7 @@ class BookingLink:
     url: str
     provider: str
     link_type: str = "search"  # "listing" | "search" | "official" | "map"
+    is_external: bool = True
 
 
 class BookingLinkBuilder:
@@ -37,13 +88,13 @@ class BookingLinkBuilder:
         category: str | None = None,
     ) -> str:
         """Build a descriptive Google Images search URL (no scraping, no API key)."""
-        parts = [entity_name.strip()]
+        parts = [_slug_part(entity_name)]
         if destination and destination.strip():
-            dest = destination.strip()
+            dest = _slug_part(destination)
             if dest.lower() not in entity_name.lower():
                 parts.append(dest)
         if category and category.strip():
-            cat = category.strip()
+            cat = _slug_part(category)
             if cat.lower() not in entity_name.lower() and cat.lower() not in (
                 "attraction",
                 "landmark",
@@ -51,16 +102,20 @@ class BookingLinkBuilder:
                 "activity",
             ):
                 parts.append(cat)
-        query = " ".join(p for p in parts if p)
-        return f"https://www.google.com/search?tbm=isch&q={quote_plus(query)}"
+        query = " ".join(p for p in parts if p) or "travel"
+        return _PROVIDER_TEMPLATES["google_images"].format(query=quote_plus(query))
 
     @staticmethod
     def google_maps_search_url(
         place_name: str,
         destination: str | None = None,
     ) -> str:
-        query = f"{place_name.strip()} {destination.strip()}".strip() if destination else place_name
-        return f"https://www.google.com/maps/search/?api=1&query={quote_plus(query)}"
+        query = (
+            f"{_slug_part(place_name)} {_slug_part(destination or '')}".strip()
+            if destination
+            else _slug_part(place_name)
+        )
+        return _PROVIDER_TEMPLATES["google_maps"].format(query=quote_plus(query or "destination"))
 
     @classmethod
     def hotel_search_links(
@@ -78,20 +133,21 @@ class BookingLinkBuilder:
     ) -> list[BookingLink]:
         """Build targeted hotel listing or search comparison URLs."""
         links: list[BookingLink] = []
-        if listing_url and listing_url.startswith(("https://", "http://")):
+        valid_listing = sanitize_external_url(listing_url)
+        if valid_listing:
             links.append(
                 BookingLink(
                     label=f"View on {provider_name or 'Provider'}",
-                    url=listing_url,
+                    url=valid_listing,
                     provider=provider_name or "Provider",
                     link_type="listing",
                 )
             )
 
-        query_parts = [hotel_name or "", area or "", destination]
-        query = " ".join(p.strip() for p in query_parts if p and p.strip())
+        dest_clean = _slug_part(destination)
+        query_parts = [_slug_part(hotel_name or ""), _slug_part(area or ""), dest_clean]
+        query = " ".join(p for p in query_parts if p) or dest_clean or "hotels"
 
-        # Booking.com search
         booking_params: dict[str, str | int] = {
             "ss": query,
             "group_adults": max(1, guests),
@@ -104,13 +160,12 @@ class BookingLinkBuilder:
         links.append(
             BookingLink(
                 label="Search Booking.com",
-                url=f"https://www.booking.com/searchresults.html?{urlencode(booking_params)}",
+                url=_PROVIDER_TEMPLATES["booking_hotels"].format(params=urlencode(booking_params)),
                 provider="Booking.com",
                 link_type="search",
             )
         )
 
-        # Google Hotels search
         gh_params: dict[str, str] = {"q": f"hotels in {query}" if not hotel_name else query}
         if checkin:
             gh_params["checkin"] = checkin.isoformat()
@@ -119,18 +174,45 @@ class BookingLinkBuilder:
         links.append(
             BookingLink(
                 label="Compare on Google Hotels",
-                url=f"https://www.google.com/travel/hotels?{urlencode(gh_params)}",
+                url=_PROVIDER_TEMPLATES["google_hotels"].format(params=urlencode(gh_params)),
                 provider="Google Hotels",
                 link_type="search",
             )
         )
 
-        # Tripadvisor search
+        agoda_params: dict[str, str | int] = {
+            "text": query,
+            "adults": max(1, guests),
+            "rooms": max(1, rooms),
+        }
+        if checkin:
+            agoda_params["checkIn"] = checkin.isoformat()
+        if checkin and checkout and checkout > checkin:
+            agoda_params["los"] = (checkout - checkin).days
+        links.append(
+            BookingLink(
+                label="Compare on Agoda",
+                url=_PROVIDER_TEMPLATES["agoda_hotels"].format(params=urlencode(agoda_params)),
+                provider="Agoda",
+                link_type="search",
+            )
+        )
+
         links.append(
             BookingLink(
                 label="Check reviews on Tripadvisor",
-                url=f"https://www.tripadvisor.com/Search?q={quote_plus(query)}",
+                url=_PROVIDER_TEMPLATES["tripadvisor_search"].format(query=quote_plus(query)),
                 provider="Tripadvisor",
+                link_type="search",
+            )
+        )
+
+        mmt_params = {"searchText": query}
+        links.append(
+            BookingLink(
+                label="Search MakeMyTrip",
+                url=_PROVIDER_TEMPLATES["makemytrip_hotels"].format(params=urlencode(mmt_params)),
+                provider="MakeMyTrip",
                 link_type="search",
             )
         )
@@ -149,18 +231,19 @@ class BookingLinkBuilder:
     ) -> list[BookingLink]:
         """Build external search URLs for flights, trains, buses, or multi-modal routes."""
         links: list[BookingLink] = []
-        if listing_url and listing_url.startswith(("https://", "http://")):
+        valid_listing = sanitize_external_url(listing_url)
+        if valid_listing:
             links.append(
                 BookingLink(
                     label=f"Open {provider_name or 'Booking Site'}",
-                    url=listing_url,
+                    url=valid_listing,
                     provider=provider_name or "Provider",
                     link_type="listing",
                 )
             )
 
-        origin_clean = (origin or "").strip()
-        dest_clean = destination.strip()
+        origin_clean = _slug_part(origin or "")
+        dest_clean = _slug_part(destination)
         mode_lower = mode.lower()
 
         if "flight" in mode_lower or "air" in mode_lower:
@@ -174,17 +257,29 @@ class BookingLinkBuilder:
             links.append(
                 BookingLink(
                     label="Search Google Flights",
-                    url=f"https://www.google.com/travel/flights?q={quote_plus(route_query)}",
+                    url=_PROVIDER_TEMPLATES["google_flights"].format(query=quote_plus(route_query)),
                     provider="Google Flights",
                     link_type="search",
                 )
             )
+            mmt_flight_query = quote_plus(f"flights {origin_clean} {dest_clean}".strip())
+            links.append(
+                BookingLink(
+                    label="Search MakeMyTrip Flights",
+                    url=_PROVIDER_TEMPLATES["makemytrip_flights"].format(query=mmt_flight_query),
+                    provider="MakeMyTrip",
+                    link_type="search",
+                )
+            )
 
-        if origin_clean:
+        if origin_clean and dest_clean:
             links.append(
                 BookingLink(
                     label="Compare routes on Rome2Rio",
-                    url=(f"https://www.rome2rio.com/map/{quote(origin_clean)}/{quote(dest_clean)}"),
+                    url=_PROVIDER_TEMPLATES["rome2rio_route"].format(
+                        origin=quote(origin_clean),
+                        destination=quote(dest_clean),
+                    ),
                     provider="Rome2Rio",
                     link_type="search",
                 )
@@ -196,15 +291,84 @@ class BookingLinkBuilder:
                 if origin_clean
                 else f"trains to {dest_clean}"
             )
+            if travel_date:
+                rail_query += f" {travel_date.isoformat()}"
+            links.append(
+                BookingLink(
+                    label="Check trains on IRCTC",
+                    url=_PROVIDER_TEMPLATES["irctc_trains"],
+                    provider="IRCTC",
+                    link_type="search",
+                )
+            )
             links.append(
                 BookingLink(
                     label="Search rail schedules",
-                    url=f"https://www.google.com/search?q={quote_plus(rail_query)}",
+                    url=_PROVIDER_TEMPLATES["rail_search"].format(query=quote_plus(rail_query)),
                     provider="Rail Search",
                     link_type="search",
                 )
             )
 
+        return links
+
+    @classmethod
+    def transfer_links(
+        cls,
+        *,
+        origin: str | None,
+        destination: str,
+        transfer_type: str = "transfer",
+        listing_url: str | None = None,
+        provider_name: str | None = None,
+    ) -> list[BookingLink]:
+        """Build external search/route links for airport transfers, cabs, or local transit."""
+        links: list[BookingLink] = []
+        valid_listing = sanitize_external_url(listing_url)
+        if valid_listing:
+            links.append(
+                BookingLink(
+                    label=f"View on {provider_name or 'Provider'}",
+                    url=valid_listing,
+                    provider=provider_name or "Provider",
+                    link_type="listing",
+                )
+            )
+        origin_clean = _slug_part(origin or "")
+        dest_clean = _slug_part(destination)
+        if origin_clean and dest_clean:
+            links.append(
+                BookingLink(
+                    label="Directions on Google Maps",
+                    url=_PROVIDER_TEMPLATES["google_maps_dir"].format(
+                        origin=quote_plus(origin_clean),
+                        destination=quote_plus(dest_clean),
+                    ),
+                    provider="Google Maps",
+                    link_type="map",
+                )
+            )
+            links.append(
+                BookingLink(
+                    label="Compare transfers on Rome2Rio",
+                    url=_PROVIDER_TEMPLATES["rome2rio_route"].format(
+                        origin=quote(origin_clean),
+                        destination=quote(dest_clean),
+                    ),
+                    provider="Rome2Rio",
+                    link_type="search",
+                )
+            )
+        elif dest_clean:
+            query = f"{_slug_part(transfer_type)} {dest_clean}".strip()
+            links.append(
+                BookingLink(
+                    label="Search on Google Maps",
+                    url=cls.google_maps_search_url(query),
+                    provider="Google Maps",
+                    link_type="map",
+                )
+            )
         return links
 
     @classmethod
@@ -218,17 +382,18 @@ class BookingLinkBuilder:
     ) -> list[BookingLink]:
         """Build targeted ticket, tour, or map links for attractions and experiences."""
         links: list[BookingLink] = []
-        if official_url and official_url.startswith(("https://", "http://")):
+        valid_official = sanitize_external_url(official_url)
+        if valid_official:
             links.append(
                 BookingLink(
                     label="Official / Source page",
-                    url=official_url,
+                    url=valid_official,
                     provider="Source",
                     link_type="official",
                 )
             )
 
-        query = f"{name.strip()} {destination.strip()}".strip()
+        query = f"{_slug_part(name)} {_slug_part(destination)}".strip()
         links.append(
             BookingLink(
                 label="View on Google Maps",
@@ -242,7 +407,7 @@ class BookingLinkBuilder:
             links.append(
                 BookingLink(
                     label="Reviews on Tripadvisor",
-                    url=f"https://www.tripadvisor.com/Search?q={quote_plus(query)}",
+                    url=_PROVIDER_TEMPLATES["tripadvisor_search"].format(query=quote_plus(query)),
                     provider="Tripadvisor",
                     link_type="search",
                 )
@@ -251,7 +416,7 @@ class BookingLinkBuilder:
             links.append(
                 BookingLink(
                     label="Tours & tickets on Viator",
-                    url=f"https://www.viator.com/searchResults/all?text={quote_plus(query)}",
+                    url=_PROVIDER_TEMPLATES["viator_search"].format(query=quote_plus(query)),
                     provider="Viator",
                     link_type="search",
                 )
@@ -259,7 +424,7 @@ class BookingLinkBuilder:
             links.append(
                 BookingLink(
                     label="Experiences on GetYourGuide",
-                    url=f"https://www.getyourguide.com/s/?q={quote_plus(query)}",
+                    url=_PROVIDER_TEMPLATES["getyourguide_search"].format(query=quote_plus(query)),
                     provider="GetYourGuide",
                     link_type="search",
                 )
@@ -271,4 +436,5 @@ __all__ = [
     "EXTERNAL_BOOKING_DISCLAIMER",
     "BookingLink",
     "BookingLinkBuilder",
+    "sanitize_external_url",
 ]

@@ -85,12 +85,31 @@ export type PriceScope =
   | 'unknown';
 
 export type BudgetCompleteness = 'complete' | 'partial' | 'incomplete';
+export type BookingPriceStatus =
+  | 'verified_offer'
+  | 'sourced_indicative'
+  | 'estimated'
+  | 'unavailable';
+export type BookingCategoryState =
+  | 'completed'
+  | 'partial'
+  | 'failed'
+  | 'skipped';
+
+export interface CategoryResearchStatus {
+  category: string;
+  status: BookingCategoryState;
+  message: string | null;
+  optionCount: number;
+  lastResearchedAt: string | null;
+}
 
 export interface ExternalLink {
   label: string;
   url: string;
   provider: string;
   linkType: string;
+  isExternal?: boolean;
 }
 
 export interface ImageMetadata {
@@ -212,24 +231,47 @@ export interface ResearchTransportRoute {
   mode: string;
   departureLocation: string | null;
   arrivalLocation: string | null;
+  originCode?: string | null;
+  destinationCode?: string | null;
   operator: string | null;
+  trainNumber?: string | null;
+  departureTime?: string | null;
+  arrivalTime?: string | null;
   durationNote: string | null;
+  stops?: number | null;
+  cabinOrClass?: string | null;
   priceNote: string | null;
   priceAmount: number | null;
   priceCurrency: string | null;
   priceScope: PriceScope;
+  priceStatus?: BookingPriceStatus;
+  isSelected?: boolean;
   listingUrl: string | null;
   sourceIds: string[];
+  sourceUrls?: string[];
   bookingLinks: ExternalLink[];
+  lastResearchedAt?: string | null;
   confidenceStatus: DataConfidence;
 }
 
 export interface ResearchTransferOption {
+  id?: string | null;
+  transferCategory?: string;
   name: string;
+  provider?: string | null;
+  route?: string | null;
   description: string;
   durationNote: string | null;
   priceNote: string | null;
+  priceAmount?: number | null;
+  priceCurrency?: string | null;
+  priceScope?: PriceScope;
+  priceStatus?: BookingPriceStatus;
+  isApproximate?: boolean;
   sourceIds: string[];
+  sourceUrls?: string[];
+  bookingLinks?: ExternalLink[];
+  lastResearchedAt?: string | null;
 }
 
 export interface ResearchTransportation {
@@ -253,15 +295,25 @@ export interface ResearchHotelOption {
   name: string;
   area: string | null;
   address: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
   accommodationType: string;
   description: string | null;
+  amenities?: string[];
+  roomInfo?: string | null;
   pricePerNight: number | null;
   currency: string | null;
   priceScope: PriceScope;
+  priceStatus?: BookingPriceStatus;
   priceNote: string | null;
   taxesNote: string | null;
+  checkinDate?: string | null;
+  checkoutDate?: string | null;
+  guests?: number | null;
+  rooms?: number | null;
   rating: number | null;
   reviewCount: number | null;
+  ratingSource?: string | null;
   provider: string | null;
   listingUrl: string | null;
   bookingLinks: ExternalLink[];
@@ -269,7 +321,11 @@ export interface ResearchHotelOption {
   lastCheckedAt: string | null;
   confidenceStatus: DataConfidence;
   matchesBudget: boolean | null;
+  recommendationLabel?: string | null;
+  rankScore?: number | null;
+  isSelected?: boolean;
   sourceIds: string[];
+  sourceUrls?: string[];
 }
 
 export interface ResearchAccommodation {
@@ -334,6 +390,8 @@ export interface ResearchResult {
   budget: ResearchBudget;
   sources: ResearchSource[];
   destinationImage?: ImageMetadata | null;
+  categoryStatuses?: CategoryResearchStatus[];
+  bookingSelectionNote?: string | null;
   synthesisStatus: ResearchSynthesisStatus;
   researchNotes: string[];
   lastResearchedAt?: string | null;

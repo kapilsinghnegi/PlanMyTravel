@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from planmytravel.ai.research.engine import apply_booking_selection
 from planmytravel.core.config import Settings
 from planmytravel.core.exceptions import InvalidStateTransitionError, NotFoundError
 from planmytravel.models.research import ResearchJob, ResearchJobStatus, ResearchResult
@@ -18,6 +19,7 @@ from planmytravel.repositories.research import (
 from planmytravel.repositories.trips import TripRepository
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import (
+    BookingSelectionRequest,
     ResearchContent,
     ResearchJobResponse,
     ResearchLatestResponse,
@@ -36,10 +38,14 @@ STAGE_DEFINITIONS: tuple[tuple[str, str, str], ...] = (
     ("preferences", "Understanding preferences", "Trip details and constraints confirmed"),
     ("destination", "Researching destination", "Overview, practical info, and destination vibe"),
     ("attractions", "Finding attractions", "Top sights, cultural spots, and local experiences"),
-    ("transportation", "Evaluating transportation", "Getting around, transit, and transfers"),
-    ("accommodation", "Checking accommodation", "Recommended neighbourhoods and lodging options"),
-    ("budget", "Estimating budget", "Analysing costs and calculating category estimates"),
-    ("synthesis", "Synthesizing recommendations", "Compiling personalized travel recommendations"),
+    ("transportation", "Comparing travel options", "Flights, trains, and local transfers"),
+    ("accommodation", "Finding suitable accommodation", "Hotels, stay areas, and booking links"),
+    ("budget", "Estimating budget", "Analysing scoped costs and category totals"),
+    (
+        "synthesis",
+        "Organizing booking links",
+        "Compiling structured recommendations and provider links",
+    ),
 )
 
 
@@ -63,7 +69,12 @@ def derive_stages(job: ResearchJob) -> list[ResearchStage]:
         True,  # preferences
         bool("overview" in sections or "practical" in sections),
         bool("attractions" in sections or "local_experiences" in sections),
-        bool("transportation" in sections),
+        bool(
+            "transportation" in sections
+            or "flights" in sections
+            or "trains" in sections
+            or "transfers" in sections
+        ),
         bool("accommodation" in sections),
         bool("costs" in sections),
         status == ResearchJobStatus.COMPLETED,
@@ -164,6 +175,36 @@ class ResearchService:
         return ResearchLatestResponse(
             job=self._job_response(job),
             result=self._content(result),
+        )
+
+    async def select_booking_option(
+        self,
+        trip_id: uuid.UUID,
+        guest_session_id: uuid.UUID,
+        selection: BookingSelectionRequest,
+    ) -> ResearchLatestResponse:
+        trip = await self._owned_trip(trip_id, guest_session_id)
+        job = await self.jobs.latest_for_trip(trip.id)
+        if job is None:
+            raise NotFoundError("Research not found")
+        record = await self.results.get_for_job(job.id)
+        content = self._content(record)
+        if record is None or content is None:
+            raise NotFoundError("Research results not found")
+
+        requirements = TripRequirements.model_validate(trip.requirements or {})
+        updated_content = apply_booking_selection(
+            content,
+            requirements,
+            hotel_id=selection.hotel_id,
+            route_id=selection.route_id,
+        )
+        serialized = updated_content.model_dump(mode="json", exclude={"sources"})
+        await self.results.update_result(record, result=serialized)
+        await self.session.commit()
+        return ResearchLatestResponse(
+            job=self._job_response(job),
+            result=updated_content,
         )
 
     async def _owned_trip(self, trip_id: uuid.UUID, guest_session_id: uuid.UUID) -> Trip:

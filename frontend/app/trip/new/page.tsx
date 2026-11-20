@@ -35,6 +35,7 @@ import {
   getStoredTripId,
   getTrip,
   patchTripRequirements,
+  selectResearchBookingOption,
   sendTripMessage,
   sendTripMessageStream,
   startResearch,
@@ -543,6 +544,38 @@ export default function TripNewPage() {
     void beginResearch(current.tripId, current.guestSessionId);
   }, [beginResearch]);
 
+  const [selectingOptionId, setSelectingOptionId] = useState<string | null>(null);
+  const handleSelectBookingOption = useCallback(
+    async (selection: { hotelId?: string; routeId?: string }) => {
+      const current = stateRef.current;
+      if (!current.tripId || !current.guestSessionId) {
+        return;
+      }
+      const targetId = selection.hotelId ?? selection.routeId ?? null;
+      setSelectingOptionId(targetId);
+      try {
+        const updated = await selectResearchBookingOption(
+          current.tripId,
+          current.guestSessionId,
+          {
+            hotel_id: selection.hotelId ?? null,
+            route_id: selection.routeId ?? null,
+          }
+        );
+        const mapped = mapResearchResponse(updated);
+        applyResearch({
+          job: mapped.job,
+          result: mapped.result ?? researchRef.current.result,
+        });
+      } catch (error) {
+        setResearchError(failureMessage(error));
+      } finally {
+        setSelectingOptionId(null);
+      }
+    },
+    [applyResearch]
+  );
+
   const researchStatus = research.job?.status ?? null;
   const researchJobId = research.job?.id ?? null;
   const researchOutdated = isResearchOutdated(
@@ -720,6 +753,10 @@ export default function TripNewPage() {
               researchError={researchError}
               loading={!state.tripId && isSending}
               onRetryResearch={state.tripId ? handleRetryResearch : undefined}
+              onSelectBookingOption={
+                state.tripId ? handleSelectBookingOption : undefined
+              }
+              selectingOptionId={selectingOptionId}
               onGoToChat={() => selectView('overview')}
             />
           ) : view === 'attractions' ? (

@@ -10,8 +10,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 
+from planmytravel.ai.research.booking.orchestrator import BookingResearchOrchestrator
 from planmytravel.ai.research.brief import ResearchBrief
 from planmytravel.core.config import Settings
+from planmytravel.schemas.requirements import Budget, TripRequirements
 
 # Core categories searched across all trips.
 CORE_SECTIONS: tuple[str, ...] = (
@@ -22,6 +24,9 @@ CORE_SECTIONS: tuple[str, ...] = (
     "day_trips",
     "transportation",
     "accommodation",
+    "flights",
+    "trains",
+    "transfers",
     "costs",
     "practical",
 )
@@ -64,16 +69,6 @@ def _budget_hint(brief: ResearchBrief) -> str:
     return ""
 
 
-def _traveller_phrase(travellers: int | None) -> str:
-    if not travellers:
-        return ""
-    return f"for {travellers} traveller" if travellers == 1 else f"for {travellers} travellers"
-
-
-def _accommodation_hint(brief: ResearchBrief) -> str:
-    return brief.accommodation_preference.strip() if brief.accommodation_preference else ""
-
-
 def _dedupe(entries: list[tuple[str, str]]) -> list[tuple[str, str]]:
     seen: set[str] = set()
     unique: list[tuple[str, str]] = []
@@ -86,7 +81,11 @@ def _dedupe(entries: list[tuple[str, str]]) -> list[tuple[str, str]]:
     return unique
 
 
-def build_queries(brief: ResearchBrief, settings: Settings) -> list[ResearchQuery]:
+def build_queries(
+    brief: ResearchBrief,
+    settings: Settings,
+    requirements: TripRequirements | None = None,
+) -> list[ResearchQuery]:
     destination = brief.destination
     year = date.today().year
     depth = settings.tavily_search_depth or "basic"
@@ -96,9 +95,23 @@ def build_queries(brief: ResearchBrief, settings: Settings) -> list[ResearchQuer
     interests = _interest_terms(brief)
     style = _style_terms(brief)
     budget = _budget_hint(brief)
-    accommodation = _accommodation_hint(brief) or "hotels and neighbourhoods"
-    travellers = brief.travellers
     departure = f"from {brief.departure_location} " if brief.departure_location else ""
+
+    if requirements is None:
+        budget_obj = None
+        if isinstance(brief.budget, dict):
+            budget_obj = Budget(
+                amount=brief.budget.get("amount"),
+                currency=brief.budget.get("currency"),
+            )
+        requirements = TripRequirements(
+            destination=destination,
+            duration_days=brief.duration_days,
+            departure_location=brief.departure_location,
+            travellers=brief.travellers,
+            budget=budget_obj,
+            accommodation_preference=brief.accommodation_preference,
+        )
 
     entries: list[tuple[str, str]] = [
         (
@@ -157,37 +170,34 @@ def build_queries(brief: ResearchBrief, settings: Settings) -> list[ResearchQuer
                 "flights trains buses airport transfers and local getting around",
             ),
         ),
-        (
-            "accommodation",
-            _join(
-                "best",
-                accommodation,
-                "and areas to stay in",
-                destination,
-                _traveller_phrase(travellers),
-                budget,
-                "nightly rates",
-            ),
-        ),
-        (
-            "practical",
-            _join(
-                destination,
-                "travel safety health money SIM cards local customs and etiquette",
-                str(year),
-            ),
-        ),
-        (
-            "costs",
-            _join(
-                destination,
-                "travel costs daily budget hotels food transport and attraction ticket prices",
-                budget,
-                season,
-                str(year),
-            ),
-        ),
     ]
+
+    entries.extend(
+        BookingResearchOrchestrator.build_category_queries(brief, requirements, settings)
+    )
+
+    entries.extend(
+        [
+            (
+                "practical",
+                _join(
+                    destination,
+                    "travel safety health money SIM cards local customs and etiquette",
+                    str(year),
+                ),
+            ),
+            (
+                "costs",
+                _join(
+                    destination,
+                    "travel costs daily budget hotels food transport and attraction ticket prices",
+                    budget,
+                    season,
+                    str(year),
+                ),
+            ),
+        ]
+    )
 
     if brief.traveller_nationality:
         entries.append(

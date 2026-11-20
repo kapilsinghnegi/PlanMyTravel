@@ -115,10 +115,14 @@ export function ResearchView({
   researchError,
   loading,
   onRetryResearch,
+  onSelectBookingOption,
+  selectingOptionId,
   onGoToChat,
 }: SectionProps & {
   researchOutdated: boolean;
   researchError: string | null;
+  onSelectBookingOption?: (selection: { hotelId?: string; routeId?: string }) => void;
+  selectingOptionId?: string | null;
 }) {
   const { active, failed, hasResult } = researchViewState(research);
 
@@ -146,6 +150,7 @@ export function ResearchView({
         <div className="mb-4">
           <ResearchProgress
             status={research.job?.status ?? null}
+            stages={research.job?.stages}
             onRetry={onRetryResearch}
           />
         </div>
@@ -153,16 +158,40 @@ export function ResearchView({
       {researchOutdated && hasResult && (
         <Alert className="mb-4 w-full max-w-xl">
           <AlertTitle>Your trip details changed</AlertTitle>
-          <AlertDescription>
-            These results may be outdated. Run the research again to refresh
-            them.
+          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+            <span>
+              These results may be outdated. Run the research again to refresh them.
+            </span>
+            {onRetryResearch && !active && (
+              <Button type="button" size="sm" variant="outline" onClick={onRetryResearch}>
+                Refresh research
+              </Button>
+            )}
           </AlertDescription>
         </Alert>
       )}
       {hasResult && research.result ? (
         <div className="flex flex-col items-start gap-3">
-          <Badge variant="outline">Research complete</Badge>
-          <ResearchResults result={research.result} />
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant="outline">Research complete</Badge>
+            {onRetryResearch &&
+              !active &&
+              research.result.synthesisStatus === 'incomplete' && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={onRetryResearch}
+                >
+                  Refresh incomplete research
+                </Button>
+              )}
+          </div>
+          <ResearchResults
+            result={research.result}
+            onSelectBookingOption={onSelectBookingOption}
+            selectingOptionId={selectingOptionId}
+          />
         </div>
       ) : (
         !active &&

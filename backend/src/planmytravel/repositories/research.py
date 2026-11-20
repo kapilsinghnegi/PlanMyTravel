@@ -353,6 +353,12 @@ class ResearchResultRepository:
         await self.session.flush()
         return record
 
+    async def update_result(self, record: ResearchResult, *, result: dict) -> ResearchResult:
+        record.result = result
+        record.updated_at = utcnow()
+        await self.session.flush()
+        return record
+
 
 def as_aware(value: datetime | None) -> datetime | None:
     """Normalise SQLite's naive datetimes for comparisons in application code."""

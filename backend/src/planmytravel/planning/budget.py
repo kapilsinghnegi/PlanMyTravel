@@ -66,17 +66,25 @@ def normalize_line_item_amount(
     travellers: int,
     rooms: int,
 ) -> float | None:
-    """Normalize a scoped cost estimate into a total trip amount."""
+    """Normalize a scoped cost estimate into a total trip amount.
+
+    Unknown price scopes are excluded from definitive totals and return None.
+    """
     if amount is None:
         return None
     s = (scope or "one_time").lower().strip()
+    if s == "unknown":
+        return None
     if s == "per_person":
         return amount * max(1, travellers)
     if s == "per_room_per_night":
         return amount * max(1, rooms) * max(1, nights)
     if s == "daily":
         return amount * max(1, days)
-    # "one_time", "per_group", "round_trip", "unknown" are kept as stated amount
+    if s == "round_trip":
+        # Per-traveller round-trip fare unless explicitly scoped per_group
+        return amount * max(1, travellers)
+    # "one_time", "per_group", "total" represent full-trip / vehicle amounts
     return amount
 
 
@@ -473,7 +481,7 @@ class SoftBudgetOptimizer:
                     )
                 )
 
-            # Fallback to researched hotel options if budget breakdown omitted accommodation
+            # Fallback to selected or lowest-cost hotel when breakdown lacks accommodation
             if not research_has_accommodation:
                 hotels = (research_data.get("accommodation") or {}).get("hotels") or []
                 priced_hotels = [
@@ -481,25 +489,92 @@ class SoftBudgetOptimizer:
                     for h in hotels
                     if h.get("price_per_night") is not None
                     and (h.get("currency") or currency).upper() == currency
+                    and str(h.get("price_scope") or "per_room_per_night").lower() != "unknown"
                 ]
                 if priced_hotels:
-                    min_hotel = min(priced_hotels, key=lambda h: float(h["price_per_night"]))
-                    nightly = float(min_hotel["price_per_night"])
-                    line_items.append(
-                        BudgetLineItem(
-                            category=CanonicalBudgetCategory.ACCOMMODATION,
-                            label=f"Hotel ({nights} nights)",
-                            unit_amount=nightly,
-                            total_amount=nightly * rooms * nights,
-                            currency=currency,
-                            scope="per_room_per_night",
-                            note=(
-                                f"Based on {min_hotel.get('name')} "
-                                f"(~{nightly:.0f} {currency}/night)."
-                            ),
-                        )
+                    chosen_hotel = next(
+                        (h for h in priced_hotels if h.get("is_selected")),
+                        None,
+                    ) or min(priced_hotels, key=lambda h: float(h["price_per_night"]))
+                    nightly = float(chosen_hotel["price_per_night"])
+                    hotel_scope = str(chosen_hotel.get("price_scope") or "per_room_per_night")
+                    hotel_total = normalize_line_item_amount(
+                        amount=nightly,
+                        scope=hotel_scope,
+                        days=num_days,
+                        nights=nights,
+                        travellers=travellers,
+                        rooms=rooms,
                     )
-                    research_has_accommodation = True
+                    if hotel_total is not None:
+                        selection_kind = (
+                            "Selected" if chosen_hotel.get("is_selected") else "Baseline"
+                        )
+                        line_items.append(
+                            BudgetLineItem(
+                                category=CanonicalBudgetCategory.ACCOMMODATION,
+                                label=f"Hotel ({nights} nights)",
+                                unit_amount=nightly,
+                                total_amount=hotel_total,
+                                currency=currency,
+                                scope=hotel_scope,
+                                note=(
+                                    f"{selection_kind} stay: {chosen_hotel.get('name')} "
+                                    f"(~{nightly:.0f} {currency}/{hotel_scope.replace('_', ' ')})."
+                                ),
+                            )
+                        )
+                        research_has_accommodation = True
+
+            # Fallback to selected or baseline researched route when breakdown lacks flights/rail
+            if not research_has_flights and constraints.departure_location:
+                routes = (research_data.get("transportation") or {}).get("routes") or []
+                priced_routes = [
+                    r
+                    for r in routes
+                    if r.get("price_amount") is not None
+                    and (r.get("price_currency") or currency).upper() == currency
+                    and str(r.get("price_scope") or "round_trip").lower() != "unknown"
+                ]
+                if priced_routes:
+                    chosen_route = next(
+                        (r for r in priced_routes if r.get("is_selected")),
+                        None,
+                    ) or min(priced_routes, key=lambda r: float(r["price_amount"]))
+                    fare = float(chosen_route["price_amount"])
+                    route_scope = str(chosen_route.get("price_scope") or "round_trip")
+                    route_total = normalize_line_item_amount(
+                        amount=fare,
+                        scope=route_scope,
+                        days=num_days,
+                        nights=nights,
+                        travellers=travellers,
+                        rooms=rooms,
+                    )
+                    if route_total is not None:
+                        selection_kind = (
+                            "Selected" if chosen_route.get("is_selected") else "Baseline"
+                        )
+                        dep_loc = chosen_route.get("departure_location", "")
+                        arr_loc = chosen_route.get("arrival_location", "")
+                        line_items.append(
+                            BudgetLineItem(
+                                category=CanonicalBudgetCategory.FLIGHTS,
+                                label=(
+                                    f"{chosen_route.get('mode', 'Travel')} "
+                                    f"({dep_loc} -> {arr_loc})"
+                                ),
+                                unit_amount=fare,
+                                total_amount=route_total,
+                                currency=currency,
+                                scope=route_scope,
+                                note=(
+                                    f"{selection_kind} transport option; "
+                                    "alternatives excluded from total."
+                                ),
+                            )
+                        )
+                        research_has_flights = True
 
         # 2. Aggregate scheduled itinerary activities, meals, and transfers
         unknown_activity_costs: list[str] = []
