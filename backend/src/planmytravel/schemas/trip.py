@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from planmytravel.models.trip import TripStatus
+from planmytravel.schemas.itinerary import ItineraryEditProposalResponse
 from planmytravel.schemas.requirements import QuestionField, TripRequirements
 
 
@@ -57,6 +58,7 @@ class TripStateResponse(BaseModel):
     messages: list[MessageResponse]
     next_question: NextQuestion | None = None
     ai_notice: AINotice | None = None
+    active_proposal: ItineraryEditProposalResponse | None = None
 
 
 class MessagesResponse(BaseModel):

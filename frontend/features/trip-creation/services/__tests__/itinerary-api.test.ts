@@ -1,16 +1,27 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   addItineraryActivity,
+  approveItineraryProposal,
+  compareItineraryVersions,
   createItinerary,
+  createItineraryCheckpoint,
+  createItineraryProposal,
   deleteItineraryActivity,
+  finalizeItinerary,
   getActiveItinerary,
   getLatestItineraryJob,
   listItineraryVersions,
+  moveItineraryActivity,
+  rejectItineraryProposal,
+  reopenItinerary,
   reorderItineraryActivities,
+  restoreItineraryVersion,
+  reviseItineraryProposal,
   startItineraryGeneration,
   submitAttractionReview,
   updateItinerary,
   updateItineraryActivity,
+  updateItineraryDay,
 } from '../trip-api';
 
 describe('itinerary API client methods', () => {
@@ -299,5 +310,53 @@ describe('itinerary API client methods', () => {
     });
     expect(reviewRes.status).toBe('scheduling');
     expect(reviewRes.userSelections).toEqual({ c1: 'must_visit' });
+  });
+
+  it('calls unified editing, proposal approval, compare, restore, and finalization endpoints', async () => {
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({}),
+    });
+
+    await updateItineraryDay('trip-1', 'itin-1', 1, 'guest-1', {
+      title: 'Updated Day',
+    });
+    expect(global.fetch).toHaveBeenCalledWith(
+      expect.stringContaining('/trips/trip-1/itineraries/itin-1/days/1'),
+      expect.objectContaining({ method: 'PATCH' })
+    );
+
+    await moveItineraryActivity('trip-1', 'itin-1', 'act-1', 'guest-1', {
+      target_day_number: 2,
+    });
+    expect(global.fetch).toHaveBeenCalledWith(
+      expect.stringContaining(
+        '/trips/trip-1/itineraries/itin-1/activities/act-1/move'
+      ),
+      expect.objectContaining({ method: 'POST' })
+    );
+
+    await compareItineraryVersions('trip-1', 'guest-1', 'v1', 'v2');
+    expect(global.fetch).toHaveBeenCalledWith(
+      expect.stringContaining(
+        '/trips/trip-1/itineraries/compare?base_id=v1&target_id=v2'
+      ),
+      expect.any(Object)
+    );
+
+    await createItineraryCheckpoint('trip-1', 'itin-1', 'guest-1', 'Save');
+    await restoreItineraryVersion('trip-1', 'itin-1', 'guest-1', 2);
+    await finalizeItinerary('trip-1', 'itin-1', 'guest-1', 2);
+    await reopenItinerary('trip-1', 'itin-1', 'guest-1', 2);
+    await createItineraryProposal('trip-1', 'guest-1', 'Add museum', 2);
+    await approveItineraryProposal('trip-1', 'prop-1', 'guest-1', 2);
+    await rejectItineraryProposal('trip-1', 'prop-1', 'guest-1');
+    await reviseItineraryProposal('trip-1', 'prop-1', 'guest-1', 'Keep afternoon free');
+
+    expect(global.fetch).toHaveBeenCalledWith(
+      expect.stringContaining('/trips/trip-1/itineraries/proposals/prop-1/revise'),
+      expect.objectContaining({ method: 'POST' })
+    );
   });
 });

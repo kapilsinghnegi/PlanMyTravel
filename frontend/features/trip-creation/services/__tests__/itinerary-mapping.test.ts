@@ -6,7 +6,9 @@ import {
   mapActivityResponse,
   mapAttractionCandidateResponse,
   mapDayResponse,
+  mapItineraryComparisonResponse,
   mapItineraryJobResponse,
+  mapItineraryProposalResponse,
   mapItineraryResponse,
   mapVersionSummary,
 } from '../itinerary-mapping';
@@ -210,5 +212,85 @@ describe('itinerary mapping', () => {
     expect(job.shortlist).toHaveLength(1);
     expect(job.shortlist[0].id).toBe('c-1');
     expect(job.userSelections).toEqual({ 'c-1': 'must_visit' });
+  });
+
+  it('maps proposals, version history metadata, and comparisons correctly', () => {
+    const proposal = mapItineraryProposalResponse({
+      id: 'prop-1',
+      trip_id: 'trip-1',
+      base_itinerary_id: 'itin-1',
+      base_version_number: 1,
+      status: 'pending',
+      user_request: 'Add museum',
+      operations: [],
+      affected_days: [1],
+      explanation: 'Added museum',
+      preview_diff: { items: [], day_changes: [], metadata_changes: [] },
+      budget_impact: {
+        before_total: 100,
+        after_total: 120,
+        delta: 20,
+        currency: 'USD',
+        budget_limit: 400,
+        within_budget_before: true,
+        within_budget_after: true,
+        completeness_status: 'partial',
+      },
+      travel_time_impact: {
+        before_total_minutes: 10,
+        after_total_minutes: 25,
+        delta_minutes: 15,
+        affected_days: [1],
+      },
+      validation_results: { is_valid: true, warnings: [], errors: [] },
+      manual_conflicts: [],
+      created_at: '2026-11-26T00:00:00Z',
+      updated_at: '2026-11-26T00:00:00Z',
+    });
+
+    expect(proposal.baseVersionNumber).toBe(1);
+    expect(proposal.budgetImpact.delta).toBe(20);
+    expect(proposal.travelTimeImpact.delta_minutes).toBe(15);
+
+    const cmp = mapItineraryComparisonResponse({
+      base_version: {
+        id: 'itin-1',
+        trip_id: 'trip-1',
+        version_number: 1,
+        is_active: false,
+        status: 'draft',
+        title: 'v1',
+        version_summary: 'Initial',
+        days_count: 1,
+        activities_count: 1,
+        total_cost: 100,
+        currency: 'USD',
+        created_at: '2026-11-26T00:00:00Z',
+        updated_at: '2026-11-26T00:00:00Z',
+      },
+      target_version: {
+        id: 'itin-2',
+        trip_id: 'trip-1',
+        version_number: 2,
+        is_active: true,
+        status: 'finalized',
+        title: 'v2',
+        version_summary: 'Finalized',
+        parent_version_number: 1,
+        days_count: 1,
+        activities_count: 2,
+        total_cost: 120,
+        currency: 'USD',
+        created_at: '2026-11-26T00:00:00Z',
+        updated_at: '2026-11-26T00:00:00Z',
+      },
+      diff: { items: [], day_changes: [], metadata_changes: [] },
+      budget_impact: proposal.budgetImpact,
+      travel_time_impact: proposal.travelTimeImpact,
+    });
+
+    expect(cmp.baseVersion.versionSummary).toBe('Initial');
+    expect(cmp.targetVersion.parentVersionNumber).toBe(1);
+    expect(cmp.targetVersion.status).toBe('finalized');
   });
 });

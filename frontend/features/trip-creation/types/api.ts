@@ -1,3 +1,5 @@
+import type { ApiItineraryEditProposal } from './itinerary';
+
 export type ApiTripStatus =
   | 'collecting'
   | 'awaiting_confirmation'
@@ -81,6 +83,7 @@ export interface ApiTripState {
   messages: ApiMessage[];
   next_question: ApiNextQuestion | null;
   ai_notice: ApiAINotice | null;
+  active_proposal?: ApiItineraryEditProposal | null;
 }
 
 export interface ApiCreateTripResponse {

@@ -8,9 +8,14 @@ import type {
 } from '../types/api';
 import type {
   ApiActivityCreateRequest,
+  ApiActivityMoveRequest,
   ApiActivityResponse,
   ApiActivityUpdateRequest,
+  ApiApproveProposalResponse,
+  ApiDayUpdateRequest,
+  ApiItineraryComparison,
   ApiItineraryCreateRequest,
+  ApiItineraryEditProposal,
   ApiItineraryJobResponse,
   ApiItineraryResponse,
   ApiItineraryUpdateRequest,
@@ -502,14 +507,222 @@ export async function reorderItineraryActivities(
   itineraryId: string,
   dayNumber: number,
   guestSessionId: string,
-  activityIds: string[]
+  activityIds: string[],
+  expectedVersionNumber?: number | null
 ): Promise<ApiActivityResponse[]> {
   return request<ApiActivityResponse[]>(
     `/trips/${tripId}/itineraries/${itineraryId}/days/${dayNumber}/reorder`,
     {
       method: 'POST',
       guestSessionId,
-      body: { activity_ids: activityIds },
+      body: {
+        activity_ids: activityIds,
+        ...(expectedVersionNumber != null
+          ? { expected_version_number: expectedVersionNumber }
+          : {}),
+      },
+    }
+  );
+}
+
+export async function updateItineraryDay(
+  tripId: string,
+  itineraryId: string,
+  dayNumber: number,
+  guestSessionId: string,
+  payload: ApiDayUpdateRequest
+): Promise<void> {
+  await request<unknown>(
+    `/trips/${tripId}/itineraries/${itineraryId}/days/${dayNumber}`,
+    {
+      method: 'PATCH',
+      guestSessionId,
+      body: payload,
+    }
+  );
+}
+
+export async function moveItineraryActivity(
+  tripId: string,
+  itineraryId: string,
+  activityId: string,
+  guestSessionId: string,
+  payload: ApiActivityMoveRequest
+): Promise<ApiItineraryResponse> {
+  return request<ApiItineraryResponse>(
+    `/trips/${tripId}/itineraries/${itineraryId}/activities/${activityId}/move`,
+    {
+      method: 'POST',
+      guestSessionId,
+      body: payload,
+    }
+  );
+}
+
+export async function compareItineraryVersions(
+  tripId: string,
+  guestSessionId: string,
+  baseId: string,
+  targetId: string
+): Promise<ApiItineraryComparison> {
+  const query = new URLSearchParams({ base_id: baseId, target_id: targetId });
+  return request<ApiItineraryComparison>(
+    `/trips/${tripId}/itineraries/compare?${query.toString()}`,
+    { guestSessionId }
+  );
+}
+
+export async function createItineraryCheckpoint(
+  tripId: string,
+  itineraryId: string,
+  guestSessionId: string,
+  summary?: string | null,
+  expectedVersionNumber?: number | null
+): Promise<ApiItineraryResponse> {
+  return request<ApiItineraryResponse>(
+    `/trips/${tripId}/itineraries/${itineraryId}/checkpoint`,
+    {
+      method: 'POST',
+      guestSessionId,
+      body: {
+        summary: summary ?? null,
+        expected_version_number: expectedVersionNumber ?? null,
+      },
+    }
+  );
+}
+
+export async function restoreItineraryVersion(
+  tripId: string,
+  sourceItineraryId: string,
+  guestSessionId: string,
+  expectedActiveVersionNumber?: number | null
+): Promise<ApiItineraryResponse> {
+  return request<ApiItineraryResponse>(
+    `/trips/${tripId}/itineraries/${sourceItineraryId}/restore`,
+    {
+      method: 'POST',
+      guestSessionId,
+      body: {
+        expected_active_version_number: expectedActiveVersionNumber ?? null,
+      },
+    }
+  );
+}
+
+export async function finalizeItinerary(
+  tripId: string,
+  itineraryId: string,
+  guestSessionId: string,
+  expectedVersionNumber?: number | null
+): Promise<ApiItineraryResponse> {
+  return request<ApiItineraryResponse>(
+    `/trips/${tripId}/itineraries/${itineraryId}/finalize`,
+    {
+      method: 'POST',
+      guestSessionId,
+      body: { expected_version_number: expectedVersionNumber ?? null },
+    }
+  );
+}
+
+export async function reopenItinerary(
+  tripId: string,
+  itineraryId: string,
+  guestSessionId: string,
+  expectedVersionNumber?: number | null
+): Promise<ApiItineraryResponse> {
+  return request<ApiItineraryResponse>(
+    `/trips/${tripId}/itineraries/${itineraryId}/reopen`,
+    {
+      method: 'POST',
+      guestSessionId,
+      body: { expected_version_number: expectedVersionNumber ?? null },
+    }
+  );
+}
+
+export async function listItineraryProposals(
+  tripId: string,
+  guestSessionId: string
+): Promise<ApiItineraryEditProposal[]> {
+  return request<ApiItineraryEditProposal[]>(
+    `/trips/${tripId}/itineraries/proposals`,
+    { guestSessionId }
+  );
+}
+
+export async function getLatestItineraryProposal(
+  tripId: string,
+  guestSessionId: string
+): Promise<ApiItineraryEditProposal | null> {
+  return request<ApiItineraryEditProposal | null>(
+    `/trips/${tripId}/itineraries/proposals/latest`,
+    { guestSessionId }
+  );
+}
+
+export async function createItineraryProposal(
+  tripId: string,
+  guestSessionId: string,
+  prompt: string,
+  expectedVersionNumber?: number | null
+): Promise<ApiItineraryEditProposal> {
+  return request<ApiItineraryEditProposal>(
+    `/trips/${tripId}/itineraries/proposals`,
+    {
+      method: 'POST',
+      guestSessionId,
+      body: {
+        prompt,
+        expected_version_number: expectedVersionNumber ?? null,
+      },
+    }
+  );
+}
+
+export async function approveItineraryProposal(
+  tripId: string,
+  proposalId: string,
+  guestSessionId: string,
+  expectedVersionNumber?: number | null
+): Promise<ApiApproveProposalResponse> {
+  return request<ApiApproveProposalResponse>(
+    `/trips/${tripId}/itineraries/proposals/${proposalId}/approve`,
+    {
+      method: 'POST',
+      guestSessionId,
+      body: { expected_version_number: expectedVersionNumber ?? null },
+    }
+  );
+}
+
+export async function rejectItineraryProposal(
+  tripId: string,
+  proposalId: string,
+  guestSessionId: string
+): Promise<ApiItineraryEditProposal> {
+  return request<ApiItineraryEditProposal>(
+    `/trips/${tripId}/itineraries/proposals/${proposalId}/reject`,
+    {
+      method: 'POST',
+      guestSessionId,
+    }
+  );
+}
+
+export async function reviseItineraryProposal(
+  tripId: string,
+  proposalId: string,
+  guestSessionId: string,
+  feedback: string
+): Promise<ApiItineraryEditProposal> {
+  return request<ApiItineraryEditProposal>(
+    `/trips/${tripId}/itineraries/proposals/${proposalId}/revise`,
+    {
+      method: 'POST',
+      guestSessionId,
+      body: { feedback },
     }
   );
 }

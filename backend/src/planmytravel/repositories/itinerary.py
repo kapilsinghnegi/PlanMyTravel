@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime as dt
 import uuid
 from typing import Any
 
@@ -7,13 +8,17 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from planmytravel.db.base import utcnow
 from planmytravel.models.itinerary import (
     ActivityType,
     Itinerary,
     ItineraryActivity,
     ItineraryDay,
+    ItineraryEditProposal,
     ItineraryStatus,
+    ProposalStatus,
 )
+from planmytravel.planning.editor import WorkingItinerary
 
 
 class ItineraryRepository:
@@ -21,6 +26,10 @@ class ItineraryRepository:
 
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
+
+    def _supports_row_locks(self) -> bool:
+        bind = self.session.bind
+        return bool(bind is not None and bind.dialect.name != "sqlite")
 
     async def get_next_version_number(self, trip_id: uuid.UUID) -> int:
         """Get the next version number for a trip's itinerary."""
@@ -36,6 +45,9 @@ class ItineraryRepository:
         self,
         itinerary_id: uuid.UUID,
         trip_id: uuid.UUID | None = None,
+        *,
+        for_update: bool = False,
+        populate_existing: bool = False,
     ) -> Itinerary | None:
         """Fetch an itinerary by ID with days and activities preloaded."""
         stmt = (
@@ -43,13 +55,22 @@ class ItineraryRepository:
             .options(selectinload(Itinerary.days).selectinload(ItineraryDay.activities))
             .where(Itinerary.id == itinerary_id)
         )
+        if populate_existing:
+            stmt = stmt.execution_options(populate_existing=True)
         if trip_id is not None:
             stmt = stmt.where(Itinerary.trip_id == trip_id)
+        if for_update and self._supports_row_locks():
+            stmt = stmt.with_for_update()
 
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
-    async def get_active_for_trip(self, trip_id: uuid.UUID) -> Itinerary | None:
+    async def get_active_for_trip(
+        self,
+        trip_id: uuid.UUID,
+        *,
+        for_update: bool = False,
+    ) -> Itinerary | None:
         """Fetch the current active itinerary for a trip."""
         stmt = (
             select(Itinerary)
@@ -58,6 +79,8 @@ class ItineraryRepository:
             .order_by(Itinerary.version_number.desc())
             .limit(1)
         )
+        if for_update and self._supports_row_locks():
+            stmt = stmt.with_for_update()
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
@@ -101,6 +124,11 @@ class ItineraryRepository:
         total_cost: float | None = None,
         is_active: bool = True,
         status: ItineraryStatus = ItineraryStatus.DRAFT,
+        version_summary: str | None = None,
+        source_version_id: uuid.UUID | None = None,
+        parent_version_number: int | None = None,
+        finalized_at: dt.datetime | None = None,
+        reopened_at: dt.datetime | None = None,
         generation_metadata: dict[str, Any] | None = None,
         days_data: list[dict[str, Any]] | None = None,
     ) -> Itinerary:
@@ -122,6 +150,11 @@ class ItineraryRepository:
             description=description,
             total_cost=total_cost,
             currency=currency,
+            version_summary=version_summary,
+            source_version_id=source_version_id,
+            parent_version_number=parent_version_number,
+            finalized_at=finalized_at,
+            reopened_at=reopened_at,
             generation_metadata=generation_metadata or {},
         )
         self.session.add(itinerary)
@@ -160,6 +193,8 @@ class ItineraryRepository:
                         source_evidence_ids=act_dict.get("source_evidence_ids", []),
                         is_custom=act_dict.get("is_custom", False),
                         is_manually_edited=act_dict.get("is_manually_edited", False),
+                        manually_edited_fields=act_dict.get("manually_edited_fields", []),
+                        is_must_visit=act_dict.get("is_must_visit", False),
                         metadata_=act_dict.get("metadata", {}),
                     )
                     self.session.add(activity)
@@ -170,6 +205,177 @@ class ItineraryRepository:
         loaded = await self.get_by_id(itinerary.id, trip_id=trip_id)
         assert loaded is not None
         return loaded
+
+    async def create_version_from_working(
+        self,
+        *,
+        trip_id: uuid.UUID,
+        working: WorkingItinerary,
+        status: ItineraryStatus = ItineraryStatus.DRAFT,
+        version_summary: str | None = None,
+        source_version_id: uuid.UUID | None = None,
+        parent_version_number: int | None = None,
+        reopened_at: dt.datetime | None = None,
+        is_manual_branch: bool = False,
+    ) -> Itinerary:
+        """Persist a WorkingItinerary snapshot as the next active major version."""
+        meta = dict(working.generation_metadata or {})
+        meta["is_manual_branch"] = is_manual_branch
+        days_data = [
+            {
+                "day_number": d.day_number,
+                "date": d.date,
+                "title": d.title,
+                "description": d.description,
+                "notes": d.notes,
+                "activities": [
+                    {
+                        "order_index": idx,
+                        "title": a.title,
+                        "description": a.description,
+                        "activity_type": a.activity_type,
+                        "start_time": a.start_time,
+                        "end_time": a.end_time,
+                        "duration_minutes": a.duration_minutes,
+                        "location_name": a.location_name,
+                        "location_address": a.location_address,
+                        "latitude": a.latitude,
+                        "longitude": a.longitude,
+                        "cost_amount": a.cost_amount,
+                        "currency": a.currency or working.currency,
+                        "source_evidence_ids": list(a.source_evidence_ids),
+                        "is_custom": a.is_custom,
+                        "is_manually_edited": a.is_manually_edited,
+                        "manually_edited_fields": list(a.manually_edited_fields),
+                        "is_must_visit": a.is_must_visit,
+                        "metadata": dict(a.metadata),
+                    }
+                    for idx, a in enumerate(d.activities)
+                ],
+            }
+            for d in working.days
+        ]
+        return await self.create_itinerary(
+            trip_id=trip_id,
+            title=working.title,
+            description=working.description,
+            currency=working.currency,
+            total_cost=working.total_cost,
+            is_active=True,
+            status=status,
+            version_summary=version_summary,
+            source_version_id=source_version_id,
+            parent_version_number=parent_version_number,
+            reopened_at=reopened_at,
+            generation_metadata=meta,
+            days_data=days_data,
+        )
+
+    async def sync_working_snapshot(
+        self,
+        itinerary: Itinerary,
+        working: WorkingItinerary,
+        *,
+        version_summary: str | None = None,
+    ) -> Itinerary:
+        """Synchronize grouped edits onto an active manual-working itinerary version."""
+        itinerary.title = working.title
+        itinerary.description = working.description
+        itinerary.total_cost = working.total_cost
+        itinerary.currency = working.currency
+        if version_summary is not None:
+            itinerary.version_summary = version_summary
+        itinerary.generation_metadata = dict(working.generation_metadata or {})
+
+        day_by_num = {d.day_number: d for d in itinerary.days}
+        old_act_by_id: dict[uuid.UUID, ItineraryActivity] = {
+            a.id: a for d in itinerary.days for a in d.activities
+        }
+        retained_act_ids: set[uuid.UUID] = set()
+
+        for w_day in working.days:
+            orm_day = day_by_num.get(w_day.day_number)
+            if orm_day is None:
+                orm_day = ItineraryDay(
+                    itinerary_id=itinerary.id,
+                    day_number=w_day.day_number,
+                    date=w_day.date,
+                    title=w_day.title,
+                    description=w_day.description,
+                    notes=w_day.notes,
+                )
+                self.session.add(orm_day)
+                await self.session.flush()
+                day_by_num[w_day.day_number] = orm_day
+            else:
+                orm_day.date = w_day.date
+                orm_day.title = w_day.title
+                orm_day.description = w_day.description
+                orm_day.notes = w_day.notes
+
+            for idx, w_act in enumerate(w_day.activities):
+                existing = old_act_by_id.get(w_act.id)
+                if existing is not None:
+                    retained_act_ids.add(existing.id)
+                    existing.day_id = orm_day.id
+                    existing.order_index = idx
+                    existing.title = w_act.title
+                    existing.description = w_act.description
+                    existing.activity_type = w_act.activity_type
+                    existing.start_time = w_act.start_time
+                    existing.end_time = w_act.end_time
+                    existing.duration_minutes = w_act.duration_minutes
+                    existing.location_name = w_act.location_name
+                    existing.location_address = w_act.location_address
+                    existing.latitude = w_act.latitude
+                    existing.longitude = w_act.longitude
+                    existing.cost_amount = w_act.cost_amount
+                    existing.currency = w_act.currency
+                    existing.source_evidence_ids = list(w_act.source_evidence_ids)
+                    existing.is_custom = w_act.is_custom
+                    existing.is_manually_edited = w_act.is_manually_edited
+                    existing.manually_edited_fields = list(w_act.manually_edited_fields)
+                    existing.is_must_visit = w_act.is_must_visit
+                    existing.metadata_ = dict(w_act.metadata)
+                else:
+                    new_act = ItineraryActivity(
+                        id=w_act.id,
+                        day_id=orm_day.id,
+                        order_index=idx,
+                        title=w_act.title,
+                        description=w_act.description,
+                        activity_type=w_act.activity_type,
+                        start_time=w_act.start_time,
+                        end_time=w_act.end_time,
+                        duration_minutes=w_act.duration_minutes,
+                        location_name=w_act.location_name,
+                        location_address=w_act.location_address,
+                        latitude=w_act.latitude,
+                        longitude=w_act.longitude,
+                        cost_amount=w_act.cost_amount,
+                        currency=w_act.currency or working.currency,
+                        source_evidence_ids=list(w_act.source_evidence_ids),
+                        is_custom=w_act.is_custom,
+                        is_manually_edited=w_act.is_manually_edited,
+                        manually_edited_fields=list(w_act.manually_edited_fields),
+                        is_must_visit=w_act.is_must_visit,
+                        metadata_=dict(w_act.metadata),
+                    )
+                    self.session.add(new_act)
+                    retained_act_ids.add(w_act.id)
+
+        for old_id, old_act in old_act_by_id.items():
+            if old_id not in retained_act_ids:
+                await self.session.delete(old_act)
+
+        await self.session.flush()
+        reloaded = await self.get_by_id(
+            itinerary.id,
+            trip_id=itinerary.trip_id,
+            populate_existing=True,
+        )
+        assert reloaded is not None
+        return reloaded
 
     async def update_itinerary(
         self,
@@ -408,3 +614,110 @@ class ItineraryRepository:
         )
         final_result = await self.session.execute(stmt)
         return list(final_result.scalars().all())
+
+
+class ItineraryProposalRepository:
+    """Persistence and transactional status transitions for AI itinerary edit proposals."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    def _supports_row_locks(self) -> bool:
+        bind = self.session.bind
+        return bool(bind is not None and bind.dialect.name != "sqlite")
+
+    async def create(
+        self,
+        *,
+        trip_id: uuid.UUID,
+        base_itinerary_id: uuid.UUID,
+        base_version_number: int,
+        user_request: str,
+        operations: list[dict[str, Any]],
+        affected_days: list[int],
+        explanation: str,
+        preview_diff: dict[str, Any],
+        budget_impact: dict[str, Any],
+        travel_time_impact: dict[str, Any],
+        validation_results: dict[str, Any],
+        manual_conflicts: list[dict[str, Any]],
+    ) -> ItineraryEditProposal:
+        proposal = ItineraryEditProposal(
+            trip_id=trip_id,
+            base_itinerary_id=base_itinerary_id,
+            base_version_number=base_version_number,
+            status=ProposalStatus.PENDING,
+            user_request=user_request,
+            operations=operations,
+            affected_days=affected_days,
+            explanation=explanation,
+            preview_diff=preview_diff,
+            budget_impact=budget_impact,
+            travel_time_impact=travel_time_impact,
+            validation_results=validation_results,
+            manual_conflicts=manual_conflicts,
+        )
+        self.session.add(proposal)
+        await self.session.flush()
+        return proposal
+
+    async def get_by_id(
+        self,
+        proposal_id: uuid.UUID,
+        trip_id: uuid.UUID,
+        *,
+        for_update: bool = False,
+    ) -> ItineraryEditProposal | None:
+        stmt = select(ItineraryEditProposal).where(
+            ItineraryEditProposal.id == proposal_id,
+            ItineraryEditProposal.trip_id == trip_id,
+        )
+        if for_update and self._supports_row_locks():
+            stmt = stmt.with_for_update()
+        result = await self.session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def list_for_trip(self, trip_id: uuid.UUID) -> list[ItineraryEditProposal]:
+        stmt = (
+            select(ItineraryEditProposal)
+            .where(ItineraryEditProposal.trip_id == trip_id)
+            .order_by(ItineraryEditProposal.created_at.desc())
+        )
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def get_latest_pending(self, trip_id: uuid.UUID) -> ItineraryEditProposal | None:
+        stmt = (
+            select(ItineraryEditProposal)
+            .where(
+                ItineraryEditProposal.trip_id == trip_id,
+                ItineraryEditProposal.status == ProposalStatus.PENDING,
+            )
+            .order_by(ItineraryEditProposal.created_at.desc())
+            .limit(1)
+        )
+        result = await self.session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def supersede_pending(self, trip_id: uuid.UUID) -> None:
+        await self.session.execute(
+            update(ItineraryEditProposal)
+            .where(
+                ItineraryEditProposal.trip_id == trip_id,
+                ItineraryEditProposal.status == ProposalStatus.PENDING,
+            )
+            .values(status=ProposalStatus.SUPERSEDED, decided_at=utcnow())
+        )
+
+    async def mark_stale_pending_expired(
+        self, trip_id: uuid.UUID, current_version_number: int
+    ) -> None:
+        await self.session.execute(
+            update(ItineraryEditProposal)
+            .where(
+                ItineraryEditProposal.trip_id == trip_id,
+                ItineraryEditProposal.status == ProposalStatus.PENDING,
+                ItineraryEditProposal.base_version_number != current_version_number,
+            )
+            .values(status=ProposalStatus.EXPIRED, decided_at=utcnow())
+        )

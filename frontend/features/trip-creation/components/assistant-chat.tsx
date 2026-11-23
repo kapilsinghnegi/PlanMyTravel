@@ -26,8 +26,6 @@ import { Bubble, BubbleContent } from '@/components/ui/bubble';
 import { ChatMessage as ChatMessageItem } from './chat-message';
 import { ChatInput } from './chat-input';
 import { QuickReplies } from './quick-replies';
-import { ResearchResults } from './research-results';
-import { ResearchProgress } from './research-progress';
 import { TripConfirmation } from './trip-confirmation';
 import {
   Alert,
@@ -35,10 +33,11 @@ import {
   AlertDescription,
   AlertTitle,
 } from '@/components/ui/alert';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
-import { Compass, RefreshCw, Search, Square } from 'lucide-react';
+import { Compass, Square } from 'lucide-react';
+import type { ItineraryEditProposal } from '../types/itinerary';
+import { ItineraryProposalCard } from './itinerary-proposal-card';
 
 interface AssistantChatProps {
   messages: ChatMessage[];
@@ -56,9 +55,14 @@ interface AssistantChatProps {
   aiNotice: ApiAINotice | null;
   onRetry?: () => void;
   research: ResearchState;
-  researchOutdated: boolean;
-  researchError: string | null;
-  onRetryResearch?: () => void;
+  activeProposal?: ItineraryEditProposal | null;
+  isApplyingProposal?: boolean;
+  isRejectingProposal?: boolean;
+  isRevisingProposal?: boolean;
+  onApproveProposal?: (proposalId: string) => void | Promise<void>;
+  onRejectProposal?: (proposalId: string) => void | Promise<void>;
+  onReviseProposal?: (proposalId: string, feedback: string) => void | Promise<void>;
+  onOpenItinerary?: () => void;
 }
 
 export function AssistantChat({
@@ -77,16 +81,17 @@ export function AssistantChat({
   aiNotice,
   onRetry,
   research,
-  researchOutdated,
-  researchError,
-  onRetryResearch,
+  activeProposal = null,
+  isApplyingProposal = false,
+  isRejectingProposal = false,
+  isRevisingProposal = false,
+  onApproveProposal,
+  onRejectProposal,
+  onReviseProposal,
+  onOpenItinerary,
 }: AssistantChatProps) {
   const lastMessage = messages[messages.length - 1];
-  const {
-    active: researchActive,
-    failed: researchFailed,
-    hasResult: hasResearchResult,
-  } = researchViewState(research);
+  const { hasResult: hasResearchResult } = researchViewState(research);
   const suggestions = buildSuggestions({
     collectionStatus,
     currentQuestion,
@@ -107,7 +112,7 @@ export function AssistantChat({
         </p>
       </div>
 
-      {(error || aiNotice || researchError) && (
+      {(error || aiNotice) && (
         <div className="flex shrink-0 flex-col gap-2 px-4 pt-4">
           {error && (
             <Alert variant="destructive" className="w-full max-w-2xl">
@@ -131,24 +136,6 @@ export function AssistantChat({
             <Alert className="w-full max-w-2xl">
               <AlertTitle>Assistant notice</AlertTitle>
               <AlertDescription>{aiNotice.message}</AlertDescription>
-            </Alert>
-          )}
-          {researchError && (
-            <Alert variant="destructive" className="w-full max-w-2xl">
-              <AlertTitle>Research couldn&apos;t start</AlertTitle>
-              <AlertDescription>{researchError}</AlertDescription>
-              {onRetryResearch && (
-                <AlertAction>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={onRetryResearch}
-                  >
-                    Try again
-                  </Button>
-                </AlertAction>
-              )}
             </Alert>
           )}
         </div>
@@ -220,65 +207,6 @@ export function AssistantChat({
                   </MessageScrollerItem>
                 )}
 
-                {researchActive && (
-                  <MessageScrollerItem>
-                    <ResearchProgress
-                      status={research.job?.status ?? null}
-                      stages={research.job?.stages}
-                    />
-                  </MessageScrollerItem>
-                )}
-
-                {researchFailed && (
-                  <MessageScrollerItem>
-                    <ResearchProgress
-                      status={research.job?.status ?? null}
-                      stages={research.job?.stages}
-                      onRetry={onRetryResearch}
-                    />
-                  </MessageScrollerItem>
-                )}
-
-                {researchOutdated && hasResearchResult && (
-                  <MessageScrollerItem>
-                    <Alert className="w-full max-w-full">
-                      <AlertTitle className="flex items-center gap-2">
-                        <Badge variant="outline">May be outdated</Badge>
-                      </AlertTitle>
-                      <AlertDescription>
-                        Your trip details changed after this research finished.
-                        Run the research again for updated recommendations.
-                      </AlertDescription>
-                      {onRetryResearch && (
-                        <AlertAction>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            onClick={onRetryResearch}
-                          >
-                            <RefreshCw />
-                            Run research again
-                          </Button>
-                        </AlertAction>
-                      )}
-                    </Alert>
-                  </MessageScrollerItem>
-                )}
-
-                {hasResearchResult && research.result && (
-                  <MessageScrollerItem>
-                    <Message align="start" className="items-start">
-                      <MessageAvatar className="bg-accent-soft text-accent mt-1 size-8 self-start">
-                        <Search size={16} />
-                      </MessageAvatar>
-                      <MessageContent>
-                        <ResearchResults result={research.result} />
-                      </MessageContent>
-                    </Message>
-                  </MessageScrollerItem>
-                )}
-
                 {showConfirmation && (
                   <MessageScrollerItem>
                     <TripConfirmation
@@ -286,6 +214,22 @@ export function AssistantChat({
                       disabled={isSending}
                       onConfirm={() => onSend("Yes, that's right")}
                       onChange={() => onSend('I want to change something')}
+                    />
+                  </MessageScrollerItem>
+                )}
+
+                {activeProposal && onApproveProposal && onRejectProposal && onReviseProposal && (
+                  <MessageScrollerItem>
+                    <ItineraryProposalCard
+                      proposal={activeProposal}
+                      isApplying={isApplyingProposal}
+                      isRejecting={isRejectingProposal}
+                      isRevising={isRevisingProposal}
+                      onApprove={onApproveProposal}
+                      onReject={onRejectProposal}
+                      onRevise={onReviseProposal}
+                      onOpenItinerary={onOpenItinerary}
+                      compact
                     />
                   </MessageScrollerItem>
                 )}

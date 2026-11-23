@@ -1,20 +1,31 @@
 import uuid
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Query, status
 
 from planmytravel.api.deps import GuestSessionId, ItineraryServiceDep
 from planmytravel.schemas.itinerary import (
     ActivityCreateRequest,
+    ActivityMoveRequest,
     ActivityReorderRequest,
     ActivityUpdateRequest,
+    ApproveProposalRequest,
+    ApproveProposalResponse,
     AttractionReviewRequest,
+    CheckpointRequest,
+    CreateProposalRequest,
+    DayUpdateRequest,
+    FinalizeRequest,
     ItineraryActivityResponse,
+    ItineraryComparisonResponse,
     ItineraryCreateRequest,
     ItineraryDayDetailResponse,
+    ItineraryEditProposalResponse,
     ItineraryJobResponse,
     ItineraryResponse,
     ItineraryUpdateRequest,
     ItineraryVersionSummaryResponse,
+    RestoreVersionRequest,
+    ReviseProposalRequest,
 )
 
 router = APIRouter(prefix="/trips/{trip_id}/itineraries", tags=["itineraries"])
@@ -104,6 +115,122 @@ async def list_itinerary_versions(
     return await service.list_versions(trip_id, guest_session_id)
 
 
+# Static comparison & AI edit proposal routes BEFORE parameterized /{itinerary_id}
+
+
+@router.get("/compare", response_model=ItineraryComparisonResponse)
+async def compare_itinerary_versions(
+    trip_id: uuid.UUID,
+    base_id: uuid.UUID,
+    target_id: uuid.UUID,
+    guest_session_id: GuestSessionId,
+    service: ItineraryServiceDep,
+) -> ItineraryComparisonResponse:
+    """Compare two itinerary versions belonging to the trip."""
+    return await service.compare_versions(
+        trip_id, guest_session_id, base_id=base_id, target_id=target_id
+    )
+
+
+@router.get("/proposals", response_model=list[ItineraryEditProposalResponse])
+async def list_edit_proposals(
+    trip_id: uuid.UUID,
+    guest_session_id: GuestSessionId,
+    service: ItineraryServiceDep,
+) -> list[ItineraryEditProposalResponse]:
+    """List AI itinerary edit proposals for a trip."""
+    return await service.list_proposals(trip_id, guest_session_id)
+
+
+@router.get("/proposals/latest", response_model=ItineraryEditProposalResponse | None)
+async def get_latest_pending_proposal(
+    trip_id: uuid.UUID,
+    guest_session_id: GuestSessionId,
+    service: ItineraryServiceDep,
+) -> ItineraryEditProposalResponse | None:
+    """Retrieve the latest pending AI edit proposal for preview."""
+    return await service.get_latest_pending_proposal(trip_id, guest_session_id)
+
+
+@router.post(
+    "/proposals",
+    response_model=ItineraryEditProposalResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_edit_proposal(
+    trip_id: uuid.UUID,
+    payload: CreateProposalRequest,
+    guest_session_id: GuestSessionId,
+    service: ItineraryServiceDep,
+) -> ItineraryEditProposalResponse:
+    """Generate a validated AI itinerary change proposal preview without mutating active data."""
+    return await service.create_ai_proposal(
+        trip_id,
+        guest_session_id,
+        prompt=payload.prompt,
+        expected_version_number=payload.expected_version_number,
+    )
+
+
+@router.post(
+    "/proposals/{proposal_id}/approve",
+    response_model=ApproveProposalResponse,
+)
+async def approve_edit_proposal(
+    trip_id: uuid.UUID,
+    proposal_id: uuid.UUID,
+    guest_session_id: GuestSessionId,
+    service: ItineraryServiceDep,
+    payload: ApproveProposalRequest | None = None,
+) -> ApproveProposalResponse:
+    """Approve and apply a pending AI proposal as a new major itinerary version."""
+    itinerary, proposal = await service.approve_proposal(
+        trip_id,
+        guest_session_id,
+        proposal_id,
+        expected_version_number=payload.expected_version_number if payload else None,
+    )
+    return ApproveProposalResponse(itinerary=itinerary, proposal=proposal)
+
+
+@router.post(
+    "/proposals/{proposal_id}/reject",
+    response_model=ItineraryEditProposalResponse,
+)
+async def reject_edit_proposal(
+    trip_id: uuid.UUID,
+    proposal_id: uuid.UUID,
+    guest_session_id: GuestSessionId,
+    service: ItineraryServiceDep,
+) -> ItineraryEditProposalResponse:
+    """Reject a pending AI proposal without changing the active itinerary."""
+    return await service.reject_proposal(trip_id, guest_session_id, proposal_id)
+
+
+@router.post(
+    "/proposals/{proposal_id}/revise",
+    response_model=ItineraryEditProposalResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def revise_edit_proposal(
+    trip_id: uuid.UUID,
+    proposal_id: uuid.UUID,
+    payload: ReviseProposalRequest,
+    guest_session_id: GuestSessionId,
+    service: ItineraryServiceDep,
+) -> ItineraryEditProposalResponse:
+    """Ask the AI assistant to revise a proposal against the latest active itinerary."""
+    return await service.revise_proposal(
+        trip_id,
+        guest_session_id,
+        proposal_id,
+        feedback=payload.feedback,
+    )
+
+
+# Specific itinerary version, lifecycle, day, and activity endpoints
+
+
 @router.get("/{itinerary_id}", response_model=ItineraryResponse)
 async def get_itinerary(
     trip_id: uuid.UUID,
@@ -127,6 +254,81 @@ async def update_itinerary(
     return await service.update_itinerary(trip_id, guest_session_id, itinerary_id, payload)
 
 
+@router.post("/{itinerary_id}/checkpoint", response_model=ItineraryResponse)
+async def create_itinerary_checkpoint(
+    trip_id: uuid.UUID,
+    itinerary_id: uuid.UUID,
+    guest_session_id: GuestSessionId,
+    service: ItineraryServiceDep,
+    payload: CheckpointRequest | None = None,
+) -> ItineraryResponse:
+    """Create an immutable major version checkpoint from current active itinerary state."""
+    return await service.create_checkpoint(
+        trip_id,
+        guest_session_id,
+        itinerary_id,
+        summary=payload.summary if payload else None,
+        expected_version_number=payload.expected_version_number if payload else None,
+    )
+
+
+@router.post(
+    "/{itinerary_id}/restore",
+    response_model=ItineraryResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def restore_itinerary_version(
+    trip_id: uuid.UUID,
+    itinerary_id: uuid.UUID,
+    guest_session_id: GuestSessionId,
+    service: ItineraryServiceDep,
+    payload: RestoreVersionRequest | None = None,
+) -> ItineraryResponse:
+    """Restore a historical version by creating a new major active version snapshot."""
+    return await service.restore_version(
+        trip_id,
+        guest_session_id,
+        itinerary_id,
+        expected_active_version_number=(
+            payload.expected_active_version_number if payload else None
+        ),
+    )
+
+
+@router.post("/{itinerary_id}/finalize", response_model=ItineraryResponse)
+async def finalize_itinerary(
+    trip_id: uuid.UUID,
+    itinerary_id: uuid.UUID,
+    guest_session_id: GuestSessionId,
+    service: ItineraryServiceDep,
+    payload: FinalizeRequest | None = None,
+) -> ItineraryResponse:
+    """Finalize a Draft or Reopened itinerary version."""
+    return await service.finalize_itinerary(
+        trip_id,
+        guest_session_id,
+        itinerary_id,
+        expected_version_number=payload.expected_version_number if payload else None,
+    )
+
+
+@router.post("/{itinerary_id}/reopen", response_model=ItineraryResponse)
+async def reopen_itinerary(
+    trip_id: uuid.UUID,
+    itinerary_id: uuid.UUID,
+    guest_session_id: GuestSessionId,
+    service: ItineraryServiceDep,
+    payload: FinalizeRequest | None = None,
+) -> ItineraryResponse:
+    """Reopen a Finalized itinerary back into an editable state."""
+    return await service.reopen_itinerary(
+        trip_id,
+        guest_session_id,
+        itinerary_id,
+        expected_version_number=payload.expected_version_number if payload else None,
+    )
+
+
 @router.get("/{itinerary_id}/days/{day_number}", response_model=ItineraryDayDetailResponse)
 async def get_itinerary_day(
     trip_id: uuid.UUID,
@@ -137,6 +339,19 @@ async def get_itinerary_day(
 ) -> ItineraryDayDetailResponse:
     """Retrieve full details and activities for a single day."""
     return await service.get_day(trip_id, guest_session_id, itinerary_id, day_number)
+
+
+@router.patch("/{itinerary_id}/days/{day_number}", response_model=ItineraryDayDetailResponse)
+async def update_itinerary_day(
+    trip_id: uuid.UUID,
+    itinerary_id: uuid.UUID,
+    day_number: int,
+    payload: DayUpdateRequest,
+    guest_session_id: GuestSessionId,
+    service: ItineraryServiceDep,
+) -> ItineraryDayDetailResponse:
+    """Update a day's title, date, description, or notes."""
+    return await service.update_day(trip_id, guest_session_id, itinerary_id, day_number, payload)
 
 
 @router.post(
@@ -174,6 +389,24 @@ async def update_activity(
     )
 
 
+@router.post(
+    "/{itinerary_id}/activities/{activity_id}/move",
+    response_model=ItineraryResponse,
+)
+async def move_activity(
+    trip_id: uuid.UUID,
+    itinerary_id: uuid.UUID,
+    activity_id: uuid.UUID,
+    payload: ActivityMoveRequest,
+    guest_session_id: GuestSessionId,
+    service: ItineraryServiceDep,
+) -> ItineraryResponse:
+    """Move an activity to another day (or order position)."""
+    return await service.move_activity(
+        trip_id, guest_session_id, itinerary_id, activity_id, payload
+    )
+
+
 @router.delete(
     "/{itinerary_id}/activities/{activity_id}",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -184,9 +417,16 @@ async def delete_activity(
     activity_id: uuid.UUID,
     guest_session_id: GuestSessionId,
     service: ItineraryServiceDep,
+    expected_version_number: int | None = Query(default=None, ge=1),
 ) -> None:
     """Remove an activity from an itinerary day."""
-    await service.delete_activity(trip_id, guest_session_id, itinerary_id, activity_id)
+    await service.delete_activity(
+        trip_id,
+        guest_session_id,
+        itinerary_id,
+        activity_id,
+        expected_version_number=expected_version_number,
+    )
 
 
 @router.post(
@@ -203,5 +443,10 @@ async def reorder_activities(
 ) -> list[ItineraryActivityResponse]:
     """Reorder activities within an itinerary day."""
     return await service.reorder_activities(
-        trip_id, guest_session_id, itinerary_id, day_number, payload.activity_ids
+        trip_id,
+        guest_session_id,
+        itinerary_id,
+        day_number,
+        payload.activity_ids,
+        expected_version_number=payload.expected_version_number,
     )

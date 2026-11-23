@@ -3,13 +3,17 @@ import type {
   ApiActivityResponse,
   ApiAttractionCandidateResponse,
   ApiDayResponse,
+  ApiItineraryComparison,
+  ApiItineraryEditProposal,
   ApiItineraryJobResponse,
   ApiItineraryResponse,
   ApiItineraryVersionSummary,
   AttractionCandidate,
   Itinerary,
   ItineraryActivity,
+  ItineraryComparison,
   ItineraryDay,
+  ItineraryEditProposal,
   ItineraryJob,
   ItineraryVersionSummary,
 } from '@/features/trip-creation/types/itinerary';
@@ -34,6 +38,8 @@ export function mapActivityResponse(api: ApiActivityResponse): ItineraryActivity
     sourceEvidenceIds: api.source_evidence_ids ?? [],
     isCustom: api.is_custom ?? false,
     isManuallyEdited: api.is_manually_edited ?? false,
+    manuallyEditedFields: api.manually_edited_fields ?? [],
+    isMustVisit: api.is_must_visit ?? false,
     metadata: api.metadata ?? {},
     createdAt: api.created_at,
     updatedAt: api.updated_at,
@@ -73,6 +79,11 @@ export function mapItineraryResponse(api: ApiItineraryResponse): Itinerary {
     description: api.description,
     totalCost: api.total_cost,
     currency: api.currency,
+    versionSummary: api.version_summary ?? null,
+    sourceVersionId: api.source_version_id ?? null,
+    parentVersionNumber: api.parent_version_number ?? null,
+    finalizedAt: api.finalized_at ?? null,
+    reopenedAt: api.reopened_at ?? null,
     daysCount: api.days_count ?? days.length,
     activitiesCount,
     days,
@@ -92,12 +103,62 @@ export function mapVersionSummary(
     isActive: api.is_active,
     status: api.status,
     title: api.title,
+    versionSummary: api.version_summary ?? null,
+    sourceVersionId: api.source_version_id ?? null,
+    parentVersionNumber: api.parent_version_number ?? null,
+    finalizedAt: api.finalized_at ?? null,
+    reopenedAt: api.reopened_at ?? null,
     daysCount: api.days_count,
     activitiesCount: api.activities_count,
     totalCost: api.total_cost,
     currency: api.currency,
     createdAt: api.created_at,
     updatedAt: api.updated_at,
+  };
+}
+
+export function mapItineraryProposalResponse(
+  api: ApiItineraryEditProposal
+): ItineraryEditProposal {
+  return {
+    id: api.id,
+    tripId: api.trip_id,
+    baseItineraryId: api.base_itinerary_id,
+    baseVersionNumber: api.base_version_number,
+    status: api.status,
+    userRequest: api.user_request,
+    operations: api.operations ?? [],
+    affectedDays: api.affected_days ?? [],
+    explanation: api.explanation ?? '',
+    previewDiff: api.preview_diff ?? {
+      items: [],
+      day_changes: [],
+      metadata_changes: [],
+    },
+    budgetImpact: api.budget_impact,
+    travelTimeImpact: api.travel_time_impact,
+    validationResults: api.validation_results ?? {
+      is_valid: true,
+      warnings: [],
+      errors: [],
+    },
+    manualConflicts: api.manual_conflicts ?? [],
+    resultingItineraryId: api.resulting_itinerary_id ?? null,
+    decidedAt: api.decided_at ?? null,
+    createdAt: api.created_at,
+    updatedAt: api.updated_at,
+  };
+}
+
+export function mapItineraryComparisonResponse(
+  api: ApiItineraryComparison
+): ItineraryComparison {
+  return {
+    baseVersion: mapVersionSummary(api.base_version),
+    targetVersion: mapVersionSummary(api.target_version),
+    diff: api.diff,
+    budgetImpact: api.budget_impact,
+    travelTimeImpact: api.travel_time_impact,
   };
 }
 

@@ -1,0 +1,227 @@
+from __future__ import annotations
+
+import uuid
+from collections.abc import AsyncIterator
+from typing import Any
+
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from planmytravel.ai.agents.itinerary_editor import ItineraryEditorAgent
+from planmytravel.ai.llm.types import LLMCompletion
+from planmytravel.api.deps import get_itinerary_editor_agent, get_trip_agent
+from planmytravel.core.config import Settings, get_settings
+from planmytravel.db.session import get_session
+from planmytravel.main import create_app
+from tests.conftest import FakeAgent
+
+
+class _APIScriptedProvider:
+    name = "mock"
+    model = "mock-gpt"
+
+    def __init__(self, responses: list[dict[str, Any]]) -> None:
+        self.responses = list(responses)
+
+    async def complete_json(self, **kwargs: Any) -> LLMCompletion:
+        return LLMCompletion(
+            data=self.responses.pop(0),
+            provider=self.name,
+            model=self.model,
+        )
+
+    def stream_text(self, **kwargs: Any):  # pragma: no cover
+        raise NotImplementedError
+
+    async def health_check(self) -> bool:
+        return True
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest_asyncio.fixture
+async def edit_api_context(
+    db_session: AsyncSession, settings: Settings
+) -> AsyncIterator[tuple[AsyncClient, _APIScriptedProvider]]:
+    provider = _APIScriptedProvider([])
+    app = create_app()
+    app.dependency_overrides[get_session] = lambda: db_session
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_trip_agent] = lambda: FakeAgent(turns=[])
+    app.dependency_overrides[get_itinerary_editor_agent] = lambda: ItineraryEditorAgent(provider)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as http_client:
+        yield http_client, provider
+    app.dependency_overrides.clear()
+
+
+async def test_full_unified_editing_proposal_versioning_and_lifecycle_api(
+    edit_api_context: tuple[AsyncClient, _APIScriptedProvider],
+) -> None:
+    client, provider = edit_api_context
+
+    # 1. Create trip & initial itinerary v1
+    trip_resp = await client.post("/api/v1/trips", json={})
+    assert trip_resp.status_code == 201
+    trip_id = trip_resp.json()["trip"]["id"]
+    guest_id = trip_resp.json()["trip"]["guest_session_id"]
+    headers = {"X-Guest-Session-Id": guest_id}
+
+    create_resp = await client.post(
+        f"/api/v1/trips/{trip_id}/itineraries",
+        headers=headers,
+        json={
+            "title": "Kyoto Escape",
+            "currency": "USD",
+            "days": [
+                {
+                    "day_number": 1,
+                    "title": "Gion District",
+                    "activities": [
+                        {
+                            "title": "Kiyomizu-dera",
+                            "activity_type": "attraction",
+                            "start_time": "09:00",
+                            "end_time": "11:00",
+                            "cost_amount": 5,
+                            "currency": "USD",
+                        }
+                    ],
+                },
+                {
+                    "day_number": 2,
+                    "title": "Arashiyama",
+                    "activities": [],
+                },
+            ],
+        },
+    )
+    assert create_resp.status_code == 201
+    v1 = create_resp.json()
+    v1_id = v1["id"]
+    act_id = v1["days"][0]["activities"][0]["id"]
+
+    # 2. Unauthorized access is blocked
+    bad_resp = await client.post(
+        f"/api/v1/trips/{trip_id}/itineraries/proposals",
+        headers={"X-Guest-Session-Id": str(uuid.uuid4())},
+        json={"prompt": "Add lunch"},
+    )
+    assert bad_resp.status_code == 404
+
+    # 3. Direct manual day update + add custom activity + invalid schedule 400
+    day_patch = await client.patch(
+        f"/api/v1/trips/{trip_id}/itineraries/{v1_id}/days/1",
+        headers=headers,
+        json={"title": "Historic Higashiyama", "notes": "Wear walking shoes"},
+    )
+    assert day_patch.status_code == 200
+    assert day_patch.json()["title"] == "Historic Higashiyama"
+
+    bad_schedule = await client.post(
+        f"/api/v1/trips/{trip_id}/itineraries/{v1_id}/days/1/activities",
+        headers=headers,
+        json={"title": "Broken", "start_time": "18:00", "end_time": "16:00"},
+    )
+    assert bad_schedule.status_code == 400
+
+    # Move activity to Day 2
+    move_resp = await client.post(
+        f"/api/v1/trips/{trip_id}/itineraries/{v1_id}/activities/{act_id}/move",
+        headers=headers,
+        json={"target_day_number": 2},
+    )
+    assert move_resp.status_code == 200
+    assert len(move_resp.json()["days"][1]["activities"]) == 1
+
+    # 4. Create AI proposal -> Approve -> Creates v2
+    provider.responses = [
+        {
+            "explanation": "Add Nishiki Market Street Food on Day 1.",
+            "operations": [
+                {
+                    "operation_type": "ADD_ACTIVITY",
+                    "day_number": 1,
+                    "title": "Nishiki Market Street Food",
+                    "activity_type": "meal",
+                    "start_time": "12:30",
+                    "end_time": "14:00",
+                    "cost_amount": 25.0,
+                    "currency": "USD",
+                }
+            ],
+        }
+    ]
+    prop_resp = await client.post(
+        f"/api/v1/trips/{trip_id}/itineraries/proposals",
+        headers=headers,
+        json={"prompt": "Add Nishiki Market lunch on Day 1"},
+    )
+    assert prop_resp.status_code == 201
+    proposal_id = prop_resp.json()["id"]
+    assert prop_resp.json()["status"] == "pending"
+
+    approve_resp = await client.post(
+        f"/api/v1/trips/{trip_id}/itineraries/proposals/{proposal_id}/approve",
+        headers=headers,
+        json={"expected_version_number": 1},
+    )
+    assert approve_resp.status_code == 200
+    v2 = approve_resp.json()["itinerary"]
+    v2_id = v2["id"]
+    assert v2["version_number"] == 2
+    assert approve_resp.json()["proposal"]["status"] == "approved"
+
+    # Duplicate approval -> 409
+    dup_resp = await client.post(
+        f"/api/v1/trips/{trip_id}/itineraries/proposals/{proposal_id}/approve",
+        headers=headers,
+        json={},
+    )
+    assert dup_resp.status_code == 409
+
+    # 5. Compare v1 & v2, Restore v1 as v3 (preserving v1 and v2!)
+    cmp_resp = await client.get(
+        f"/api/v1/trips/{trip_id}/itineraries/compare?base_id={v1_id}&target_id={v2_id}",
+        headers=headers,
+    )
+    assert cmp_resp.status_code == 200
+    assert cmp_resp.json()["diff"]["items"][0]["change_type"] == "added"
+
+    restore_resp = await client.post(
+        f"/api/v1/trips/{trip_id}/itineraries/{v1_id}/restore",
+        headers=headers,
+        json={},
+    )
+    assert restore_resp.status_code == 201
+    v3 = restore_resp.json()
+    v3_id = v3["id"]
+    assert v3["version_number"] == 3
+    assert v3["source_version_id"] == v1_id
+
+    # 6. Finalize -> blocks edits (409) -> Reopen -> allows edits
+    fin_resp = await client.post(
+        f"/api/v1/trips/{trip_id}/itineraries/{v3_id}/finalize",
+        headers=headers,
+        json={},
+    )
+    assert fin_resp.status_code == 200
+    assert fin_resp.json()["status"] == "finalized"
+
+    blocked_edit = await client.post(
+        f"/api/v1/trips/{trip_id}/itineraries/{v3_id}/days/1/activities",
+        headers=headers,
+        json={"title": "Blocked"},
+    )
+    assert blocked_edit.status_code == 409
+
+    reopen_resp = await client.post(
+        f"/api/v1/trips/{trip_id}/itineraries/{v3_id}/reopen",
+        headers=headers,
+        json={},
+    )
+    assert reopen_resp.status_code == 200
+    assert reopen_resp.json()["status"] == "reopened"

@@ -7,6 +7,7 @@ from typing import Annotated
 from fastapi import Depends, Header
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from planmytravel.ai.agents.itinerary_editor import ItineraryEditorAgent
 from planmytravel.ai.agents.trip_assistant import TripAssistantAgent
 from planmytravel.ai.llm.base import LLMProvider
 from planmytravel.ai.llm.factory import build_llm_router
@@ -64,12 +65,22 @@ async def close_llm_router() -> None:
 close_groq_provider = close_llm_router
 
 
+def get_itinerary_editor_agent() -> ItineraryEditorAgent:
+    provider: LLMProvider | None
+    try:
+        provider = get_llm_router()
+    except (AIProviderNotConfiguredError, ConfigurationError):
+        provider = None
+    return ItineraryEditorAgent(provider)
+
+
 def get_trip_service(
     session: Annotated[AsyncSession, Depends(get_session)],
     settings: Annotated[Settings, Depends(get_settings)],
     agent: Annotated[TripAssistantAgent, Depends(get_trip_agent)],
+    editor_agent: Annotated[ItineraryEditorAgent, Depends(get_itinerary_editor_agent)],
 ) -> TripService:
-    return TripService(session=session, agent=agent, settings=settings)
+    return TripService(session=session, agent=agent, settings=settings, editor_agent=editor_agent)
 
 
 def get_research_service(
@@ -82,8 +93,9 @@ def get_research_service(
 def get_itinerary_service(
     session: Annotated[AsyncSession, Depends(get_session)],
     settings: Annotated[Settings, Depends(get_settings)],
+    editor_agent: Annotated[ItineraryEditorAgent, Depends(get_itinerary_editor_agent)],
 ) -> ItineraryService:
-    return ItineraryService(session=session, settings=settings)
+    return ItineraryService(session=session, settings=settings, editor_agent=editor_agent)
 
 
 GuestSessionId = Annotated[uuid.UUID, Depends(get_guest_session_id)]

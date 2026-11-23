@@ -292,6 +292,7 @@ export { ItineraryView } from './itinerary-view';
 export function BudgetView({
   tripId,
   guestSessionId,
+  itineraryVersionKey = 0,
   research,
   profile,
   loading,
@@ -300,6 +301,7 @@ export function BudgetView({
 }: SectionProps & {
   tripId?: string | null;
   guestSessionId?: string | null;
+  itineraryVersionKey?: number;
   profile: TripProfile;
 }) {
   const { active, failed, hasResult } = researchViewState(research);
@@ -320,7 +322,7 @@ export function BudgetView({
     return () => {
       cancelled = true;
     };
-  }, [tripId, guestSessionId]);
+  }, [tripId, guestSessionId, itineraryVersionKey]);
 
   if (loading) {
     return (

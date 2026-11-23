@@ -7,7 +7,13 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from planmytravel.models.itinerary import ActivityType, ItineraryJobStatus, ItineraryStatus
+from planmytravel.models.itinerary import (
+    ActivityType,
+    EditOperationType,
+    ItineraryJobStatus,
+    ItineraryStatus,
+    ProposalStatus,
+)
 
 # ============================================================================
 # Generation & Attraction Review Schemas
@@ -94,7 +100,9 @@ class ActivityCreateRequest(BaseModel):
     currency: str | None = Field(default="USD", max_length=10)
     source_evidence_ids: list[str] = Field(default_factory=list)
     is_custom: bool = True
+    is_must_visit: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
+    expected_version_number: int | None = Field(default=None, ge=1)
 
 
 class ActivityUpdateRequest(BaseModel):
@@ -112,11 +120,21 @@ class ActivityUpdateRequest(BaseModel):
     currency: str | None = Field(default=None, max_length=10)
     source_evidence_ids: list[str] | None = None
     is_custom: bool | None = None
+    is_must_visit: bool | None = None
+    day_number: int | None = Field(default=None, ge=1)
     metadata: dict[str, Any] | None = None
+    expected_version_number: int | None = Field(default=None, ge=1)
 
 
 class ActivityReorderRequest(BaseModel):
     activity_ids: list[uuid.UUID] = Field(min_length=1)
+    expected_version_number: int | None = Field(default=None, ge=1)
+
+
+class ActivityMoveRequest(BaseModel):
+    target_day_number: int = Field(ge=1)
+    target_order_index: int | None = Field(default=None, ge=0)
+    expected_version_number: int | None = Field(default=None, ge=1)
 
 
 class ItineraryActivityResponse(BaseModel):
@@ -140,6 +158,8 @@ class ItineraryActivityResponse(BaseModel):
     source_evidence_ids: list[str] = Field(default_factory=list)
     is_custom: bool = False
     is_manually_edited: bool = False
+    manually_edited_fields: list[str] = Field(default_factory=list)
+    is_must_visit: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict, alias="metadata_")
     created_at: dt.datetime
     updated_at: dt.datetime
@@ -164,6 +184,7 @@ class DayUpdateRequest(BaseModel):
     date: dt.date | None = None
     description: str | None = None
     notes: str | None = None
+    expected_version_number: int | None = Field(default=None, ge=1)
 
 
 class ItineraryDayResponse(BaseModel):
@@ -208,7 +229,9 @@ class ItineraryUpdateRequest(BaseModel):
     status: ItineraryStatus | None = None
     total_cost: float | None = Field(default=None, ge=0.0)
     currency: str | None = Field(default=None, max_length=10)
+    version_summary: str | None = Field(default=None, max_length=500)
     generation_metadata: dict[str, Any] | None = None
+    expected_version_number: int | None = Field(default=None, ge=1)
 
 
 class ItineraryResponse(BaseModel):
@@ -223,6 +246,11 @@ class ItineraryResponse(BaseModel):
     description: str | None = None
     total_cost: float | None = None
     currency: str
+    version_summary: str | None = None
+    source_version_id: uuid.UUID | None = None
+    parent_version_number: int | None = None
+    finalized_at: dt.datetime | None = None
+    reopened_at: dt.datetime | None = None
     days_count: int = 0
     activities_count: int = 0
     days: list[ItineraryDayResponse] = Field(default_factory=list)
@@ -240,9 +268,182 @@ class ItineraryVersionSummaryResponse(BaseModel):
     is_active: bool
     status: ItineraryStatus
     title: str
+    version_summary: str | None = None
+    source_version_id: uuid.UUID | None = None
+    parent_version_number: int | None = None
+    finalized_at: dt.datetime | None = None
+    reopened_at: dt.datetime | None = None
     days_count: int = 0
     activities_count: int = 0
     total_cost: float | None = None
     currency: str
     created_at: dt.datetime
     updated_at: dt.datetime
+
+
+# ============================================================================
+# Unified Editing, Diff Preview, Versioning & Lifecycle Schemas (Task 5.4)
+# ============================================================================
+
+
+class EditOperationSchema(BaseModel):
+    operation_type: EditOperationType
+    day_number: int | None = Field(default=None, ge=1)
+    target_day_number: int | None = Field(default=None, ge=1)
+    activity_id: uuid.UUID | None = None
+    ordered_activity_ids: list[uuid.UUID] | None = None
+    target_order_index: int | None = Field(default=None, ge=0)
+    title: str | None = Field(default=None, max_length=255)
+    description: str | None = None
+    activity_type: ActivityType | None = None
+    start_time: str | None = Field(default=None, max_length=10)
+    end_time: str | None = Field(default=None, max_length=10)
+    duration_minutes: int | None = Field(default=None, ge=1, le=1440)
+    location_name: str | None = Field(default=None, max_length=255)
+    location_address: str | None = Field(default=None, max_length=500)
+    latitude: float | None = Field(default=None, ge=-90.0, le=90.0)
+    longitude: float | None = Field(default=None, ge=-180.0, le=180.0)
+    cost_amount: float | None = Field(default=None, ge=0.0)
+    currency: str | None = Field(default=None, max_length=10)
+    source_evidence_ids: list[str] | None = None
+    is_custom: bool | None = None
+    is_must_visit: bool | None = None
+    metadata: dict[str, Any] | None = None
+    day_title: str | None = Field(default=None, max_length=255)
+    day_date: dt.date | None = None
+    day_description: str | None = None
+    day_notes: str | None = None
+    itinerary_title: str | None = Field(default=None, max_length=255)
+    itinerary_description: str | None = None
+    reason: str | None = Field(default=None, max_length=400)
+
+
+class ManualEditConflictSchema(BaseModel):
+    activity_id: uuid.UUID
+    activity_title: str
+    day_number: int
+    conflicting_fields: list[str] = Field(default_factory=list)
+    resolution: str = "preserved_manual_edit"
+    message: str
+
+
+class PreviewDiffItemSchema(BaseModel):
+    change_type: str  # "added" | "removed" | "modified" | "moved" | "reordered"
+    day_number: int
+    target_day_number: int | None = None
+    activity_id: uuid.UUID | None = None
+    title: str
+    before_timing: str | None = None
+    after_timing: str | None = None
+    before_location: str | None = None
+    after_location: str | None = None
+    before_cost: float | None = None
+    after_cost: float | None = None
+    currency: str | None = None
+    changed_fields: list[str] = Field(default_factory=list)
+    protected_fields_preserved: list[str] = Field(default_factory=list)
+
+
+class PreviewDayDiffSchema(BaseModel):
+    day_number: int
+    before_title: str | None = None
+    after_title: str | None = None
+    before_date: dt.date | None = None
+    after_date: dt.date | None = None
+    before_description: str | None = None
+    after_description: str | None = None
+
+
+class PreviewDiffSchema(BaseModel):
+    items: list[PreviewDiffItemSchema] = Field(default_factory=list)
+    day_changes: list[PreviewDayDiffSchema] = Field(default_factory=list)
+    metadata_changes: list[str] = Field(default_factory=list)
+
+
+class BudgetImpactSchema(BaseModel):
+    before_total: float | None = None
+    after_total: float | None = None
+    delta: float | None = None
+    currency: str = "USD"
+    budget_limit: float | None = None
+    within_budget_before: bool | None = None
+    within_budget_after: bool | None = None
+    completeness_status: str = "partial"
+    explanation: str | None = None
+
+
+class TravelTimeImpactSchema(BaseModel):
+    before_total_minutes: int = 0
+    after_total_minutes: int = 0
+    delta_minutes: int = 0
+    affected_days: list[int] = Field(default_factory=list)
+
+
+class ValidationSummarySchema(BaseModel):
+    is_valid: bool = True
+    warnings: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+    feasibility_score_before: int | None = None
+    feasibility_score_after: int | None = None
+
+
+class ItineraryEditProposalResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    trip_id: uuid.UUID
+    base_itinerary_id: uuid.UUID
+    base_version_number: int
+    status: ProposalStatus
+    user_request: str
+    operations: list[EditOperationSchema] = Field(default_factory=list)
+    affected_days: list[int] = Field(default_factory=list)
+    explanation: str = ""
+    preview_diff: PreviewDiffSchema = Field(default_factory=PreviewDiffSchema)
+    budget_impact: BudgetImpactSchema = Field(default_factory=BudgetImpactSchema)
+    travel_time_impact: TravelTimeImpactSchema = Field(default_factory=TravelTimeImpactSchema)
+    validation_results: ValidationSummarySchema = Field(default_factory=ValidationSummarySchema)
+    manual_conflicts: list[ManualEditConflictSchema] = Field(default_factory=list)
+    resulting_itinerary_id: uuid.UUID | None = None
+    decided_at: dt.datetime | None = None
+    created_at: dt.datetime
+    updated_at: dt.datetime
+
+
+class CreateProposalRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=2000)
+    expected_version_number: int | None = Field(default=None, ge=1)
+
+
+class ApproveProposalRequest(BaseModel):
+    expected_version_number: int | None = Field(default=None, ge=1)
+
+
+class ApproveProposalResponse(BaseModel):
+    itinerary: ItineraryResponse
+    proposal: ItineraryEditProposalResponse
+
+
+class ReviseProposalRequest(BaseModel):
+    feedback: str = Field(min_length=1, max_length=2000)
+
+
+class RestoreVersionRequest(BaseModel):
+    expected_active_version_number: int | None = Field(default=None, ge=1)
+
+
+class CheckpointRequest(BaseModel):
+    summary: str | None = Field(default=None, max_length=500)
+    expected_version_number: int | None = Field(default=None, ge=1)
+
+
+class FinalizeRequest(BaseModel):
+    expected_version_number: int | None = Field(default=None, ge=1)
+
+
+class ItineraryComparisonResponse(BaseModel):
+    base_version: ItineraryVersionSummaryResponse
+    target_version: ItineraryVersionSummaryResponse
+    diff: PreviewDiffSchema
+    budget_impact: BudgetImpactSchema
+    travel_time_impact: TravelTimeImpactSchema

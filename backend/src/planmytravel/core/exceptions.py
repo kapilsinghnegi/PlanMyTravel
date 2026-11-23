@@ -61,6 +61,26 @@ class InvalidStateTransitionError(AppError):
     code = "invalid_state_transition"
 
 
+class VersionConflictError(AppError):
+    status_code = status.HTTP_409_CONFLICT
+    code = "version_conflict"
+
+
+class StaleProposalError(AppError):
+    status_code = status.HTTP_409_CONFLICT
+    code = "stale_proposal"
+
+
+class ProposalNotFoundError(NotFoundError):
+    def __init__(self, message: str = "Edit proposal not found") -> None:
+        super().__init__(message, code="proposal_not_found")
+
+
+class ScheduleValidationError(AppError):
+    status_code = status.HTTP_400_BAD_REQUEST
+    code = "schedule_validation_failed"
+
+
 class LLMProviderError(AppError):
     status_code = status.HTTP_502_BAD_GATEWAY
     code = "llm_provider_error"

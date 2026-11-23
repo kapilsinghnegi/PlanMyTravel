@@ -29,8 +29,28 @@ if TYPE_CHECKING:
 
 class ItineraryStatus(enum.StrEnum):
     DRAFT = "draft"
+    REOPENED = "reopened"
+    FINALIZED = "finalized"
     PUBLISHED = "published"
     ARCHIVED = "archived"
+
+
+class ProposalStatus(enum.StrEnum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    EXPIRED = "expired"
+    SUPERSEDED = "superseded"
+
+
+class EditOperationType(enum.StrEnum):
+    ADD_ACTIVITY = "ADD_ACTIVITY"
+    REMOVE_ACTIVITY = "REMOVE_ACTIVITY"
+    UPDATE_ACTIVITY = "UPDATE_ACTIVITY"
+    MOVE_ACTIVITY = "MOVE_ACTIVITY"
+    REORDER_ACTIVITIES = "REORDER_ACTIVITIES"
+    UPDATE_DAY = "UPDATE_DAY"
+    UPDATE_ITINERARY_METADATA = "UPDATE_ITINERARY_METADATA"
 
 
 class ActivityType(enum.StrEnum):
@@ -70,6 +90,15 @@ class Itinerary(TimestampMixin, Base):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     total_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
     currency: Mapped[str] = mapped_column(String(10), nullable=False, default="USD")
+    version_summary: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    source_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid,
+        ForeignKey("itineraries.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    parent_version_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    finalized_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reopened_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     generation_metadata: Mapped[dict[str, Any]] = mapped_column(
         JSONType, nullable=False, default=dict
     )
@@ -155,6 +184,10 @@ class ItineraryActivity(TimestampMixin, Base):
     source_evidence_ids: Mapped[list[str]] = mapped_column(JSONType, nullable=False, default=list)
     is_custom: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     is_manually_edited: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    manually_edited_fields: Mapped[list[str]] = mapped_column(
+        JSONType, nullable=False, default=list
+    )
+    is_must_visit: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     metadata_: Mapped[dict[str, Any]] = mapped_column(
         "metadata", JSONType, nullable=False, default=dict
     )
@@ -255,4 +288,66 @@ class ItineraryGenerationJob(TimestampMixin, Base):
             postgresql_where=text(_active_itinerary_job_sql()),
             sqlite_where=text(_active_itinerary_job_sql()),
         ),
+    )
+
+
+class ItineraryEditProposal(TimestampMixin, Base):
+    __tablename__ = "itinerary_edit_proposals"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    trip_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("trips.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    base_itinerary_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("itineraries.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    base_version_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[ProposalStatus] = mapped_column(
+        SAEnum(
+            ProposalStatus,
+            name="itinerary_proposal_status",
+            native_enum=False,
+            length=24,
+            values_callable=lambda members: [member.value for member in members],
+        ),
+        nullable=False,
+        default=ProposalStatus.PENDING,
+    )
+    user_request: Mapped[str] = mapped_column(Text, nullable=False)
+    operations: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, nullable=False, default=list)
+    affected_days: Mapped[list[int]] = mapped_column(JSONType, nullable=False, default=list)
+    explanation: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    preview_diff: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
+    budget_impact: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
+    travel_time_impact: Mapped[dict[str, Any]] = mapped_column(
+        JSONType, nullable=False, default=dict
+    )
+    validation_results: Mapped[dict[str, Any]] = mapped_column(
+        JSONType, nullable=False, default=dict
+    )
+    manual_conflicts: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONType, nullable=False, default=list
+    )
+    resulting_itinerary_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid,
+        ForeignKey("itineraries.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    decided_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    trip: Mapped["Trip"] = relationship()
+    base_itinerary: Mapped[Itinerary] = relationship(foreign_keys=[base_itinerary_id])
+    resulting_itinerary: Mapped[Itinerary | None] = relationship(
+        foreign_keys=[resulting_itinerary_id]
+    )
+
+    __table_args__ = (
+        Index("ix_itinerary_proposals_trip_status", "trip_id", "status"),
+        Index("ix_itinerary_proposals_trip_created", "trip_id", "created_at"),
     )

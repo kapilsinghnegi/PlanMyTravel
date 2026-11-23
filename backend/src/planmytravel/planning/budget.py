@@ -561,8 +561,7 @@ class SoftBudgetOptimizer:
                             BudgetLineItem(
                                 category=CanonicalBudgetCategory.FLIGHTS,
                                 label=(
-                                    f"{chosen_route.get('mode', 'Travel')} "
-                                    f"({dep_loc} -> {arr_loc})"
+                                    f"{chosen_route.get('mode', 'Travel')} ({dep_loc} -> {arr_loc})"
                                 ),
                                 unit_amount=fare,
                                 total_amount=route_total,
@@ -599,7 +598,7 @@ class SoftBudgetOptimizer:
                     if cost is not None and cost > 0 and act_curr == currency:
                         scheduled_transit_sum += cost
                         scheduled_transit_has_price = True
-                elif act.activity_type in ("activity", "attraction", "relaxation"):
+                elif act.activity_type in ("activity", "attraction", "relaxation", "custom"):
                     if cost is None:
                         # Do not silently count unknown paid entry fees as 0
                         if not act.metadata.get("is_free_assumption"):

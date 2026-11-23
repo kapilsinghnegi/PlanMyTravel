@@ -29,12 +29,15 @@ import {
 } from '@/features/trip-creation/services/research-mapping';
 import {
   clearStoredTripId,
+  approveItineraryProposal,
   createTrip,
   getLatestResearch,
   getStoredGuestSessionId,
   getStoredTripId,
   getTrip,
   patchTripRequirements,
+  rejectItineraryProposal,
+  reviseItineraryProposal,
   selectResearchBookingOption,
   sendTripMessage,
   sendTripMessageStream,
@@ -44,6 +47,8 @@ import {
   TripApiError,
   userFacingApiError,
 } from '@/features/trip-creation/services/trip-api';
+import { mapItineraryProposalResponse } from '@/features/trip-creation/services/itinerary-mapping';
+import type { ItineraryEditProposal } from '@/features/trip-creation/types/itinerary';
 import {
   emptyProfile,
   workspaceHref,
@@ -81,6 +86,7 @@ interface WorkspaceState {
   editField: TripProfileFieldName | null;
   error: string | null;
   aiNotice: ApiAINotice | null;
+  activeProposal: ItineraryEditProposal | null;
   updatedAt: string | null;
 }
 
@@ -128,6 +134,9 @@ function stateFromTripState(
     editField: null,
     error: null,
     aiNotice: data.ai_notice ?? null,
+    activeProposal: data.active_proposal
+      ? mapItineraryProposalResponse(data.active_proposal)
+      : null,
     updatedAt: data.trip.updated_at,
   };
 }
@@ -139,6 +148,7 @@ function stateFromCreate(data: ApiCreateTripResponse): WorkspaceState {
       messages: data.messages,
       next_question: data.next_question,
       ai_notice: null,
+      active_proposal: null,
     },
     data.trip.guest_session_id
   );
@@ -157,6 +167,7 @@ function initialState(): WorkspaceState {
     editField: null,
     error: null,
     aiNotice: null,
+    activeProposal: null,
     updatedAt: null,
   };
 }
@@ -181,6 +192,10 @@ export default function TripNewPage() {
   const researchAutoStartRef = useRef<string | null>(null);
   const [streamingContent, setStreamingContent] = useState<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const [itineraryVersionKey, setItineraryVersionKey] = useState(0);
+  const [proposalBusy, setProposalBusy] = useState<
+    'approve' | 'reject' | 'revise' | null
+  >(null);
 
   const {
     messages,
@@ -545,6 +560,120 @@ export default function TripNewPage() {
   }, [beginResearch]);
 
   const [selectingOptionId, setSelectingOptionId] = useState<string | null>(null);
+  const handleApproveProposal = useCallback(
+    async (proposalId: string) => {
+      const current = stateRef.current;
+      if (!current.tripId || !current.guestSessionId) return;
+      setProposalBusy('approve');
+      try {
+        const res = await approveItineraryProposal(
+          current.tripId,
+          proposalId,
+          current.guestSessionId,
+          current.activeProposal?.baseVersionNumber ?? null
+        );
+        const latest = stateRef.current;
+        commit({
+          ...latest,
+          activeProposal: null,
+          messages: [
+            ...latest.messages,
+            makeMessage(
+              'assistant',
+              `Applied the approved itinerary updates as v${res.itinerary.version_number}. Open the Itinerary or Budget tabs to review the updated schedule and costs.`
+            ),
+          ],
+          error: null,
+        });
+        setItineraryVersionKey((k) => k + 1);
+      } catch (err) {
+        commit({
+          ...stateRef.current,
+          error: failureMessage(err),
+        });
+      } finally {
+        setProposalBusy(null);
+      }
+    },
+    [commit]
+  );
+
+  const handleRejectProposal = useCallback(
+    async (proposalId: string) => {
+      const current = stateRef.current;
+      if (!current.tripId || !current.guestSessionId) return;
+      setProposalBusy('reject');
+      try {
+        await rejectItineraryProposal(
+          current.tripId,
+          proposalId,
+          current.guestSessionId
+        );
+        const latest = stateRef.current;
+        commit({
+          ...latest,
+          activeProposal: null,
+          messages: [
+            ...latest.messages,
+            makeMessage(
+              'assistant',
+              'Rejected the proposed itinerary changes. Your active itinerary remains unchanged.'
+            ),
+          ],
+          error: null,
+        });
+      } catch (err) {
+        commit({
+          ...stateRef.current,
+          error: failureMessage(err),
+        });
+      } finally {
+        setProposalBusy(null);
+      }
+    },
+    [commit]
+  );
+
+  const handleReviseProposal = useCallback(
+    async (proposalId: string, feedback: string) => {
+      const current = stateRef.current;
+      if (!current.tripId || !current.guestSessionId) return;
+      setProposalBusy('revise');
+      try {
+        const revised = await reviseItineraryProposal(
+          current.tripId,
+          proposalId,
+          current.guestSessionId,
+          feedback
+        );
+        const mapped = mapItineraryProposalResponse(revised);
+        const latest = stateRef.current;
+        commit({
+          ...latest,
+          activeProposal: mapped,
+          error: null,
+        });
+      } catch (err) {
+        commit({
+          ...stateRef.current,
+          error: failureMessage(err),
+        });
+      } finally {
+        setProposalBusy(null);
+      }
+    },
+    [commit]
+  );
+
+  const handleProposalCreated = useCallback(
+    (proposal: ItineraryEditProposal) => {
+      commit({
+        ...stateRef.current,
+        activeProposal: proposal,
+      });
+    },
+    [commit]
+  );
   const handleSelectBookingOption = useCallback(
     async (selection: { hotelId?: string; routeId?: string }) => {
       const current = stateRef.current;
@@ -742,9 +871,14 @@ export default function TripNewPage() {
               aiNotice={state.aiNotice}
               onRetry={state.tripId ? undefined : handleRetry}
               research={research}
-              researchOutdated={researchOutdated}
-              researchError={researchError}
-              onRetryResearch={state.tripId ? handleRetryResearch : undefined}
+              activeProposal={state.activeProposal}
+              isApplyingProposal={proposalBusy === 'approve'}
+              isRejectingProposal={proposalBusy === 'reject'}
+              isRevisingProposal={proposalBusy === 'revise'}
+              onApproveProposal={handleApproveProposal}
+              onRejectProposal={handleRejectProposal}
+              onReviseProposal={handleReviseProposal}
+              onOpenItinerary={() => selectView('itinerary')}
             />
           ) : view === 'research' ? (
             <ResearchView
@@ -770,6 +904,7 @@ export default function TripNewPage() {
             <BudgetView
               tripId={state.tripId}
               guestSessionId={state.guestSessionId}
+              itineraryVersionKey={itineraryVersionKey}
               research={research}
               profile={profile}
               loading={!state.tripId && isSending}
@@ -782,6 +917,18 @@ export default function TripNewPage() {
               guestSessionId={state.guestSessionId}
               research={research}
               loading={!state.tripId && isSending}
+              activeProposal={state.activeProposal}
+              isApplyingProposal={proposalBusy === 'approve'}
+              isRejectingProposal={proposalBusy === 'reject'}
+              isRevisingProposal={proposalBusy === 'revise'}
+              itineraryVersionKey={itineraryVersionKey}
+              onProposalCreated={handleProposalCreated}
+              onApproveProposal={handleApproveProposal}
+              onRejectProposal={handleRejectProposal}
+              onReviseProposal={handleReviseProposal}
+              onItineraryChanged={() =>
+                setItineraryVersionKey((prev) => prev + 1)
+              }
               onGoToChat={() => selectView('overview')}
             />
           )}

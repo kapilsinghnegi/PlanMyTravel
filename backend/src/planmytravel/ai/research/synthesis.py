@@ -104,9 +104,7 @@ def _prune_schema_node(node: Any, *, root: bool = True) -> Any:
                 }
             elif key == "required" and isinstance(value, list):
                 cleaned[key] = [
-                    item
-                    for item in value
-                    if root or item not in _COMPUTED_ONLY_SCHEMA_FIELDS
+                    item for item in value if root or item not in _COMPUTED_ONLY_SCHEMA_FIELDS
                 ]
             else:
                 cleaned[key] = _prune_schema_node(value, root=False)

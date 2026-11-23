@@ -10,19 +10,24 @@ from typing import Any, Literal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from planmytravel.ai.agents.itinerary_editor import ItineraryEditorAgent
 from planmytravel.ai.agents.trip_assistant import TripAssistantAgent
 from planmytravel.core.config import Settings
 from planmytravel.core.exceptions import (
     AIProviderNotConfiguredError,
     AIResponseValidationError,
+    AppError,
+    InvalidStateTransitionError,
     LLMProviderError,
     NotFoundError,
 )
 from planmytravel.models.message import Message, MessageRole
 from planmytravel.models.trip import Trip, TripStatus
 from planmytravel.repositories.conversations import ConversationRepository
+from planmytravel.repositories.itinerary import ItineraryProposalRepository, ItineraryRepository
 from planmytravel.repositories.messages import MessageRepository
 from planmytravel.repositories.trips import TripRepository
+from planmytravel.schemas.itinerary import ItineraryEditProposalResponse
 from planmytravel.schemas.requirements import RequirementsPatch, TripRequirements
 from planmytravel.schemas.trip import (
     AINotice,
@@ -43,20 +48,40 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+_ITINERARY_EDIT_RE = re.compile(
+    r"\b("
+    r"day\s*\d+|itinerary|schedule|activity|activities|relaxed|relax|"
+    r"replace|swap|move|remove|delete|drop|add\s+(?:a|an|another|more|some)|"
+    r"reschedule|reorder|cheaper|alternative|day[\s-]trip|excursion|"
+    r"must[\s-]visit|restaurant|dining|reduce.*budget|accommodation\s+budget"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _is_itinerary_edit_intent(text: str) -> bool:
+    return bool(_ITINERARY_EDIT_RE.search(text or ""))
+
+
 class TripService:
     def __init__(
         self,
         session: AsyncSession,
         agent: TripAssistantAgent,
         settings: Settings,
+        editor_agent: ItineraryEditorAgent | None = None,
     ) -> None:
         self.session = session
         self.agent = agent
+        self.editor_agent = editor_agent
         self.settings = settings
         self.trips = TripRepository(session)
         self.conversations = ConversationRepository(session)
         self.messages = MessageRepository(session)
+        self.itineraries = ItineraryRepository(session)
+        self.proposals = ItineraryProposalRepository(session)
         self.ai_notice: AINotice | None = None
+        self._active_proposal: ItineraryEditProposalResponse | None = None
 
     async def create_trip(self, guest_session_id: uuid.UUID | None) -> CreateTripResponse:
         session_id = guest_session_id or uuid.uuid4()
@@ -84,6 +109,15 @@ class TripService:
         if conversation is None:
             raise NotFoundError("Trip conversation not found")
         messages = await self.messages.list_by_conversation(conversation.id)
+        pending = await self.proposals.get_latest_pending(trip.id)
+        if pending is not None:
+            from planmytravel.services.itinerary_service import ItineraryService
+
+            self._active_proposal = ItineraryService(
+                self.session, self.settings, editor_agent=self.editor_agent
+            )._proposal_to_response(pending)
+        else:
+            self._active_proposal = None
         return self._state_response(trip, messages)
 
     async def get_messages(
@@ -111,6 +145,7 @@ class TripService:
             raise NotFoundError("Trip not found")
         self._ensure_not_expired(trip)
         self.ai_notice = None
+        self._active_proposal = None
         conversation = await self.conversations.get_by_trip_id(trip.id)
         if conversation is None:
             raise NotFoundError("Trip conversation not found")
@@ -172,6 +207,7 @@ class TripService:
             raise NotFoundError("Trip not found")
         self._ensure_not_expired(trip)
         self.ai_notice = None
+        self._active_proposal = None
         conversation = await self.conversations.get_by_trip_id(trip.id)
         if conversation is None:
             raise NotFoundError("Trip conversation not found")
@@ -584,6 +620,15 @@ class TripService:
         if req_service.is_no_special_requirements(user_text) and current.special_requirements == []:
             return req_service.build_ready_ack_message(), None
 
+        if _is_itinerary_edit_intent(user_text):
+            active_itinerary = await self.itineraries.get_active_for_trip(trip.id)
+            if active_itinerary is not None:
+                return await self._handle_itinerary_edit_turn(
+                    trip=trip,
+                    history=history,
+                    user_text=user_text,
+                )
+
         turn, updates = await self._interpret_safely(current, [], history, phase="optional")
         updates = req_service.apply_explicit_none_intents(user_text, updates)
         merged = req_service.merge_requirements(current, updates) if updates else current
@@ -625,6 +670,69 @@ class TripService:
         if not reply or req_service.is_repetitive(reply, previous_assistant):
             reply = req_service.build_ready_state_message()
         return reply, None
+
+    async def _handle_itinerary_edit_turn(
+        self,
+        *,
+        trip: Trip,
+        history: list[Message],
+        user_text: str,
+    ) -> tuple[str, NextQuestion | None]:
+        from planmytravel.services.itinerary_service import ItineraryService
+
+        itinerary_service = ItineraryService(
+            self.session,
+            self.settings,
+            editor_agent=self.editor_agent,
+        )
+        history_payload = [{"role": m.role.value, "content": m.content} for m in history[-8:]]
+        try:
+            proposal = await itinerary_service.create_ai_proposal(
+                trip.id,
+                trip.guest_session_id,
+                prompt=user_text,
+                history=history_payload,
+            )
+            self._active_proposal = proposal
+            days_note = (
+                f"Affected: Day {', '.join(str(d) for d in proposal.affected_days)}."
+                if proposal.affected_days
+                else ""
+            )
+            conflict_note = (
+                f" Note: {len(proposal.manual_conflicts)} manual edit protection(s) kept intact."
+                if proposal.manual_conflicts
+                else ""
+            )
+            return (
+                f"{proposal.explanation}\n\n"
+                f"{days_note}{conflict_note} Review the preview below and approve to apply "
+                f"as a new itinerary version, or reject / ask me to revise it."
+            ).strip(), None
+        except InvalidStateTransitionError as exc:
+            return exc.message, None
+        except AIProviderNotConfiguredError as exc:
+            self.ai_notice = AINotice(code=exc.code, message=exc.message)
+            return (
+                "I couldn't prepare itinerary edits because no AI provider key is configured.",
+                None,
+            )
+        except (LLMProviderError, AIResponseValidationError) as exc:
+            self.ai_notice = AINotice(
+                code=getattr(exc, "public_code", "ai_provider_unavailable"),
+                message=getattr(
+                    exc,
+                    "public_message",
+                    "The AI assistant had trouble preparing that itinerary edit. Please try again.",
+                ),
+            )
+            return (
+                "I couldn't prepare a valid schedule change for that request—try rephrasing "
+                "which day or activity you'd like adjusted.",
+                None,
+            )
+        except AppError as exc:
+            return f"Could not prepare itinerary changes: {exc.message}", None
 
     async def _interpret_safely(
         self,
@@ -685,6 +793,7 @@ class TripService:
             messages=[self._message_response(message) for message in messages],
             next_question=next_question,
             ai_notice=self.ai_notice,
+            active_proposal=self._active_proposal,
         )
 
     def _trip_response(self, trip: Trip) -> TripResponse:

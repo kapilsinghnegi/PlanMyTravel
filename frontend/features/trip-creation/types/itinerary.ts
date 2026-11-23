@@ -7,7 +7,28 @@ export type ActivityType =
   | 'relaxation'
   | 'custom';
 
-export type ItineraryStatus = 'draft' | 'published' | 'archived';
+export type ItineraryStatus =
+  | 'draft'
+  | 'reopened'
+  | 'finalized'
+  | 'published'
+  | 'archived';
+
+export type EditOperationType =
+  | 'ADD_ACTIVITY'
+  | 'REMOVE_ACTIVITY'
+  | 'UPDATE_ACTIVITY'
+  | 'MOVE_ACTIVITY'
+  | 'REORDER_ACTIVITIES'
+  | 'UPDATE_DAY'
+  | 'UPDATE_ITINERARY_METADATA';
+
+export type ProposalStatus =
+  | 'pending'
+  | 'approved'
+  | 'rejected'
+  | 'expired'
+  | 'superseded';
 
 export interface ItineraryActivity {
   id: string;
@@ -28,6 +49,8 @@ export interface ItineraryActivity {
   sourceEvidenceIds: string[];
   isCustom: boolean;
   isManuallyEdited: boolean;
+  manuallyEditedFields: string[];
+  isMustVisit: boolean;
   metadata: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
@@ -57,6 +80,11 @@ export interface Itinerary {
   description: string | null;
   totalCost: number | null;
   currency: string;
+  versionSummary: string | null;
+  sourceVersionId: string | null;
+  parentVersionNumber: number | null;
+  finalizedAt: string | null;
+  reopenedAt: string | null;
   daysCount: number;
   activitiesCount: number;
   days: ItineraryDay[];
@@ -72,6 +100,11 @@ export interface ItineraryVersionSummary {
   isActive: boolean;
   status: ItineraryStatus;
   title: string;
+  versionSummary: string | null;
+  sourceVersionId: string | null;
+  parentVersionNumber: number | null;
+  finalizedAt: string | null;
+  reopenedAt: string | null;
   daysCount: number;
   activitiesCount: number;
   totalCost: number | null;
@@ -100,6 +133,8 @@ export interface ApiActivityResponse {
   source_evidence_ids: string[];
   is_custom: boolean;
   is_manually_edited: boolean;
+  manually_edited_fields?: string[];
+  is_must_visit?: boolean;
   metadata: Record<string, unknown>;
   created_at: string;
   updated_at: string;
@@ -129,6 +164,11 @@ export interface ApiItineraryResponse {
   description: string | null;
   total_cost: number | null;
   currency: string;
+  version_summary?: string | null;
+  source_version_id?: string | null;
+  parent_version_number?: number | null;
+  finalized_at?: string | null;
+  reopened_at?: string | null;
   days_count: number;
   activities_count: number;
   days: ApiDayResponse[];
@@ -144,6 +184,11 @@ export interface ApiItineraryVersionSummary {
   is_active: boolean;
   status: ItineraryStatus;
   title: string;
+  version_summary?: string | null;
+  source_version_id?: string | null;
+  parent_version_number?: number | null;
+  finalized_at?: string | null;
+  reopened_at?: string | null;
   days_count: number;
   activities_count: number;
   total_cost: number | null;
@@ -167,7 +212,9 @@ export interface ApiActivityCreateRequest {
   currency?: string | null;
   source_evidence_ids?: string[];
   is_custom?: boolean;
+  is_must_visit?: boolean;
   metadata?: Record<string, unknown>;
+  expected_version_number?: number | null;
 }
 
 export interface ApiActivityUpdateRequest {
@@ -185,7 +232,10 @@ export interface ApiActivityUpdateRequest {
   currency?: string | null;
   source_evidence_ids?: string[] | null;
   is_custom?: boolean | null;
+  is_must_visit?: boolean | null;
+  day_number?: number | null;
   metadata?: Record<string, unknown> | null;
+  expected_version_number?: number | null;
 }
 
 export interface ApiDayCreateRequest {
@@ -214,7 +264,184 @@ export interface ApiItineraryUpdateRequest {
   status?: ItineraryStatus | null;
   total_cost?: number | null;
   currency?: string | null;
+  version_summary?: string | null;
   generation_metadata?: Record<string, unknown> | null;
+  expected_version_number?: number | null;
+}
+
+// Unified Editing, Preview, Versioning & Lifecycle Schemas (Task 5.4)
+export interface ApiDayUpdateRequest {
+  title?: string | null;
+  date?: string | null;
+  description?: string | null;
+  notes?: string | null;
+  expected_version_number?: number | null;
+}
+
+export interface ApiActivityMoveRequest {
+  target_day_number: number;
+  target_order_index?: number | null;
+  expected_version_number?: number | null;
+}
+
+export interface ApiEditOperation {
+  operation_type: EditOperationType;
+  day_number?: number | null;
+  target_day_number?: number | null;
+  activity_id?: string | null;
+  ordered_activity_ids?: string[] | null;
+  target_order_index?: number | null;
+  title?: string | null;
+  description?: string | null;
+  activity_type?: ActivityType | null;
+  start_time?: string | null;
+  end_time?: string | null;
+  duration_minutes?: number | null;
+  location_name?: string | null;
+  location_address?: string | null;
+  cost_amount?: number | null;
+  currency?: string | null;
+  is_custom?: boolean | null;
+  is_must_visit?: boolean | null;
+  day_title?: string | null;
+  day_date?: string | null;
+  day_description?: string | null;
+  day_notes?: string | null;
+  itinerary_title?: string | null;
+  itinerary_description?: string | null;
+  reason?: string | null;
+}
+
+export interface ApiManualEditConflict {
+  activity_id: string;
+  activity_title: string;
+  day_number: number;
+  conflicting_fields: string[];
+  resolution: string;
+  message: string;
+}
+
+export interface ApiPreviewDiffItem {
+  change_type: string;
+  day_number: number;
+  target_day_number?: number | null;
+  activity_id?: string | null;
+  title: string;
+  before_timing?: string | null;
+  after_timing?: string | null;
+  before_location?: string | null;
+  after_location?: string | null;
+  before_cost?: number | null;
+  after_cost?: number | null;
+  currency?: string | null;
+  changed_fields: string[];
+  protected_fields_preserved: string[];
+}
+
+export interface ApiPreviewDayDiff {
+  day_number: number;
+  before_title?: string | null;
+  after_title?: string | null;
+  before_date?: string | null;
+  after_date?: string | null;
+  before_description?: string | null;
+  after_description?: string | null;
+}
+
+export interface ApiPreviewDiff {
+  items: ApiPreviewDiffItem[];
+  day_changes: ApiPreviewDayDiff[];
+  metadata_changes: string[];
+}
+
+export interface ApiBudgetImpact {
+  before_total: number | null;
+  after_total: number | null;
+  delta: number | null;
+  currency: string;
+  budget_limit: number | null;
+  within_budget_before: boolean | null;
+  within_budget_after: boolean | null;
+  completeness_status: string;
+  explanation?: string | null;
+}
+
+export interface ApiTravelTimeImpact {
+  before_total_minutes: number;
+  after_total_minutes: number;
+  delta_minutes: number;
+  affected_days: number[];
+}
+
+export interface ApiValidationSummary {
+  is_valid: boolean;
+  warnings: string[];
+  errors: string[];
+  feasibility_score_before?: number | null;
+  feasibility_score_after?: number | null;
+}
+
+export interface ApiItineraryEditProposal {
+  id: string;
+  trip_id: string;
+  base_itinerary_id: string;
+  base_version_number: number;
+  status: ProposalStatus;
+  user_request: string;
+  operations: ApiEditOperation[];
+  affected_days: number[];
+  explanation: string;
+  preview_diff: ApiPreviewDiff;
+  budget_impact: ApiBudgetImpact;
+  travel_time_impact: ApiTravelTimeImpact;
+  validation_results: ApiValidationSummary;
+  manual_conflicts: ApiManualEditConflict[];
+  resulting_itinerary_id?: string | null;
+  decided_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ApiApproveProposalResponse {
+  itinerary: ApiItineraryResponse;
+  proposal: ApiItineraryEditProposal;
+}
+
+export interface ApiItineraryComparison {
+  base_version: ApiItineraryVersionSummary;
+  target_version: ApiItineraryVersionSummary;
+  diff: ApiPreviewDiff;
+  budget_impact: ApiBudgetImpact;
+  travel_time_impact: ApiTravelTimeImpact;
+}
+
+export interface ItineraryEditProposal {
+  id: string;
+  tripId: string;
+  baseItineraryId: string;
+  baseVersionNumber: number;
+  status: ProposalStatus;
+  userRequest: string;
+  operations: ApiEditOperation[];
+  affectedDays: number[];
+  explanation: string;
+  previewDiff: ApiPreviewDiff;
+  budgetImpact: ApiBudgetImpact;
+  travelTimeImpact: ApiTravelTimeImpact;
+  validationResults: ApiValidationSummary;
+  manualConflicts: ApiManualEditConflict[];
+  resultingItineraryId?: string | null;
+  decidedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ItineraryComparison {
+  baseVersion: ItineraryVersionSummary;
+  targetVersion: ItineraryVersionSummary;
+  diff: ApiPreviewDiff;
+  budgetImpact: ApiBudgetImpact;
+  travelTimeImpact: ApiTravelTimeImpact;
 }
 
 // Attraction Selection & Background Generation Job Types

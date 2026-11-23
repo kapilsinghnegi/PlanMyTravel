@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import logging
 import uuid
 from typing import Any
@@ -16,6 +15,7 @@ from planmytravel.models.itinerary import ItineraryJobStatus
 from planmytravel.models.message import MessageRole
 from planmytravel.models.research import ResearchEvidence, ResearchResult
 from planmytravel.models.trip import Trip
+from planmytravel.planning.editor import parse_trip_constraints as _parse_trip_constraints
 from planmytravel.planning.generator import DefaultItineraryGenerator
 from planmytravel.planning.interfaces import AttractionCandidate, PlanningConstraints
 from planmytravel.planning.selector import HybridAttractionSelector
@@ -24,78 +24,6 @@ from planmytravel.repositories.messages import MessageRepository
 from planmytravel.services.itinerary_service import ItineraryService
 
 logger = logging.getLogger(__name__)
-
-
-def _parse_trip_constraints(
-    requirements: dict[str, Any],
-    *,
-    research_data: dict[str, Any] | None = None,
-) -> PlanningConstraints:
-    """Extract PlanningConstraints domain object from trip requirements & research JSON."""
-    destination = str(requirements.get("destination") or "Destination")
-    duration = requirements.get("duration_days") or requirements.get("days_count") or 3
-    try:
-        days_count = max(1, int(duration))
-    except (TypeError, ValueError):
-        days_count = 3
-
-    start_date = None
-    dates_val = requirements.get("travel_dates") or requirements.get("dates")
-    if isinstance(dates_val, dict) and isinstance(dates_val.get("start_date"), str):
-        try:
-            start_date = dt.date.fromisoformat(dates_val["start_date"][:10])
-        except ValueError:
-            pass
-    elif isinstance(dates_val, str) and len(dates_val) >= 10:
-        try:
-            start_date = dt.date.fromisoformat(dates_val[:10])
-        except ValueError:
-            pass
-
-    budget_val = requirements.get("budget")
-    budget_amount = None
-    budget_currency = "USD"
-    budget_basis = None
-    if isinstance(budget_val, dict):
-        budget_amount = budget_val.get("amount")
-        budget_currency = str(budget_val.get("currency") or "USD").upper()
-        budget_basis = budget_val.get("basis")
-    elif isinstance(budget_val, (int, float)):
-        budget_amount = float(budget_val)
-
-    interests = requirements.get("interests") or []
-    if isinstance(interests, str):
-        interests = [i.strip() for i in interests.split(",") if i.strip()]
-
-    pace = str(requirements.get("travel_style") or requirements.get("pace") or "moderate").lower()
-    travellers = int(requirements.get("travellers") or requirements.get("group_size") or 1)
-    special = requirements.get("special_requirements") or []
-    if isinstance(special, str):
-        special = [special]
-
-    restaurants: list[dict[str, Any]] = []
-    day_trips: list[dict[str, Any]] = []
-    if research_data:
-        restaurants = list(research_data.get("restaurants") or [])
-        day_trips = list(research_data.get("day_trips") or [])
-
-    return PlanningConstraints(
-        days_count=days_count,
-        destination=destination,
-        start_date=start_date,
-        departure_location=requirements.get("departure_location"),
-        budget_amount=float(budget_amount) if budget_amount is not None else None,
-        budget_currency=budget_currency,
-        budget_basis=budget_basis,
-        interests=list(interests),
-        pace=pace,
-        travellers=max(1, travellers),
-        special_requirements=list(special),
-        preferred_area=requirements.get("accommodation_preference"),
-        restaurants=restaurants,
-        day_trips=day_trips,
-        research_data=research_data,
-    )
 
 
 class ItineraryExecutor:

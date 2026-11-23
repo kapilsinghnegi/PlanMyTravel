@@ -96,9 +96,7 @@ def format_findings(
             raw_content = str(getattr(item, "content", "") or "")
             content_space = max(0, min(_MAX_CONTENT_PER_ITEM, budget - len(header) - 4))
             content = (
-                _clip(raw_content, content_space)
-                if raw_content and content_space >= 24
-                else ""
+                _clip(raw_content, content_space) if raw_content and content_space >= 24 else ""
             )
             block = f"{header}: {content}" if content else header
             section_lines.append(block)
