@@ -1,6 +1,9 @@
 'use client';
 
 import type {
+  AttractionSelectionStatus,
+  AttractionUserState,
+  CategoryResearchStatus,
   ResearchAccommodation,
   ResearchAttraction,
   ResearchBudget,
@@ -13,6 +16,8 @@ import type {
   ResearchTransportation,
 } from '@/features/trip-creation/types/trip-profile';
 import {
+  formatPriceSourceLabel,
+  formatPricingBasisLabel,
   formatResearchDate,
   formatResearchMoney,
   priceStatusLabel,
@@ -43,6 +48,7 @@ import {
   ItemTitle,
 } from '@/components/ui/item';
 import {
+  AlertTriangle,
   BedDouble,
   Car,
   Check,
@@ -51,11 +57,13 @@ import {
   Info,
   MapPin,
   PlaneTakeoff,
+  RefreshCw,
   Sparkles,
   Star,
   TrainFront,
   Utensils,
   Wallet,
+  X,
 } from 'lucide-react';
 import { ConfidenceBadge, EntityImage, ExternalLinksBar } from './entity-image';
 
@@ -66,6 +74,115 @@ interface ResearchResultsProps {
     routeId?: string;
   }) => void;
   selectingOptionId?: string | null;
+  onRetryCategory?: (category: string) => void;
+  retryingCategory?: string | null;
+  activeJobCategories?: string[];
+  isRefreshing?: boolean;
+  onExploreAttractions?: () => void;
+}
+
+const CATEGORY_DISPLAY_LABELS: Record<string, string> = {
+  insights: 'Overview & insights',
+  attractions: 'Attractions',
+  accommodation: 'Accommodation',
+  transportation: 'Transportation',
+  practical_info: 'Practical info',
+  pricing: 'Budget & pricing',
+  images: 'Photos',
+  flights: 'Flights',
+  trains: 'Trains',
+  transfers: 'Transfers',
+};
+
+function categoryLabel(category: string): string {
+  return CATEGORY_DISPLAY_LABELS[category] ?? category.replace(/_/g, ' ');
+}
+
+interface AttractionSelectionControlsProps {
+  id: string;
+  name: string;
+  category?: string | null;
+  selectionState?: AttractionUserState;
+  onUpdateSelection?: (payload: {
+    attraction_id: string;
+    name: string;
+    category?: string | null;
+    state: AttractionUserState;
+  }) => void;
+  updating?: boolean;
+}
+
+function AttractionSelectionControls({
+  id,
+  name,
+  category,
+  selectionState,
+  onUpdateSelection,
+  updating,
+}: AttractionSelectionControlsProps) {
+  if (!onUpdateSelection) {
+    return null;
+  }
+
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+      <Button
+        type="button"
+        size="sm"
+        variant={selectionState === 'must_visit' ? 'default' : 'outline'}
+        disabled={updating}
+        onClick={() =>
+          onUpdateSelection({
+            attraction_id: id,
+            name,
+            category,
+            state:
+              selectionState === 'must_visit' ? 'recommended' : 'must_visit',
+          })
+        }
+        className="h-7 px-2 text-xs"
+      >
+        <Star className="mr-1 size-3" />
+        Must visit
+      </Button>
+      <Button
+        type="button"
+        size="sm"
+        variant={selectionState === 'selected' ? 'secondary' : 'outline'}
+        disabled={updating}
+        onClick={() =>
+          onUpdateSelection({
+            attraction_id: id,
+            name,
+            category,
+            state: selectionState === 'selected' ? 'recommended' : 'selected',
+          })
+        }
+        className="h-7 px-2 text-xs"
+      >
+        <Check className="mr-1 size-3" />
+        Include
+      </Button>
+      <Button
+        type="button"
+        size="sm"
+        variant={selectionState === 'excluded' ? 'destructive' : 'ghost'}
+        disabled={updating}
+        onClick={() =>
+          onUpdateSelection({
+            attraction_id: id,
+            name,
+            category,
+            state: selectionState === 'excluded' ? 'recommended' : 'excluded',
+          })
+        }
+        className="h-7 px-2 text-xs"
+      >
+        <X className="mr-1 size-3" />
+        {selectionState === 'excluded' ? 'Skipped' : 'Skip'}
+      </Button>
+    </div>
+  );
 }
 
 function SectionTitle({ children }: { children: React.ReactNode }) {
@@ -75,91 +192,177 @@ function SectionTitle({ children }: { children: React.ReactNode }) {
 function Attractions({
   attractions,
   destination,
+  showEmptyAlert = false,
+  onRetryAttractions,
+  retryingAttractions = false,
+  onExploreAttractions,
+  selectionsById,
+  onUpdateSelection,
+  updatingAttractionId,
 }: {
   attractions: ResearchAttraction[];
   destination?: string;
+  showEmptyAlert?: boolean;
+  onRetryAttractions?: () => void;
+  retryingAttractions?: boolean;
+  onExploreAttractions?: () => void;
+  selectionsById?: Record<string, AttractionSelectionStatus>;
+  onUpdateSelection?: (payload: {
+    attraction_id: string;
+    name: string;
+    category?: string | null;
+    state: AttractionUserState;
+  }) => void;
+  updatingAttractionId?: string | null;
 }) {
   if (attractions.length === 0) {
-    return null;
+    if (!showEmptyAlert) {
+      return null;
+    }
+    return (
+      <section className="flex flex-col gap-2">
+        <SectionTitle>Attractions and landmarks</SectionTitle>
+        <Alert className="w-full">
+          <AlertTriangle className="size-4" />
+          <AlertTitle>Attractions need attention</AlertTitle>
+          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+            <span>
+              No verified attractions were discovered in this run yet.
+            </span>
+            {onRetryAttractions && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={retryingAttractions}
+                onClick={onRetryAttractions}
+              >
+                <RefreshCw
+                  className={`mr-1.5 size-3.5 ${
+                    retryingAttractions ? 'animate-spin' : ''
+                  }`}
+                />
+                {retryingAttractions ? 'Finding attractions...' : 'Retry attractions'}
+              </Button>
+            )}
+          </AlertDescription>
+        </Alert>
+      </section>
+    );
   }
 
   return (
     <section className="flex flex-col gap-2">
-      <SectionTitle>Attractions and landmarks</SectionTitle>
-      <ItemGroup className="gap-2">
-        {attractions.map((attraction) => (
-          <Item
-            key={attraction.id ?? attraction.name}
-            variant="outline"
-            className="items-start gap-3"
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <SectionTitle>Attractions and landmarks</SectionTitle>
+        {onExploreAttractions && (
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            onClick={onExploreAttractions}
+            className="h-7 px-2 text-xs"
           >
-            <EntityImage
-              image={attraction.image}
-              alt={attraction.name}
-              compact
-              className="size-16 shrink-0"
-            />
-            <ItemContent className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <ItemTitle>{attraction.name}</ItemTitle>
-                <Badge variant="outline" className="capitalize">
-                  {attraction.category}
-                </Badge>
-                {attraction.isDayTrip && (
-                  <Badge variant="secondary">Day trip</Badge>
-                )}
-                <ConfidenceBadge confidence={attraction.confidenceStatus} />
-              </div>
-              <ItemDescription className="line-clamp-none">
-                {attraction.description}
-              </ItemDescription>
-              <div className="text-muted-foreground mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs">
-                {(attraction.geographicZone || attraction.location) && (
-                  <span className="inline-flex items-center gap-1 capitalize">
-                    <MapPin className="size-3" />
-                    {attraction.geographicZone ?? attraction.location}
-                  </span>
-                )}
-                {attraction.estimatedDuration && (
-                  <span className="inline-flex items-center gap-1">
-                    <Clock className="size-3" />
-                    {attraction.estimatedDuration}
-                  </span>
-                )}
-                {attraction.openingHours ? (
-                  <span>Hours: {attraction.openingHours}</span>
-                ) : (
-                  <span>Hours: Verify locally</span>
-                )}
-                {attraction.rating !== null &&
-                  attraction.rating !== undefined && (
-                    <span className="inline-flex items-center gap-1">
-                      <Star className="size-3" />
-                      {attraction.rating}
-                      {attraction.reviewCount
-                        ? ` (${attraction.reviewCount})`
-                        : ''}
+            <Compass className="mr-1 size-3.5" />
+            Explore attractions
+          </Button>
+        )}
+      </div>
+      <ItemGroup className="gap-2">
+        {attractions.map((attraction) => {
+          const itemId = attraction.id ?? attraction.name;
+          const selection = selectionsById?.[itemId];
+          return (
+            <Item
+              key={itemId}
+              variant="outline"
+              className="items-start gap-3"
+            >
+              <EntityImage
+                image={attraction.image}
+                alt={attraction.name}
+                compact
+                className="size-16 shrink-0"
+              />
+              <ItemContent className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <ItemTitle>{attraction.name}</ItemTitle>
+                  <Badge variant="outline" className="capitalize">
+                    {attraction.category}
+                  </Badge>
+                  {attraction.isDayTrip && (
+                    <Badge variant="secondary">Day trip</Badge>
+                  )}
+                  {selection?.state === 'must_visit' && (
+                    <Badge variant="default">Must visit</Badge>
+                  )}
+                  {selection?.state === 'selected' && (
+                    <Badge variant="secondary">Included</Badge>
+                  )}
+                  {selection?.state === 'excluded' && (
+                    <Badge variant="outline">Skipped</Badge>
+                  )}
+                  <ConfidenceBadge confidence={attraction.confidenceStatus} />
+                </div>
+                <ItemDescription className="line-clamp-none">
+                  {attraction.description}
+                </ItemDescription>
+                <div className="text-muted-foreground mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs">
+                  {(attraction.geographicZone || attraction.location) && (
+                    <span className="inline-flex items-center gap-1 capitalize">
+                      <MapPin className="size-3" />
+                      {attraction.geographicZone ?? attraction.location}
                     </span>
                   )}
-              </div>
-              {attraction.priceNote && (
-                <p className="text-muted-foreground mt-1 text-xs">
-                  {attraction.priceNote}
-                </p>
-              )}
-              <ExternalLinksBar
-                links={attraction.bookingLinks}
-                imageSearchUrl={
-                  attraction.image?.imageSearchUrl ??
-                  `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(
-                    `${attraction.name} ${destination ?? ''}`.trim()
-                  )}`
-                }
-                className="mt-2"
-              />
-            </ItemContent>
-          </Item>
-        ))}
+                  {attraction.estimatedDuration && (
+                    <span className="inline-flex items-center gap-1">
+                      <Clock className="size-3" />
+                      {attraction.estimatedDuration}
+                    </span>
+                  )}
+                  {attraction.openingHours ? (
+                    <span>Hours: {attraction.openingHours}</span>
+                  ) : (
+                    <span>Hours: Verify locally</span>
+                  )}
+                  {attraction.rating !== null &&
+                    attraction.rating !== undefined && (
+                      <span className="inline-flex items-center gap-1">
+                        <Star className="size-3" />
+                        {attraction.rating}
+                        {attraction.reviewCount
+                          ? ` (${attraction.reviewCount})`
+                          : ''}
+                      </span>
+                    )}
+                </div>
+                {attraction.priceNote && (
+                  <p className="text-muted-foreground mt-1 text-xs">
+                    {attraction.priceNote}
+                  </p>
+                )}
+                <AttractionSelectionControls
+                  id={itemId}
+                  name={attraction.name}
+                  category={attraction.category}
+                  selectionState={selection?.state}
+                  onUpdateSelection={onUpdateSelection}
+                  updating={updatingAttractionId === itemId}
+                />
+                <ExternalLinksBar
+                  links={attraction.bookingLinks}
+                  imageSearchUrl={
+                    attraction.image?.imageSearchUrl ??
+                    `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(
+                      `${attraction.name} ${destination ?? ''}`.trim()
+                    )}`
+                  }
+                  className="mt-2"
+                />
+              </ItemContent>
+            </Item>
+          );
+        })}
       </ItemGroup>
     </section>
   );
@@ -473,32 +676,54 @@ function Budget({
 
       {budget.breakdown.length > 0 && (
         <ItemGroup className="gap-2">
-          {budget.breakdown.map((item) => (
-            <Item key={item.category} variant="outline" size="sm">
-              <ItemContent>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <ItemTitle>{item.category}</ItemTitle>
-                  {item.scope && item.scope !== 'one_time' && (
-                    <Badge
-                      variant="outline"
-                      className="text-[10px] font-normal"
-                    >
-                      {item.scope.replace(/_/g, ' ')}
-                    </Badge>
+          {budget.breakdown.map((item) => {
+            const basisLabel = formatPricingBasisLabel(
+              item.pricingBasis ?? item.scope
+            );
+            const sourceLabel = formatPriceSourceLabel(item.priceSource);
+            return (
+              <Item key={item.category} variant="outline" size="sm">
+                <ItemContent>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <ItemTitle>{item.category}</ItemTitle>
+                    {basisLabel && !item.isMissing && (
+                      <Badge
+                        variant="outline"
+                        className="text-[10px] font-normal"
+                      >
+                        {basisLabel}
+                      </Badge>
+                    )}
+                    {sourceLabel && (
+                      <Badge
+                        variant="secondary"
+                        className="text-[10px] font-normal"
+                      >
+                        {sourceLabel}
+                      </Badge>
+                    )}
+                  </div>
+                  {item.calculationLabel && !item.isMissing && (
+                    <ItemDescription className="text-foreground/85 font-medium">
+                      {item.calculationLabel}
+                    </ItemDescription>
                   )}
-                </div>
-                {item.note && <ItemDescription>{item.note}</ItemDescription>}
-              </ItemContent>
-              <span className="text-sm font-medium">
-                {item.isMissing
-                  ? 'Unverified'
-                  : (formatResearchMoney(
-                      item.amount,
-                      item.currency ?? budget.currency
-                    ) ?? '—')}
-              </span>
-            </Item>
-          ))}
+                  {item.assumptionNote && (
+                    <ItemDescription>{item.assumptionNote}</ItemDescription>
+                  )}
+                  {item.note && <ItemDescription>{item.note}</ItemDescription>}
+                </ItemContent>
+                <span className="text-sm font-medium">
+                  {item.isMissing
+                    ? 'Unverified'
+                    : (formatResearchMoney(
+                        item.amount,
+                        item.currency ?? budget.currency
+                      ) ?? '—')}
+                </span>
+              </Item>
+            );
+          })}
         </ItemGroup>
       )}
 
@@ -1036,14 +1261,119 @@ function Sources({ sources }: { sources: ResearchSource[] }) {
   );
 }
 
+const TOP_LEVEL_CATEGORY_ORDER = new Set([
+  'insights',
+  'attractions',
+  'accommodation',
+  'transportation',
+  'practical_info',
+  'pricing',
+  'images',
+]);
+
+function CategoryStatusRow({
+  statuses,
+  onRetryCategory,
+  retryingCategory,
+  activeJobCategories = [],
+  isRefreshing = false,
+}: {
+  statuses: CategoryResearchStatus[];
+  onRetryCategory?: (category: string) => void;
+  retryingCategory?: string | null;
+  activeJobCategories?: string[];
+  isRefreshing?: boolean;
+}) {
+  if (statuses.length === 0) {
+    return null;
+  }
+  const hasTopLevel = statuses.some((s) =>
+    TOP_LEVEL_CATEGORY_ORDER.has(s.category)
+  );
+  const visible = hasTopLevel
+    ? statuses.filter((s) => TOP_LEVEL_CATEGORY_ORDER.has(s.category))
+    : statuses;
+
+  return (
+    <section className="flex flex-col gap-2">
+      <SectionTitle>Section coverage & retries</SectionTitle>
+      <div className="flex flex-wrap gap-2">
+        {visible.map((cat) => {
+          const isRunning =
+            retryingCategory === cat.category ||
+            activeJobCategories.includes(cat.category);
+          const needsAttention =
+            cat.status === 'failed' ||
+            cat.status === 'partial' ||
+            Boolean(cat.outdated);
+          return (
+            <div
+              key={cat.category}
+              title={cat.outdatedReason ?? cat.message ?? undefined}
+              className="border-border bg-muted/30 flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs"
+            >
+              <span className="font-medium">{categoryLabel(cat.category)}</span>
+              <Badge
+                variant={
+                  isRunning
+                    ? 'secondary'
+                    : cat.status === 'failed'
+                      ? 'destructive'
+                      : cat.outdated || cat.status === 'partial'
+                        ? 'outline'
+                        : 'secondary'
+                }
+                className="text-[10px]"
+              >
+                {isRunning
+                  ? 'Refreshing'
+                  : cat.outdated
+                    ? 'Outdated'
+                    : cat.status === 'completed'
+                      ? 'Complete'
+                      : cat.status === 'failed'
+                        ? 'Failed'
+                        : cat.status === 'partial'
+                          ? 'Partial'
+                          : 'Skipped'}
+              </Badge>
+              {onRetryCategory && (cat.retryable ?? true) && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={needsAttention ? 'outline' : 'ghost'}
+                  disabled={isRunning || isRefreshing}
+                  onClick={() => onRetryCategory(cat.category)}
+                  aria-label={`Retry ${categoryLabel(cat.category)}`}
+                  className="h-6 px-1.5 text-[11px]"
+                >
+                  <RefreshCw
+                    className={`size-3 ${isRunning ? 'animate-spin' : ''}`}
+                  />
+                  {needsAttention ? <span className="ml-1">Retry</span> : null}
+                </Button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
 export function ResearchResults({
   result,
   onSelectBookingOption,
   selectingOptionId,
+  onRetryCategory,
+  retryingCategory,
+  activeJobCategories = [],
+  isRefreshing = false,
+  onExploreAttractions,
 }: ResearchResultsProps) {
-  const partialCategories = (result.categoryStatuses ?? []).filter(
-    (c) => c.status === 'partial' || c.status === 'failed'
-  );
+  const attractionsRetrying =
+    retryingCategory === 'attractions' ||
+    activeJobCategories.includes('attractions');
 
   return (
     <Card className="w-full max-w-3xl">
@@ -1077,28 +1407,19 @@ export function ResearchResults({
           <Alert className="w-full">
             <AlertTitle>Partial research results</AlertTitle>
             <AlertDescription>
-              Some categories could not be synthesized because the AI provider
-              was temporarily unavailable. Available evidence and sources are
-              shown below.
+              Some categories could not be assembled completely right now.
+              Available details and sources remain saved below.
             </AlertDescription>
           </Alert>
         )}
 
-        {partialCategories.length > 0 && (
-          <div className="flex flex-wrap gap-1.5">
-            {partialCategories.map((cat) => (
-              <Badge
-                key={cat.category}
-                variant="outline"
-                title={cat.message ?? undefined}
-                className="text-xs capitalize"
-              >
-                {cat.category}:{' '}
-                {cat.status === 'failed' ? 'unavailable' : 'search links only'}
-              </Badge>
-            ))}
-          </div>
-        )}
+        <CategoryStatusRow
+          statuses={result.categoryStatuses ?? []}
+          onRetryCategory={onRetryCategory}
+          retryingCategory={retryingCategory}
+          activeJobCategories={activeJobCategories}
+          isRefreshing={isRefreshing}
+        />
 
         {result.highlights.length > 0 && (
           <div className="flex flex-wrap gap-1.5">
@@ -1134,6 +1455,12 @@ export function ResearchResults({
         <Attractions
           attractions={result.attractions}
           destination={result.destination}
+          showEmptyAlert
+          onRetryAttractions={
+            onRetryCategory ? () => onRetryCategory('attractions') : undefined
+          }
+          retryingAttractions={attractionsRetrying || isRefreshing}
+          onExploreAttractions={onExploreAttractions}
         />
         <LocalExperiences
           experiences={result.localExperiences}

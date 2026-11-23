@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import DateTime, Index, Uuid
+from sqlalchemy import DateTime, ForeignKey, Index, Uuid
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -40,7 +40,40 @@ class Trip(TimestampMixin, Base):
         default=TripStatus.COLLECTING,
     )
     requirements: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
+    attraction_selections: Mapped[dict[str, Any]] = mapped_column(
+        JSONType, nullable=False, default=dict
+    )
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    head_itinerary_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid,
+        ForeignKey(
+            "itineraries.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_trips_head_itinerary_id_itineraries",
+        ),
+        nullable=True,
+    )
+    finalized_itinerary_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid,
+        ForeignKey(
+            "itineraries.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_trips_finalized_itinerary_id_itineraries",
+        ),
+        nullable=True,
+    )
+    published_itinerary_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid,
+        ForeignKey(
+            "itineraries.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_trips_published_itinerary_id_itineraries",
+        ),
+        nullable=True,
+    )
 
     conversation: Mapped["Conversation"] = relationship(
         back_populates="trip",
@@ -61,6 +94,7 @@ class Trip(TimestampMixin, Base):
     itineraries: Mapped[list["Itinerary"]] = relationship(
         back_populates="trip",
         cascade="all, delete-orphan",
+        foreign_keys="[Itinerary.trip_id]",
     )
     itinerary_jobs: Mapped[list["ItineraryGenerationJob"]] = relationship(
         back_populates="trip",

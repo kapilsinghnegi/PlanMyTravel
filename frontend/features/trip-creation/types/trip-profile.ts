@@ -78,8 +78,12 @@ export type DataConfidence =
 export type PriceScope =
   | 'per_person'
   | 'per_room_per_night'
+  | 'per_room_per_booking'
+  | 'per_person_per_night'
+  | 'per_booking'
   | 'per_group'
   | 'one_time'
+  | 'fixed_total'
   | 'round_trip'
   | 'daily'
   | 'unknown';
@@ -96,12 +100,33 @@ export type BookingCategoryState =
   | 'failed'
   | 'skipped';
 
+export type ResearchRunType = 'full' | 'category_retry';
+
+export type ResearchCompletenessStatus =
+  | 'pending'
+  | 'running'
+  | 'complete'
+  | 'partial'
+  | 'failed'
+  | 'not_applicable';
+
+export type AttractionUserState =
+  | 'must_visit'
+  | 'selected'
+  | 'excluded'
+  | 'recommended';
+
 export interface CategoryResearchStatus {
   category: string;
   status: BookingCategoryState;
+  completeness?: ResearchCompletenessStatus | null;
   message: string | null;
   optionCount: number;
   lastResearchedAt: string | null;
+  retryable?: boolean;
+  outdated?: boolean;
+  outdatedReason?: string | null;
+  lastError?: string | null;
 }
 
 export interface ExternalLink {
@@ -367,6 +392,14 @@ export interface ResearchBudgetItem {
   scope?: PriceScope;
   isMissing?: boolean;
   note: string | null;
+  pricingBasis?: string | null;
+  unitAmount?: number | null;
+  nights?: number | null;
+  rooms?: number | null;
+  travellers?: number | null;
+  priceSource?: string | null;
+  calculationLabel?: string | null;
+  assumptionNote?: string | null;
 }
 
 export interface ResearchStatedBudget {
@@ -407,6 +440,7 @@ export interface ResearchResult {
   categoryStatuses?: CategoryResearchStatus[];
   bookingSelectionNote?: string | null;
   synthesisStatus: ResearchSynthesisStatus;
+  completenessStatus?: ResearchCompletenessStatus;
   researchNotes: string[];
   lastResearchedAt?: string | null;
   schemaVersion: string;
@@ -426,14 +460,48 @@ export interface ResearchJob {
   id: string;
   tripId: string;
   status: ResearchJobStatus;
+  runType?: ResearchRunType;
+  targetCategory?: string | null;
+  completenessStatus?: ResearchCompletenessStatus;
   stages?: ResearchStage[];
+  startedAt?: string | null;
+  completedAt?: string | null;
+  failureReason?: string | null;
+  previousResultId?: string | null;
+  idempotencyKey?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface AttractionSelectionStatus {
+  attractionId: string;
+  name: string;
+  category?: string | null;
+  state: AttractionUserState;
+  matchedInResearch: boolean;
+  isUnconfirmed: boolean;
+  updatedAt?: string | null;
+}
+
+export interface ResearchOperationOutcome {
+  status: 'completed' | 'partial' | 'failed' | 'running' | 'idle';
+  runType?: ResearchRunType | null;
+  targetCategory?: string | null;
+  completenessStatus?: ResearchCompletenessStatus | null;
+  preservedPreviousResult: boolean;
+  reusedActiveJob: boolean;
+  message?: string | null;
 }
 
 export interface ResearchState {
   job: ResearchJob | null;
   result: ResearchResult | null;
+  activeJobs?: ResearchJob[];
+  activeResultId?: string | null;
+  previousResultId?: string | null;
+  outdatedCategories?: Record<string, string>;
+  attractionSelections?: AttractionSelectionStatus[];
+  operationOutcome?: ResearchOperationOutcome | null;
 }
 
 export function emptyField<T>(value: T | null = null): TripProfileField<T> {

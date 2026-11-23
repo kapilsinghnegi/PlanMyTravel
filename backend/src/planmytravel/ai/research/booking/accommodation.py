@@ -13,6 +13,7 @@ from planmytravel.ai.research.sources import normalize_url
 from planmytravel.ai.research.visual import image_metadata_from_enriched
 from planmytravel.core.config import Settings
 from planmytravel.planning.booking import BookingLinkBuilder, sanitize_external_url
+from planmytravel.planning.budget import resolve_stay_parameters
 from planmytravel.planning.images import ImageEnricher
 from planmytravel.planning.zones import normalize_place_identity
 from planmytravel.schemas.requirements import TripRequirements
@@ -65,13 +66,17 @@ def derive_accommodation_criteria(requirements: TripRequirements) -> Accommodati
     destination = (requirements.destination or "Destination").strip()
     checkin = requirements.travel_dates.start_date if requirements.travel_dates else None
     checkout = requirements.travel_dates.end_date if requirements.travel_dates else None
-    guests = max(1, requirements.travellers or 1)
-    rooms = max(1, (guests + 1) // 2)
-
-    if checkin and checkout and checkout > checkin:
-        nights = max(1, (checkout - checkin).days)
-    else:
-        nights = max(1, (requirements.duration_days or 3) - 1)
+    stay = resolve_stay_parameters(
+        days=requirements.duration_days,
+        start_date=checkin,
+        end_date=checkout,
+        explicit_nights=requirements.duration_nights,
+        travellers=requirements.travellers,
+        explicit_rooms=requirements.rooms,
+    )
+    guests = stay.travellers
+    rooms = stay.rooms
+    nights = stay.nights
 
     budget_amount = requirements.budget.amount if requirements.budget else None
     currency = requirements.budget.currency if requirements.budget else None

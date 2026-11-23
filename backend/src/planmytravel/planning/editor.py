@@ -43,6 +43,7 @@ from planmytravel.planning.validator import DefaultConstraintValidator
 from planmytravel.schemas.itinerary import (
     BudgetImpactSchema,
     EditOperationSchema,
+    FieldConflictDetailSchema,
     ManualEditConflictSchema,
     PreviewDayDiffSchema,
     PreviewDiffItemSchema,
@@ -628,8 +629,74 @@ def compare_snapshots(
         items=items,
         day_changes=day_changes,
         metadata_changes=meta_changes,
+        content_changed=has_meaningful_content_change(before, after),
+        has_metadata_only_changes=(
+            not has_meaningful_content_change(before, after)
+            and bool(items or day_changes or meta_changes or delta_cost or (a_transit - b_transit))
+        ),
     )
     return diff, budget_impact, travel_impact, sorted(affected)
+
+
+def normalize_snapshot_content(snap: WorkingItinerary) -> dict[str, Any]:
+    """Produce a canonical snapshot representation stripping volatile IDs/timestamps."""
+    return {
+        "title": (snap.title or "").strip(),
+        "description": (snap.description or "").strip() or None,
+        "currency": (snap.currency or "USD").strip().upper(),
+        "days": [
+            {
+                "day_number": d.day_number,
+                "date": d.date.isoformat() if d.date else None,
+                "title": (d.title or "").strip(),
+                "description": (d.description or "").strip() or None,
+                "notes": (d.notes or "").strip() or None,
+                "activities": [
+                    {
+                        "order_index": idx,
+                        "title": (a.title or "").strip(),
+                        "description": (a.description or "").strip() or None,
+                        "activity_type": (
+                            a.activity_type.value
+                            if hasattr(a.activity_type, "value")
+                            else str(a.activity_type)
+                        ),
+                        "start_time": a.start_time or None,
+                        "end_time": a.end_time or None,
+                        "duration_minutes": a.duration_minutes,
+                        "location_name": (a.location_name or "").strip() or None,
+                        "location_address": (a.location_address or "").strip() or None,
+                        "latitude": round(a.latitude, 6) if a.latitude is not None else None,
+                        "longitude": round(a.longitude, 6) if a.longitude is not None else None,
+                        "cost_amount": (
+                            round(float(a.cost_amount), 2) if a.cost_amount is not None else None
+                        ),
+                        "currency": (a.currency or snap.currency or "USD").strip().upper(),
+                        "is_custom": bool(a.is_custom),
+                        "is_must_visit": bool(a.is_must_visit),
+                    }
+                    for idx, a in enumerate(d.activities)
+                ],
+            }
+            for d in sorted(snap.days, key=lambda day: day.day_number)
+        ],
+    }
+
+
+def has_meaningful_content_change(before: WorkingItinerary, after: WorkingItinerary) -> bool:
+    """Return True only when normalized itinerary content differs meaningfully."""
+    return normalize_snapshot_content(before) != normalize_snapshot_content(after)
+
+
+def compute_change_stats(diff: PreviewDiffSchema) -> dict[str, int]:
+    """Compute activity-level change counters from a PreviewDiffSchema."""
+    return {
+        "added": sum(1 for item in diff.items if item.change_type == "added"),
+        "removed": sum(1 for item in diff.items if item.change_type == "removed"),
+        "modified": sum(1 for item in diff.items if item.change_type == "modified"),
+        "moved": sum(1 for item in diff.items if item.change_type == "moved"),
+        "reordered": sum(1 for item in diff.items if item.change_type == "reordered"),
+    }
 
 
 def apply_operations_to_snapshot(
@@ -640,8 +707,10 @@ def apply_operations_to_snapshot(
     constraints: PlanningConstraints,
     research_data: dict[str, Any] | None = None,
     strict_schedule: bool = False,
+    conflict_resolutions: dict[str, str] | None = None,
 ) -> EditOutcome:
     """Validate and apply canonical edit operations onto a cloned snapshot."""
+    resolutions = dict(conflict_resolutions or {})
     before = copy.deepcopy(snapshot)
     working = copy.deepcopy(snapshot)
 
@@ -728,8 +797,11 @@ def apply_operations_to_snapshot(
             if op.activity_id is None or op.activity_id not in act_index:
                 raise ItineraryActivityNotFoundError(f"Activity {op.activity_id} not found")
             day, act = act_index[op.activity_id]
-            if respect_manual_edits and (
-                act.is_custom or act.is_must_visit or act.is_manually_edited
+            remove_key = f"{act.id}:remove"
+            if (
+                respect_manual_edits
+                and (act.is_custom or act.is_must_visit or act.is_manually_edited)
+                and resolutions.get(remove_key) != "allow_ai"
             ):
                 protected = list(act.manually_edited_fields or [])
                 if act.is_custom:
@@ -741,7 +813,18 @@ def apply_operations_to_snapshot(
                         activity_id=act.id,
                         activity_title=act.title,
                         day_number=day.day_number,
-                        conflicting_fields=sorted(set(protected)),
+                        conflicting_fields=sorted(set(protected)) or ["remove"],
+                        field_conflicts=[
+                            FieldConflictDetailSchema(
+                                conflict_key=remove_key,
+                                field="remove",
+                                existing_value=(
+                                    f"{act.title} ({_format_timing(act) or 'unscheduled'})"
+                                ),
+                                proposed_value="Remove activity",
+                                resolution="preserve_manual",
+                            )
+                        ],
                         resolution="preserved_protected_activity",
                         message=(
                             f"Preserved '{act.title}' on Day {day.day_number} because it was "
@@ -799,11 +882,29 @@ def apply_operations_to_snapshot(
 
             protected_set = set(act.manually_edited_fields or [])
             blocked_fields: list[str] = []
+            blocked_details: list[FieldConflictDetailSchema] = []
             applied_fields: list[str] = []
 
             for fld, val in candidate_updates.items():
-                if respect_manual_edits and fld in protected_set and getattr(act, fld) != val:
+                field_key = f"{act.id}:{fld}"
+                existing_val = getattr(act, fld)
+                if existing_val == val:
+                    continue
+                if (
+                    respect_manual_edits
+                    and fld in protected_set
+                    and resolutions.get(field_key) != "allow_ai"
+                ):
                     blocked_fields.append(fld)
+                    blocked_details.append(
+                        FieldConflictDetailSchema(
+                            conflict_key=field_key,
+                            field=fld,
+                            existing_value=None if existing_val is None else str(existing_val),
+                            proposed_value=None if val is None else str(val),
+                            resolution="preserve_manual",
+                        )
+                    )
                     continue
                 setattr(act, fld, val)
                 applied_fields.append(fld)
@@ -839,6 +940,7 @@ def apply_operations_to_snapshot(
                         activity_title=act.title,
                         day_number=day.day_number,
                         conflicting_fields=blocked_fields,
+                        field_conflicts=blocked_details,
                         resolution="preserved_manual_edit",
                         message=(
                             f"Preserved manually edited field(s) ({', '.join(blocked_fields)}) "
@@ -856,13 +958,27 @@ def apply_operations_to_snapshot(
             if op.target_day_number is not None and op.target_day_number != day.day_number:
                 if op.target_day_number not in day_map:
                     raise ItineraryDayNotFoundError(f"Target day {op.target_day_number} not found")
-                if respect_manual_edits and "day_number" in protected_set:
+                day_key = f"{act.id}:day_number"
+                if (
+                    respect_manual_edits
+                    and "day_number" in protected_set
+                    and resolutions.get(day_key) != "allow_ai"
+                ):
                     conflicts.append(
                         ManualEditConflictSchema(
                             activity_id=act.id,
                             activity_title=act.title,
                             day_number=day.day_number,
                             conflicting_fields=["day_number"],
+                            field_conflicts=[
+                                FieldConflictDetailSchema(
+                                    conflict_key=day_key,
+                                    field="day_number",
+                                    existing_value=f"Day {day.day_number}",
+                                    proposed_value=f"Day {op.target_day_number}",
+                                    resolution="preserve_manual",
+                                )
+                            ],
                             resolution="preserved_manual_edit",
                             message=(
                                 f"Kept '{act.title}' on manually assigned Day {day.day_number}."
@@ -890,9 +1006,14 @@ def apply_operations_to_snapshot(
             dest_day = day_map[op.target_day_number]
 
             protected_set = set(act.manually_edited_fields or [])
-            if respect_manual_edits and (
-                "day_number" in protected_set
-                or (act.is_custom and src_day.day_number != dest_day.day_number)
+            move_key = f"{act.id}:day_number"
+            if (
+                respect_manual_edits
+                and (
+                    "day_number" in protected_set
+                    or (act.is_custom and src_day.day_number != dest_day.day_number)
+                )
+                and resolutions.get(move_key) != "allow_ai"
             ):
                 conflicts.append(
                     ManualEditConflictSchema(
@@ -900,6 +1021,15 @@ def apply_operations_to_snapshot(
                         activity_title=act.title,
                         day_number=src_day.day_number,
                         conflicting_fields=["day_number"],
+                        field_conflicts=[
+                            FieldConflictDetailSchema(
+                                conflict_key=move_key,
+                                field="day_number",
+                                existing_value=f"Day {src_day.day_number}",
+                                proposed_value=f"Day {dest_day.day_number}",
+                                resolution="preserve_manual",
+                            )
+                        ],
                         resolution="preserved_manual_edit",
                         message=(
                             f"Preserved '{act.title}' on Day {src_day.day_number} due to manual "
@@ -1043,16 +1173,39 @@ def parse_trip_constraints(
         days_count = 3
 
     start_date = None
+    end_date = None
     dates_val = requirements.get("travel_dates") or requirements.get("dates")
-    if isinstance(dates_val, dict) and isinstance(dates_val.get("start_date"), str):
-        try:
-            start_date = dt.date.fromisoformat(dates_val["start_date"][:10])
-        except ValueError:
-            pass
+    if isinstance(dates_val, dict):
+        if isinstance(dates_val.get("start_date"), str):
+            try:
+                start_date = dt.date.fromisoformat(dates_val["start_date"][:10])
+            except ValueError:
+                pass
+        if isinstance(dates_val.get("end_date"), str):
+            try:
+                end_date = dt.date.fromisoformat(dates_val["end_date"][:10])
+            except ValueError:
+                pass
     elif isinstance(dates_val, str) and len(dates_val) >= 10:
         try:
             start_date = dt.date.fromisoformat(dates_val[:10])
         except ValueError:
+            pass
+
+    raw_nights = requirements.get("duration_nights")
+    duration_nights = None
+    if raw_nights is not None:
+        try:
+            duration_nights = max(1, int(raw_nights))
+        except (TypeError, ValueError):
+            pass
+
+    raw_rooms = requirements.get("rooms")
+    rooms = None
+    if raw_rooms is not None:
+        try:
+            rooms = max(1, int(raw_rooms))
+        except (TypeError, ValueError):
             pass
 
     budget_val = requirements.get("budget")
@@ -1086,6 +1239,8 @@ def parse_trip_constraints(
         days_count=days_count,
         destination=destination,
         start_date=start_date,
+        end_date=end_date,
+        duration_nights=duration_nights,
         departure_location=requirements.get("departure_location"),
         budget_amount=float(budget_amount) if budget_amount is not None else None,
         budget_currency=budget_currency,
@@ -1093,6 +1248,7 @@ def parse_trip_constraints(
         interests=list(interests),
         pace=pace,
         travellers=max(1, travellers),
+        rooms=rooms,
         special_requirements=list(special),
         preferred_area=requirements.get("accommodation_preference"),
         restaurants=restaurants,
@@ -1108,6 +1264,9 @@ __all__ = [
     "WorkingItinerary",
     "apply_operations_to_snapshot",
     "compare_snapshots",
+    "compute_change_stats",
+    "has_meaningful_content_change",
+    "normalize_snapshot_content",
     "parse_trip_constraints",
     "snapshot_from_itinerary",
 ]

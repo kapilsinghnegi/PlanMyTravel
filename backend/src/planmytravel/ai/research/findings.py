@@ -70,7 +70,16 @@ def format_findings(
         key=lambda pair: (_SECTION_PRIORITY.get(pair[0], 99), pair[0]),
     )
     num_sections = max(1, len(ordered_sections))
-    per_section_budget = max(120, max_chars // num_sections)
+    section_weights: dict[str, float] = {
+        "attractions": 2.0,
+        "accommodation": 1.5,
+        "transportation": 1.3,
+        "flights": 1.2,
+        "costs": 1.2,
+        "overview": 1.1,
+        "local_experiences": 1.1,
+    }
+    total_weight = sum(section_weights.get(sec, 0.85) for sec, _ in ordered_sections) or 1.0
 
     blocks: list[str] = []
     remaining = max_chars
@@ -79,6 +88,8 @@ def format_findings(
         if remaining <= len(heading) + 4:
             break
         remaining_sections = max(1, num_sections - idx)
+        weight_share = int(max_chars * (section_weights.get(section, 0.85) / total_weight))
+        per_section_budget = max(120, weight_share)
         dynamic_cap = max(per_section_budget, remaining // remaining_sections)
         section_cap = min(remaining, dynamic_cap)
         section_lines = [heading]

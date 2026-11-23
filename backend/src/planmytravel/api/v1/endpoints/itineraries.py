@@ -20,12 +20,16 @@ from planmytravel.schemas.itinerary import (
     ItineraryCreateRequest,
     ItineraryDayDetailResponse,
     ItineraryEditProposalResponse,
+    ItineraryExportResponse,
     ItineraryJobResponse,
     ItineraryResponse,
     ItineraryUpdateRequest,
     ItineraryVersionSummaryResponse,
+    PublicationStatusResponse,
     RestoreVersionRequest,
     ReviseProposalRequest,
+    SaveCheckpointRequest,
+    SaveCheckpointResponse,
 )
 
 router = APIRouter(prefix="/trips/{trip_id}/itineraries", tags=["itineraries"])
@@ -132,6 +136,16 @@ async def compare_itinerary_versions(
     )
 
 
+@router.get("/publication-status", response_model=PublicationStatusResponse)
+async def get_itinerary_publication_status(
+    trip_id: uuid.UUID,
+    guest_session_id: GuestSessionId,
+    service: ItineraryServiceDep,
+) -> PublicationStatusResponse:
+    """Report HEAD, current finalized official snapshot, and unpublished draft indicator."""
+    return await service.get_publication_status(trip_id, guest_session_id)
+
+
 @router.get("/proposals", response_model=list[ItineraryEditProposalResponse])
 async def list_edit_proposals(
     trip_id: uuid.UUID,
@@ -184,13 +198,19 @@ async def approve_edit_proposal(
     payload: ApproveProposalRequest | None = None,
 ) -> ApproveProposalResponse:
     """Approve and apply a pending AI proposal as a new major itinerary version."""
-    itinerary, proposal = await service.approve_proposal(
+    itinerary, proposal, checkpoint_created = await service.approve_proposal_outcome(
         trip_id,
         guest_session_id,
         proposal_id,
         expected_version_number=payload.expected_version_number if payload else None,
+        conflict_resolutions=payload.conflict_resolutions if payload else None,
+        idempotency_key=payload.idempotency_key if payload else None,
     )
-    return ApproveProposalResponse(itinerary=itinerary, proposal=proposal)
+    return ApproveProposalResponse(
+        itinerary=itinerary,
+        proposal=proposal,
+        checkpoint_created=checkpoint_created,
+    )
 
 
 @router.post(
@@ -254,6 +274,29 @@ async def update_itinerary(
     return await service.update_itinerary(trip_id, guest_session_id, itinerary_id, payload)
 
 
+@router.post("/{itinerary_id}/save-checkpoint", response_model=SaveCheckpointResponse)
+async def save_itinerary_checkpoint(
+    trip_id: uuid.UUID,
+    itinerary_id: uuid.UUID,
+    payload: SaveCheckpointRequest,
+    guest_session_id: GuestSessionId,
+    service: ItineraryServiceDep,
+) -> SaveCheckpointResponse:
+    """Validate and save accumulated manual edits as one new Draft HEAD checkpoint."""
+    return await service.save_checkpoint(trip_id, guest_session_id, itinerary_id, payload)
+
+
+@router.get("/{itinerary_id}/export", response_model=ItineraryExportResponse)
+async def export_itinerary_version(
+    trip_id: uuid.UUID,
+    itinerary_id: uuid.UUID,
+    guest_session_id: GuestSessionId,
+    service: ItineraryServiceDep,
+) -> ItineraryExportResponse:
+    """Export an exact version-stamped itinerary snapshot."""
+    return await service.export_itinerary_version(trip_id, guest_session_id, itinerary_id)
+
+
 @router.post("/{itinerary_id}/checkpoint", response_model=ItineraryResponse)
 async def create_itinerary_checkpoint(
     trip_id: uuid.UUID,
@@ -269,6 +312,7 @@ async def create_itinerary_checkpoint(
         itinerary_id,
         summary=payload.summary if payload else None,
         expected_version_number=payload.expected_version_number if payload else None,
+        idempotency_key=payload.idempotency_key if payload else None,
     )
 
 
@@ -284,7 +328,7 @@ async def restore_itinerary_version(
     service: ItineraryServiceDep,
     payload: RestoreVersionRequest | None = None,
 ) -> ItineraryResponse:
-    """Restore a historical version by creating a new major active version snapshot."""
+    """Restore a historical version by creating a new Draft HEAD with current HEAD as parent."""
     return await service.restore_version(
         trip_id,
         guest_session_id,
@@ -292,6 +336,7 @@ async def restore_itinerary_version(
         expected_active_version_number=(
             payload.expected_active_version_number if payload else None
         ),
+        idempotency_key=payload.idempotency_key if payload else None,
     )
 
 

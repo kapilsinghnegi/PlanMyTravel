@@ -30,6 +30,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { formatResearchMoney } from '@/features/trip-creation/services/research-mapping';
 import type {
   ApiPreviewDiffItem,
+  ConflictResolutionDecision,
   ItineraryEditProposal,
   ProposalStatus,
 } from '@/features/trip-creation/types/itinerary';
@@ -41,7 +42,11 @@ export interface ItineraryProposalCardProps {
   isApplying?: boolean;
   isRejecting?: boolean;
   isRevising?: boolean;
-  onApprove: (proposalId: string) => void | Promise<void>;
+  onApprove: (
+    proposalId: string,
+    conflictResolutions?: Record<string, ConflictResolutionDecision>,
+    idempotencyKey?: string
+  ) => void | Promise<void>;
   onReject: (proposalId: string) => void | Promise<void>;
   onRevise: (proposalId: string, feedback: string) => void | Promise<void>;
   onOpenItinerary?: () => void;
@@ -93,8 +98,11 @@ function statusBadgeProps(
   label: string;
   variant: 'default' | 'secondary' | 'destructive' | 'outline';
 } {
-  if (status === 'expired' || (status === 'pending' && isStaleVersion)) {
-    return { label: 'Outdated — Revise Required', variant: 'destructive' };
+  if (
+    status === 'expired' ||
+    ((status === 'pending' || status === 'superseded') && isStaleVersion)
+  ) {
+    return { label: 'Outdated — Regenerate Required', variant: 'destructive' };
   }
   switch (status) {
     case 'approved':
@@ -102,7 +110,7 @@ function statusBadgeProps(
     case 'rejected':
       return { label: 'Rejected', variant: 'outline' };
     case 'superseded':
-      return { label: 'Superseded', variant: 'outline' };
+      return { label: 'Outdated', variant: 'outline' };
     case 'pending':
     default:
       return { label: 'Preview — Not Applied Yet', variant: 'default' };
@@ -233,15 +241,22 @@ export function ItineraryProposalCard({
 }: ItineraryProposalCardProps) {
   const [showReviseInput, setShowReviseInput] = useState(false);
   const [reviseText, setReviseText] = useState('');
+  const [conflictChoices, setConflictChoices] = useState<
+    Record<string, ConflictResolutionDecision>
+  >({});
 
   const isStaleVersion =
     proposal.status === 'expired' ||
+    proposal.status === 'superseded' ||
     (activeVersionNumber != null &&
       proposal.baseVersionNumber !== activeVersionNumber &&
       proposal.status === 'pending');
 
   const isPending = proposal.status === 'pending' && !isStaleVersion;
-  const canDecide = proposal.status === 'pending' || proposal.status === 'expired';
+  const canDecide =
+    proposal.status === 'pending' ||
+    proposal.status === 'expired' ||
+    proposal.status === 'superseded';
   const busy = isApplying || isRejecting || isRevising;
   const statusInfo = statusBadgeProps(proposal.status, isStaleVersion);
 
@@ -263,6 +278,17 @@ export function ItineraryProposalCard({
       : transitDelta > 0
         ? `+${transitDelta} min`
         : `${transitDelta} min`;
+
+  const resolvedChoices: Record<string, ConflictResolutionDecision> = {};
+  for (const conflict of proposal.manualConflicts) {
+    for (const fc of conflict.field_conflicts ?? []) {
+      resolvedChoices[fc.conflict_key] =
+        conflictChoices[fc.conflict_key] ?? fc.resolution ?? 'preserve_manual';
+    }
+  }
+  const preservedCount = Object.values(resolvedChoices).filter(
+    (v) => v === 'preserve_manual'
+  ).length;
 
   const handleSubmitRevision = async () => {
     const trimmed = reviseText.trim();
@@ -289,7 +315,7 @@ export function ItineraryProposalCard({
           </CardTitle>
           <div className="flex flex-wrap items-center gap-1.5">
             <Badge variant="outline" className="text-[11px]">
-              Based on v{proposal.baseVersionNumber}
+              Target: v{proposal.baseVersionNumber}
             </Badge>
             <Badge variant={statusInfo.variant} className="text-[11px]">
               {statusInfo.label}
@@ -314,11 +340,12 @@ export function ItineraryProposalCard({
         {isStaleVersion && (
           <Alert variant="destructive">
             <AlertTriangle className="size-4" />
-            <AlertTitle>Itinerary updated since preview was created</AlertTitle>
+            <AlertTitle>Outdated proposal — itinerary updated</AlertTitle>
             <AlertDescription>
-              This proposal targeted v{proposal.baseVersionNumber}, but your active
-              itinerary is now v{activeVersionNumber ?? 'newer'}. Ask AI to revise this
-              proposal against your latest plan before applying.
+              This proposal was generated against v{proposal.baseVersionNumber}, but the
+              current itinerary is now v{activeVersionNumber ?? 'newer'}. Outdated
+              proposals cannot be approved—regenerate a fresh preview against the latest
+              version instead.
             </AlertDescription>
           </Alert>
         )}
@@ -332,18 +359,106 @@ export function ItineraryProposalCard({
         {proposal.manualConflicts.length > 0 && (
           <Alert>
             <Lock className="size-4" />
-            <AlertTitle>Manual edits protected</AlertTitle>
-            <AlertDescription>
-              <ul className="mt-1 list-disc space-y-1 pl-4 text-xs">
-                {proposal.manualConflicts.map((conflict, idx) => (
-                  <li key={`${conflict.activity_id}-${idx}`}>
-                    <strong>
-                      Day {conflict.day_number} ({conflict.activity_title}):
-                    </strong>{' '}
-                    {conflict.message}
-                  </li>
-                ))}
-              </ul>
+            <AlertTitle className="flex flex-wrap items-center gap-2">
+              <span>Manual edit conflicts</span>
+              {preservedCount > 0 && (
+                <Badge variant="secondary" className="text-[10px]">
+                  Partial application ({preservedCount} manual edit
+                  {preservedCount === 1 ? '' : 's'} kept)
+                </Badge>
+              )}
+            </AlertTitle>
+            <AlertDescription className="flex flex-col gap-2.5 pt-1 text-xs">
+              <p>
+                Choose whether to keep your manual values (default) or allow AI
+                changes per field. Non-conflicting edits will still apply.
+              </p>
+              {proposal.manualConflicts.map((conflict, idx) => (
+                <div
+                  key={`${conflict.activity_id}-${idx}`}
+                  className="border-border bg-muted/30 flex flex-col gap-2 rounded-md border p-2.5"
+                >
+                  <div className="font-semibold">
+                    Day {conflict.day_number}: {conflict.activity_title}
+                  </div>
+                  {conflict.field_conflicts && conflict.field_conflicts.length > 0 ? (
+                    <div className="flex flex-col gap-2">
+                      {conflict.field_conflicts.map((fc) => {
+                        const decision =
+                          resolvedChoices[fc.conflict_key] ?? 'preserve_manual';
+                        return (
+                          <div
+                            key={fc.conflict_key}
+                            className="border-border bg-background flex flex-col gap-1.5 rounded border p-2"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-medium capitalize">
+                                Field: {fc.field.replace(/_/g, ' ')}
+                              </span>
+                              <div className="flex flex-wrap items-center gap-1">
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant={
+                                    decision === 'preserve_manual' ? 'default' : 'outline'
+                                  }
+                                  disabled={busy || !isPending}
+                                  onClick={() =>
+                                    setConflictChoices((prev) => ({
+                                      ...prev,
+                                      [fc.conflict_key]: 'preserve_manual',
+                                    }))
+                                  }
+                                  className="h-6 px-2 text-[11px]"
+                                >
+                                  Keep manual
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant={
+                                    decision === 'allow_ai' ? 'default' : 'outline'
+                                  }
+                                  disabled={busy || !isPending}
+                                  onClick={() =>
+                                    setConflictChoices((prev) => ({
+                                      ...prev,
+                                      [fc.conflict_key]: 'allow_ai',
+                                    }))
+                                  }
+                                  className="h-6 px-2 text-[11px]"
+                                >
+                                  Allow AI change
+                                </Button>
+                              </div>
+                            </div>
+                            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                              <div className="bg-muted/40 rounded px-2 py-1">
+                                <span className="text-muted-foreground block text-[10px]">
+                                  Your manual value
+                                </span>
+                                <span className="font-medium">
+                                  {fc.existing_value || '—'}
+                                </span>
+                              </div>
+                              <div className="bg-muted/40 rounded px-2 py-1">
+                                <span className="text-muted-foreground block text-[10px]">
+                                  AI proposed value
+                                </span>
+                                <span className="font-medium">
+                                  {fc.proposed_value || '—'}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p>{conflict.message}</p>
+                  )}
+                </div>
+              ))}
             </AlertDescription>
           </Alert>
         )}
@@ -352,9 +467,16 @@ export function ItineraryProposalCard({
           proposal.previewDiff.day_changes.length > 0 ||
           proposal.previewDiff.metadata_changes.length > 0) && (
           <div className="flex flex-col gap-2">
-            <span className="text-muted-foreground text-xs font-medium tracking-wide uppercase">
-              Diff preview
-            </span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-muted-foreground text-xs font-medium tracking-wide uppercase">
+                Diff preview
+              </span>
+              {proposal.previewDiff.has_metadata_only_changes && (
+                <Badge variant="outline" className="text-[10px]">
+                  Metadata-only difference (no new version on approve)
+                </Badge>
+              )}
+            </div>
 
             {proposal.previewDiff.metadata_changes.map((msg, idx) => (
               <div
@@ -494,7 +616,7 @@ export function ItineraryProposalCard({
                 disabled={busy || !reviseText.trim()}
                 onClick={() => void handleSubmitRevision()}
               >
-                {isRevising ? 'Revising...' : 'Generate Revised Preview'}
+                {isRevising ? 'Regenerating...' : 'Generate Revised Preview'}
               </Button>
             </div>
           </div>
@@ -509,7 +631,13 @@ export function ItineraryProposalCard({
                 type="button"
                 size="sm"
                 disabled={busy}
-                onClick={() => void onApprove(proposal.id)}
+                onClick={() =>
+                  void onApprove(
+                    proposal.id,
+                    resolvedChoices,
+                    `approve-${proposal.id}-v${proposal.baseVersionNumber}`
+                  )
+                }
                 className="gap-1.5"
               >
                 <Check className="size-3.5" />
@@ -521,11 +649,24 @@ export function ItineraryProposalCard({
               size="sm"
               variant="outline"
               disabled={busy}
-              onClick={() => setShowReviseInput((v) => !v)}
+              onClick={() => {
+                if (isStaleVersion) {
+                  void onRevise(
+                    proposal.id,
+                    'Regenerate this proposal cleanly against the latest itinerary version.'
+                  );
+                } else {
+                  setShowReviseInput((v) => !v);
+                }
+              }}
               className="gap-1.5"
             >
               <MessageSquarePlus className="size-3.5" />
-              {isRevising ? 'Revising...' : 'Ask AI to Revise'}
+              {isRevising
+                ? 'Regenerating...'
+                : isStaleVersion
+                  ? 'Regenerate against Latest Version'
+                  : 'Ask AI to Revise'}
             </Button>
             <Button
               type="button"

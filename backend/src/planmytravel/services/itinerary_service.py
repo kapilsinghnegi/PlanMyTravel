@@ -23,6 +23,7 @@ from planmytravel.core.exceptions import (
 )
 from planmytravel.db.base import utcnow
 from planmytravel.models.itinerary import (
+    CheckpointSourceType,
     EditOperationType,
     Itinerary,
     ItineraryActivity,
@@ -37,6 +38,8 @@ from planmytravel.models.trip import Trip
 from planmytravel.planning.editor import (
     apply_operations_to_snapshot,
     compare_snapshots,
+    compute_change_stats,
+    has_meaningful_content_change,
     parse_trip_constraints,
     snapshot_from_itinerary,
 )
@@ -60,12 +63,16 @@ from planmytravel.schemas.itinerary import (
     ItineraryDayDetailResponse,
     ItineraryDayResponse,
     ItineraryEditProposalResponse,
+    ItineraryExportResponse,
     ItineraryJobResponse,
     ItineraryResponse,
     ItineraryUpdateRequest,
     ItineraryVersionSummaryResponse,
     ManualEditConflictSchema,
     PreviewDiffSchema,
+    PublicationStatusResponse,
+    SaveCheckpointRequest,
+    SaveCheckpointResponse,
     TravelTimeImpactSchema,
     ValidationSummarySchema,
 )
@@ -127,7 +134,12 @@ class ItineraryService:
         ):
             raise VersionConflictError(
                 f"Itinerary has advanced to version {itinerary.version_number} "
-                f"(expected version {expected_version_number}). Reload and try again."
+                f"(expected version {expected_version_number}). Reload and try again.",
+                details={
+                    "expected_version": expected_version_number,
+                    "current_head_version": itinerary.version_number,
+                    "current_head_id": str(itinerary.id),
+                },
             )
         if not itinerary.is_active:
             raise InvalidStateTransitionError(
@@ -190,14 +202,22 @@ class ItineraryService:
             trip_id=itinerary.trip_id,
             version_number=itinerary.version_number,
             is_active=itinerary.is_active,
+            is_head=bool(itinerary.is_active),
+            is_currently_finalized=bool(
+                itinerary.is_active and itinerary.status == ItineraryStatus.FINALIZED
+            ),
+            was_ever_finalized=bool(itinerary.was_ever_finalized),
             status=itinerary.status,
             title=itinerary.title,
             description=itinerary.description,
             total_cost=itinerary.total_cost,
             currency=itinerary.currency,
             version_summary=itinerary.version_summary,
+            source_type=itinerary.source_type,
             source_version_id=itinerary.source_version_id,
             parent_version_number=itinerary.parent_version_number,
+            change_stats=dict(itinerary.change_stats or {}),
+            idempotency_key=itinerary.idempotency_key,
             finalized_at=itinerary.finalized_at,
             reopened_at=itinerary.reopened_at,
             days_count=len(days),
@@ -215,11 +235,18 @@ class ItineraryService:
             trip_id=itinerary.trip_id,
             version_number=itinerary.version_number,
             is_active=itinerary.is_active,
+            is_head=bool(itinerary.is_active),
+            is_currently_finalized=bool(
+                itinerary.is_active and itinerary.status == ItineraryStatus.FINALIZED
+            ),
+            was_ever_finalized=bool(itinerary.was_ever_finalized),
             status=itinerary.status,
             title=itinerary.title,
             version_summary=itinerary.version_summary,
+            source_type=itinerary.source_type,
             source_version_id=itinerary.source_version_id,
             parent_version_number=itinerary.parent_version_number,
+            change_stats=dict(itinerary.change_stats or {}),
             finalized_at=itinerary.finalized_at,
             reopened_at=itinerary.reopened_at,
             days_count=len(itinerary.days),
@@ -435,6 +462,111 @@ class ItineraryService:
             travel_time_impact=travel_impact,
         )
 
+    async def save_checkpoint(
+        self,
+        trip_id: uuid.UUID,
+        guest_session_id: uuid.UUID,
+        itinerary_id: uuid.UUID,
+        payload: SaveCheckpointRequest,
+    ) -> SaveCheckpointResponse:
+        """Apply accumulated working-copy edits and create an immutable draft HEAD checkpoint."""
+        trip = await self._ensure_trip_access(trip_id, guest_session_id, for_update=True)
+
+        if payload.idempotency_key:
+            existing = await self.itinerary_repo.get_by_idempotency_key(
+                trip_id, payload.idempotency_key
+            )
+            if existing is not None:
+                return SaveCheckpointResponse(
+                    itinerary=self._itinerary_to_response(existing),
+                    checkpoint_created=False,
+                    message=f"Already saved as checkpoint v{existing.version_number}.",
+                )
+
+        current = await self.itinerary_repo.get_by_id(
+            itinerary_id, trip_id=trip_id, for_update=True
+        )
+        if current is None:
+            raise ItineraryNotFoundError(f"Itinerary {itinerary_id} not found")
+        if not current.is_active:
+            active_head = await self.itinerary_repo.get_active_for_trip(trip_id, for_update=True)
+            raise VersionConflictError(
+                (
+                    f"Version v{current.version_number} is historical. "
+                    "Refresh to edit the current version."
+                ),
+                details={
+                    "expected_version": current.version_number,
+                    "current_head_version": active_head.version_number if active_head else None,
+                    "current_head_id": str(active_head.id) if active_head else None,
+                },
+            )
+        if payload.expected_version_number is not None and (
+            current.version_number != payload.expected_version_number
+        ):
+            raise VersionConflictError(
+                f"Active itinerary advanced to v{current.version_number} "
+                f"(expected v{payload.expected_version_number}).",
+                details={
+                    "expected_version": payload.expected_version_number,
+                    "current_head_version": current.version_number,
+                    "current_head_id": str(current.id),
+                },
+            )
+
+        snap = snapshot_from_itinerary(current)
+        if not payload.operations:
+            return SaveCheckpointResponse(
+                itinerary=self._itinerary_to_response(current),
+                checkpoint_created=False,
+                message="No meaningful changes detected; the current itinerary remains unchanged.",
+            )
+
+        research_data = await self._load_latest_research_data(trip.id)
+        constraints = parse_trip_constraints(trip.requirements or {}, research_data=research_data)
+        outcome = apply_operations_to_snapshot(
+            snap,
+            payload.operations,
+            respect_manual_edits=False,
+            constraints=constraints,
+            research_data=research_data,
+            strict_schedule=False,
+        )
+        if not has_meaningful_content_change(outcome.before, outcome.after):
+            return SaveCheckpointResponse(
+                itinerary=self._itinerary_to_response(current),
+                checkpoint_created=False,
+                message="No meaningful changes detected; the current itinerary remains unchanged.",
+            )
+
+        summary = (
+            payload.summary
+            or (f"Saved changes from v{current.version_number}: {outcome.summary_text}")[:500]
+        )
+        stats = compute_change_stats(outcome.preview_diff)
+        next_itinerary = await self.itinerary_repo.create_version_from_working(
+            trip_id=trip_id,
+            working=outcome.after,
+            status=ItineraryStatus.DRAFT,
+            version_summary=summary,
+            source_type=CheckpointSourceType.MANUAL_SAVE,
+            source_version_id=current.id,
+            parent_version_number=current.version_number,
+            change_stats=stats,
+            idempotency_key=payload.idempotency_key,
+        )
+        await self.proposal_repo.mark_stale_pending_expired(trip_id, next_itinerary.version_number)
+        await self.session.commit()
+        reloaded = await self.itinerary_repo.get_by_id(
+            next_itinerary.id, trip_id=trip_id, populate_existing=True
+        )
+        assert reloaded is not None
+        return SaveCheckpointResponse(
+            itinerary=self._itinerary_to_response(reloaded),
+            checkpoint_created=True,
+            message=f"Saved checkpoint v{reloaded.version_number}.",
+        )
+
     async def create_checkpoint(
         self,
         trip_id: uuid.UUID,
@@ -443,9 +575,15 @@ class ItineraryService:
         *,
         summary: str | None = None,
         expected_version_number: int | None = None,
+        idempotency_key: str | None = None,
     ) -> ItineraryResponse:
-        """Save the current active itinerary as a fresh immutable major version checkpoint."""
+        """Create an explicit immutable checkpoint if not a duplicate idempotent call."""
         await self._ensure_trip_access(trip_id, guest_session_id, for_update=True)
+        if idempotency_key:
+            existing = await self.itinerary_repo.get_by_idempotency_key(trip_id, idempotency_key)
+            if existing is not None:
+                return self._itinerary_to_response(existing)
+
         current = await self.itinerary_repo.get_by_id(
             itinerary_id, trip_id=trip_id, for_update=True
         )
@@ -458,9 +596,11 @@ class ItineraryService:
             trip_id=trip_id,
             working=snap,
             status=ItineraryStatus.DRAFT,
-            version_summary=summary or f"Saved manual checkpoint from v{current.version_number}",
+            version_summary=summary or f"Saved checkpoint from v{current.version_number}",
+            source_type=CheckpointSourceType.CHECKPOINT,
             source_version_id=current.id,
             parent_version_number=current.version_number,
+            idempotency_key=idempotency_key,
         )
         await self.proposal_repo.mark_stale_pending_expired(trip_id, next_itinerary.version_number)
         await self.session.commit()
@@ -477,9 +617,15 @@ class ItineraryService:
         source_itinerary_id: uuid.UUID,
         *,
         expected_active_version_number: int | None = None,
+        idempotency_key: str | None = None,
     ) -> ItineraryResponse:
-        """Restore a historical version by creating a new active major version snapshot."""
+        """Restore a historical snapshot as a new Draft HEAD with current HEAD as its parent."""
         await self._ensure_trip_access(trip_id, guest_session_id, for_update=True)
+        if idempotency_key:
+            existing = await self.itinerary_repo.get_by_idempotency_key(trip_id, idempotency_key)
+            if existing is not None:
+                return self._itinerary_to_response(existing)
+
         active = await self.itinerary_repo.get_active_for_trip(trip_id, for_update=True)
         if (
             expected_active_version_number is not None
@@ -488,7 +634,12 @@ class ItineraryService:
         ):
             raise VersionConflictError(
                 f"Active itinerary version changed to v{active.version_number} "
-                f"(expected v{expected_active_version_number})."
+                f"(expected v{expected_active_version_number}).",
+                details={
+                    "expected_version": expected_active_version_number,
+                    "current_head_version": active.version_number,
+                    "current_head_id": str(active.id),
+                },
             )
 
         source = await self.itinerary_repo.get_by_id(source_itinerary_id, trip_id=trip_id)
@@ -497,14 +648,24 @@ class ItineraryService:
                 f"Historical itinerary version {source_itinerary_id} not found"
             )
 
-        snap = snapshot_from_itinerary(source)
+        source_snap = snapshot_from_itinerary(source)
+        stats: dict[str, int] = {}
+        parent_num = source.version_number
+        if active is not None:
+            parent_num = active.version_number
+            diff, _, _, _ = compare_snapshots(snapshot_from_itinerary(active), source_snap)
+            stats = compute_change_stats(diff)
+
         restored = await self.itinerary_repo.create_version_from_working(
             trip_id=trip_id,
-            working=snap,
+            working=source_snap,
             status=ItineraryStatus.DRAFT,
-            version_summary=f"Restored from v{source.version_number} ({source.title})",
+            version_summary=f"Restored v{source.version_number} content onto v{parent_num}",
+            source_type=CheckpointSourceType.RESTORATION,
             source_version_id=source.id,
-            parent_version_number=source.version_number,
+            parent_version_number=parent_num,
+            change_stats=stats,
+            idempotency_key=idempotency_key,
         )
         await self.proposal_repo.mark_stale_pending_expired(trip_id, restored.version_number)
         await self.session.commit()
@@ -522,8 +683,8 @@ class ItineraryService:
         *,
         expected_version_number: int | None = None,
     ) -> ItineraryResponse:
-        """Transition a Draft or Reopened active itinerary to Finalized."""
-        await self._ensure_trip_access(trip_id, guest_session_id, for_update=True)
+        """Atomically finalize active HEAD without creating a new content version."""
+        trip = await self._ensure_trip_access(trip_id, guest_session_id, for_update=True)
         itinerary = await self.itinerary_repo.get_by_id(
             itinerary_id, trip_id=trip_id, for_update=True
         )
@@ -532,24 +693,36 @@ class ItineraryService:
         if expected_version_number is not None and (
             itinerary.version_number != expected_version_number
         ):
+            active = await self.itinerary_repo.get_active_for_trip(trip_id, for_update=True)
             raise VersionConflictError(
-                f"Expected version v{expected_version_number}, found v{itinerary.version_number}."
+                f"Expected version v{expected_version_number}, found v{itinerary.version_number}.",
+                details={
+                    "expected_version": expected_version_number,
+                    "current_head_version": (
+                        active.version_number if active else itinerary.version_number
+                    ),
+                    "current_head_id": str(active.id if active else itinerary.id),
+                },
             )
         if not itinerary.is_active:
-            raise InvalidStateTransitionError("Only the active itinerary version can be finalized.")
+            raise InvalidStateTransitionError(
+                "Only the current itinerary version can be finalized."
+            )
+        if itinerary.status == ItineraryStatus.FINALIZED:
+            # Idempotent re-finalization returns the same HEAD without bumping version.
+            return self._itinerary_to_response(itinerary)
         if itinerary.status not in {ItineraryStatus.DRAFT, ItineraryStatus.REOPENED}:
             raise InvalidStateTransitionError(
                 f"Cannot finalize itinerary from status '{itinerary.status.value}'."
             )
 
-        itinerary.status = ItineraryStatus.FINALIZED
-        itinerary.finalized_at = utcnow()
+        reloaded = await self.itinerary_repo.mark_head_finalized(trip, itinerary)
         await self.session.commit()
-        reloaded = await self.itinerary_repo.get_by_id(
-            itinerary.id, trip_id=trip_id, populate_existing=True
+        final_reloaded = await self.itinerary_repo.get_by_id(
+            reloaded.id, trip_id=trip_id, populate_existing=True
         )
-        assert reloaded is not None
-        return self._itinerary_to_response(reloaded)
+        assert final_reloaded is not None
+        return self._itinerary_to_response(final_reloaded)
 
     async def reopen_itinerary(
         self,
@@ -559,8 +732,8 @@ class ItineraryService:
         *,
         expected_version_number: int | None = None,
     ) -> ItineraryResponse:
-        """Reopen a Finalized itinerary cleanly into an editable Reopened state."""
-        await self._ensure_trip_access(trip_id, guest_session_id, for_update=True)
+        """Reopen a Finalized HEAD cleanly into an editable Reopened Draft state."""
+        trip = await self._ensure_trip_access(trip_id, guest_session_id, for_update=True)
         itinerary = await self.itinerary_repo.get_by_id(
             itinerary_id, trip_id=trip_id, for_update=True
         )
@@ -570,24 +743,88 @@ class ItineraryService:
             itinerary.version_number != expected_version_number
         ):
             raise VersionConflictError(
-                f"Expected version v{expected_version_number}, found v{itinerary.version_number}."
+                f"Expected version v{expected_version_number}, found v{itinerary.version_number}.",
+                details={
+                    "expected_version": expected_version_number,
+                    "current_head_version": itinerary.version_number,
+                    "current_head_id": str(itinerary.id),
+                },
             )
         if not itinerary.is_active:
-            raise InvalidStateTransitionError("Only the active itinerary version can be reopened.")
+            raise InvalidStateTransitionError("Only the current itinerary version can be reopened.")
         if itinerary.status != ItineraryStatus.FINALIZED:
             raise InvalidStateTransitionError(
                 f"Cannot reopen itinerary in status '{itinerary.status.value}'. "
                 "Only finalized itineraries can be reopened."
             )
 
-        itinerary.status = ItineraryStatus.REOPENED
-        itinerary.reopened_at = utcnow()
+        reloaded = await self.itinerary_repo.mark_head_reopened(trip, itinerary)
         await self.session.commit()
-        reloaded = await self.itinerary_repo.get_by_id(
-            itinerary.id, trip_id=trip_id, populate_existing=True
+        final_reloaded = await self.itinerary_repo.get_by_id(
+            reloaded.id, trip_id=trip_id, populate_existing=True
         )
-        assert reloaded is not None
-        return self._itinerary_to_response(reloaded)
+        assert final_reloaded is not None
+        return self._itinerary_to_response(final_reloaded)
+
+    async def get_publication_status(
+        self,
+        trip_id: uuid.UUID,
+        guest_session_id: uuid.UUID,
+    ) -> PublicationStatusResponse:
+        """Report authoritative HEAD and official finalized/published state for a trip."""
+        trip = await self._ensure_trip_access(trip_id, guest_session_id)
+        head = await self.itinerary_repo.get_active_for_trip(trip_id)
+        official: Itinerary | None = None
+        if trip.finalized_itinerary_id:
+            official = await self.itinerary_repo.get_by_id(
+                trip.finalized_itinerary_id, trip_id=trip_id
+            )
+        elif trip.published_itinerary_id:
+            official = await self.itinerary_repo.get_by_id(
+                trip.published_itinerary_id, trip_id=trip_id
+            )
+
+        is_head_finalized = bool(head and head.status == ItineraryStatus.FINALIZED)
+        has_unpublished_changes = bool(
+            head is not None and official is not None and head.id != official.id
+        )
+        return PublicationStatusResponse(
+            trip_id=trip.id,
+            head_itinerary_id=head.id if head else None,
+            head_version_number=head.version_number if head else None,
+            head_status=head.status if head else None,
+            is_head_finalized=is_head_finalized,
+            official_itinerary_id=official.id if official else None,
+            official_version_number=official.version_number if official else None,
+            official_finalized_at=official.finalized_at if official else None,
+            has_unpublished_draft_changes=has_unpublished_changes,
+        )
+
+    async def export_itinerary_version(
+        self,
+        trip_id: uuid.UUID,
+        guest_session_id: uuid.UUID,
+        itinerary_id: uuid.UUID,
+    ) -> ItineraryExportResponse:
+        """Export an exact version-stamped itinerary snapshot."""
+        await self._ensure_trip_access(trip_id, guest_session_id)
+        itinerary = await self.itinerary_repo.get_by_id(itinerary_id, trip_id=trip_id)
+        if itinerary is None:
+            raise ItineraryNotFoundError(f"Itinerary {itinerary_id} not found")
+        resp = self._itinerary_to_response(itinerary)
+        return ItineraryExportResponse(
+            exported_at=utcnow(),
+            trip_id=itinerary.trip_id,
+            itinerary_id=itinerary.id,
+            version_number=itinerary.version_number,
+            source_type=itinerary.source_type,
+            is_head=resp.is_head,
+            is_currently_finalized=resp.is_currently_finalized,
+            was_ever_finalized=resp.was_ever_finalized,
+            parent_version_number=itinerary.parent_version_number,
+            version_summary=itinerary.version_summary,
+            itinerary=resp,
+        )
 
     # ------------------------------------------------------------------------
     # Manual Editing (Routes through Shared Domain Engine)
@@ -889,11 +1126,16 @@ class ItineraryService:
         ):
             raise VersionConflictError(
                 f"Itinerary changed to v{active.version_number} "
-                f"(expected v{expected_version_number})."
+                f"(expected v{expected_version_number}).",
+                details={
+                    "expected_version": expected_version_number,
+                    "current_head_version": active.version_number,
+                    "current_head_id": str(active.id),
+                },
             )
-        if active.status not in _EDITABLE_STATUSES:
+        if not active.is_active:
             raise InvalidStateTransitionError(
-                "This itinerary is finalized. Reopen it before asking the assistant to modify it."
+                "Only the current itinerary version can receive AI edit proposals."
             )
         if self.editor_agent is None:
             from planmytravel.core.exceptions import AIProviderNotConfiguredError
@@ -932,8 +1174,11 @@ class ItineraryService:
         operations: list[EditOperationSchema],
         research_data: dict[str, Any] | None = None,
     ) -> ItineraryEditProposalResponse:
-        """Validate operations against active snapshot and persist a Pending preview proposal."""
-        self._require_editable(active)
+        """Validate operations against active HEAD and persist a Pending preview proposal."""
+        if not active.is_active:
+            raise InvalidStateTransitionError(
+                f"Version {active.version_number} is historical and cannot receive proposals."
+            )
         if research_data is None:
             research_data = await self._load_latest_research_data(trip.id)
         constraints = parse_trip_constraints(trip.requirements or {}, research_data=research_data)
@@ -986,46 +1231,76 @@ class ItineraryService:
         proposal = await self.proposal_repo.get_latest_pending(trip_id)
         return self._proposal_to_response(proposal) if proposal else None
 
-    async def approve_proposal(
+    async def approve_proposal_outcome(
         self,
         trip_id: uuid.UUID,
         guest_session_id: uuid.UUID,
         proposal_id: uuid.UUID,
         *,
         expected_version_number: int | None = None,
-    ) -> tuple[ItineraryResponse, ItineraryEditProposalResponse]:
-        """Atomically approve a Pending AI proposal, creating a new major itinerary version."""
+        conflict_resolutions: dict[str, str] | None = None,
+        idempotency_key: str | None = None,
+    ) -> tuple[ItineraryResponse, ItineraryEditProposalResponse, bool]:
+        """Atomically approve a Pending AI proposal with idempotent retry and conflict support."""
         trip = await self._ensure_trip_access(trip_id, guest_session_id, for_update=True)
         proposal = await self.proposal_repo.get_by_id(proposal_id, trip_id, for_update=True)
         if proposal is None:
             raise ProposalNotFoundError(f"Proposal {proposal_id} not found")
 
-        if proposal.status == ProposalStatus.EXPIRED:
-            raise StaleProposalError(
-                f"This proposal was created for version v{proposal.base_version_number} "
-                "and has expired because a newer itinerary version is now active. "
-                "Ask AI to revise the proposal before applying."
-            )
-        if proposal.status != ProposalStatus.PENDING:
-            raise InvalidStateTransitionError(
-                f"Proposal has already been {proposal.status.value} and cannot be applied again."
+        # Idempotent replay if the same proposal was already approved previously.
+        if proposal.status == ProposalStatus.APPROVED:
+            if proposal.resulting_itinerary_id is not None:
+                resulting = await self.itinerary_repo.get_by_id(
+                    proposal.resulting_itinerary_id, trip_id=trip_id, populate_existing=True
+                )
+                if resulting is not None:
+                    return (
+                        self._itinerary_to_response(resulting),
+                        self._proposal_to_response(proposal),
+                        False,
+                    )
+            active_now = await self.itinerary_repo.get_active_for_trip(trip_id)
+            assert active_now is not None
+            return (
+                self._itinerary_to_response(active_now),
+                self._proposal_to_response(proposal),
+                False,
             )
 
         active = await self.itinerary_repo.get_active_for_trip(trip_id, for_update=True)
         if active is None:
             raise ItineraryNotFoundError("No active itinerary found for this trip.")
 
+        if proposal.status in {ProposalStatus.EXPIRED, ProposalStatus.SUPERSEDED}:
+            raise StaleProposalError(
+                f"This proposal was created for version v{proposal.base_version_number} "
+                f"and is now {proposal.status.value} "
+                f"(current version is v{active.version_number}). "
+                "Ask AI to regenerate against the latest version before applying.",
+                details={
+                    "proposal_base_version": proposal.base_version_number,
+                    "current_head_version": active.version_number,
+                    "current_head_id": str(active.id),
+                },
+            )
+        if proposal.status != ProposalStatus.PENDING:
+            raise InvalidStateTransitionError(
+                f"Proposal has already been {proposal.status.value} and cannot be applied."
+            )
+
         if expected_version_number is not None and active.version_number != expected_version_number:
             raise VersionConflictError(
                 f"Active itinerary changed to v{active.version_number} "
-                f"(expected v{expected_version_number})."
+                f"(expected v{expected_version_number}).",
+                details={
+                    "expected_version": expected_version_number,
+                    "current_head_version": active.version_number,
+                    "current_head_id": str(active.id),
+                },
             )
 
-        if active.status not in _EDITABLE_STATUSES:
-            raise InvalidStateTransitionError(
-                f"Active itinerary v{active.version_number} is {active.status.value}. "
-                "Reopen it before applying changes."
-            )
+        # Approving against a Draft, Reopened, or Finalized HEAD creates a new Draft HEAD
+        # without ever mutating the previous HEAD snapshot.
 
         # Stale proposal check: detect base itinerary / version mismatch before applying!
         if (
@@ -1037,8 +1312,13 @@ class ItineraryService:
             await self.session.commit()
             raise StaleProposalError(
                 f"This proposal was created for version v{proposal.base_version_number}, "
-                f"but the active itinerary is now v{active.version_number}. "
-                "Ask AI to revise the proposal against the latest itinerary before applying."
+                f"but the current version is now v{active.version_number}. "
+                "Ask AI to revise the proposal against the latest itinerary before applying.",
+                details={
+                    "proposal_base_version": proposal.base_version_number,
+                    "current_head_version": active.version_number,
+                    "current_head_id": str(active.id),
+                },
             )
 
         ops = [EditOperationSchema(**raw) for raw in (proposal.operations or [])]
@@ -1051,21 +1331,30 @@ class ItineraryService:
             constraints=constraints,
             research_data=research_data,
             strict_schedule=False,
+            conflict_resolutions=conflict_resolutions,
         )
 
-        next_status = (
-            ItineraryStatus.REOPENED
-            if active.status == ItineraryStatus.REOPENED
-            else ItineraryStatus.DRAFT
-        )
+        # No-op check: approving an effective no-op does not create an unnecessary version.
+        if not has_meaningful_content_change(outcome.before, outcome.after):
+            proposal.status = ProposalStatus.APPROVED
+            proposal.resulting_itinerary_id = active.id
+            proposal.decided_at = utcnow()
+            await self.session.commit()
+            await self.session.refresh(proposal)
+            return self._itinerary_to_response(active), self._proposal_to_response(proposal), False
+
+        next_status = ItineraryStatus.DRAFT
         summary = f"AI edit (from v{active.version_number}): {outcome.summary_text}"[:500]
         new_version = await self.itinerary_repo.create_version_from_working(
             trip_id=trip_id,
             working=outcome.after,
             status=next_status,
             version_summary=summary,
+            source_type=CheckpointSourceType.AI_APPROVAL,
             source_version_id=active.id,
             parent_version_number=active.version_number,
+            change_stats=compute_change_stats(outcome.preview_diff),
+            idempotency_key=idempotency_key,
         )
 
         proposal.status = ProposalStatus.APPROVED
@@ -1077,7 +1366,32 @@ class ItineraryService:
         )
         assert reloaded_ver is not None
         await self.session.refresh(proposal)
-        return self._itinerary_to_response(reloaded_ver), self._proposal_to_response(proposal)
+        return (
+            self._itinerary_to_response(reloaded_ver),
+            self._proposal_to_response(proposal),
+            True,
+        )
+
+    async def approve_proposal(
+        self,
+        trip_id: uuid.UUID,
+        guest_session_id: uuid.UUID,
+        proposal_id: uuid.UUID,
+        *,
+        expected_version_number: int | None = None,
+        conflict_resolutions: dict[str, str] | None = None,
+        idempotency_key: str | None = None,
+    ) -> tuple[ItineraryResponse, ItineraryEditProposalResponse]:
+        """Approve a proposal and return `(itinerary, proposal)` for compatibility."""
+        itinerary, proposal, _ = await self.approve_proposal_outcome(
+            trip_id,
+            guest_session_id,
+            proposal_id,
+            expected_version_number=expected_version_number,
+            conflict_resolutions=conflict_resolutions,
+            idempotency_key=idempotency_key,
+        )
+        return itinerary, proposal
 
     async def reject_proposal(
         self,

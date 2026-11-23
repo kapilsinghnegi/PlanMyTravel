@@ -44,6 +44,40 @@ const CONFIDENCE_LABELS: Record<DataConfidence, string> = {
   unknown: 'Unverified',
 };
 
+const PRICING_BASIS_LABELS: Record<string, string> = {
+  per_person: 'Per person',
+  per_room_per_night: 'Per room / night',
+  per_room_per_booking: 'Per room / booking',
+  per_person_per_night: 'Per person / night',
+  per_booking: 'Per booking',
+  per_group: 'Per group',
+  one_time: 'Fixed total',
+  fixed_total: 'Fixed total',
+  round_trip: 'Round trip / person',
+  daily: 'Per day',
+  unknown: 'Unverified',
+};
+
+export function formatPricingBasisLabel(basis?: string | null): string | null {
+  if (!basis) return null;
+  const key = basis.toLowerCase().trim();
+  return PRICING_BASIS_LABELS[key] ?? basis.replace(/_/g, ' ');
+}
+
+const PRICE_SOURCE_LABELS: Record<string, string> = {
+  verified: 'Verified',
+  research_estimate: 'Estimated',
+  user_entered: 'User entered',
+  unverified: 'Unverified',
+  missing: 'Missing',
+};
+
+export function formatPriceSourceLabel(source?: string | null): string | null {
+  if (!source) return null;
+  const key = source.toLowerCase().trim();
+  return PRICE_SOURCE_LABELS[key] ?? null;
+}
+
 export function googleImagesSearchUrl(
   name: string,
   destination?: string | null,
@@ -119,12 +153,20 @@ export function mapResearchJob(job: ApiResearchJob): ResearchJob {
     id: job.id,
     tripId: job.trip_id,
     status: job.status,
+    runType: job.run_type ?? 'full',
+    targetCategory: job.target_category ?? null,
+    completenessStatus: job.completeness_status,
     stages: job.stages?.map((s) => ({
       key: s.key,
       label: s.label,
       status: s.status,
       description: s.description,
     })),
+    startedAt: job.started_at ?? null,
+    completedAt: job.completed_at ?? null,
+    failureReason: job.failure_reason ?? null,
+    previousResultId: job.previous_result_id ?? null,
+    idempotencyKey: job.idempotency_key ?? null,
     createdAt: job.created_at,
     updatedAt: job.updated_at,
   };
@@ -343,6 +385,14 @@ export function apiResearchToResult(
         scope: item.scope ?? 'one_time',
         isMissing: item.is_missing ?? false,
         note: item.note,
+        pricingBasis: item.pricing_basis ?? null,
+        unitAmount: item.unit_amount ?? null,
+        nights: item.nights ?? null,
+        rooms: item.rooms ?? null,
+        travellers: item.travellers ?? null,
+        priceSource: item.price_source ?? null,
+        calculationLabel: item.calculation_label ?? null,
+        assumptionNote: item.assumption_note ?? null,
       })),
       notes: content.budget?.notes ?? [],
       statedBudget: content.budget?.stated_budget
@@ -373,12 +423,18 @@ export function apiResearchToResult(
     categoryStatuses: (content.category_statuses ?? []).map((c) => ({
       category: c.category,
       status: c.status,
+      completeness: c.completeness ?? null,
       message: c.message ?? null,
       optionCount: c.option_count ?? 0,
       lastResearchedAt: c.last_researched_at ?? null,
+      retryable: c.retryable ?? true,
+      outdated: c.outdated ?? false,
+      outdatedReason: c.outdated_reason ?? null,
+      lastError: c.last_error ?? null,
     })),
     bookingSelectionNote: content.booking_selection_note ?? null,
     synthesisStatus: content.synthesis_status ?? 'complete',
+    completenessStatus: content.completeness_status ?? 'complete',
     researchNotes: content.research_notes ?? [],
     lastResearchedAt: content.last_researched_at ?? null,
     schemaVersion: content.schema_version ?? '1.0',
@@ -390,6 +446,31 @@ export function mapResearchResponse(response: ApiResearchResponse): ResearchStat
   return {
     job: response.job ? mapResearchJob(response.job) : null,
     result: apiResearchToResult(response.result),
+    activeJobs: (response.active_jobs ?? []).map(mapResearchJob),
+    activeResultId: response.active_result_id ?? null,
+    previousResultId: response.previous_result_id ?? null,
+    outdatedCategories: response.outdated_categories ?? {},
+    attractionSelections: (response.attraction_selections ?? []).map((item) => ({
+      attractionId: item.attraction_id,
+      name: item.name,
+      category: item.category ?? null,
+      state: item.state,
+      matchedInResearch: item.matched_in_research,
+      isUnconfirmed: item.is_unconfirmed,
+      updatedAt: item.updated_at ?? null,
+    })),
+    operationOutcome: response.operation_outcome
+      ? {
+          status: response.operation_outcome.status,
+          runType: response.operation_outcome.run_type ?? null,
+          targetCategory: response.operation_outcome.target_category ?? null,
+          completenessStatus: response.operation_outcome.completeness_status ?? null,
+          preservedPreviousResult:
+            response.operation_outcome.preserved_previous_result,
+          reusedActiveJob: response.operation_outcome.reused_active_job,
+          message: response.operation_outcome.message ?? null,
+        }
+      : null,
   };
 }
 
@@ -411,8 +492,11 @@ export interface ResearchViewState {
 }
 
 export function researchViewState(research: ResearchState): ResearchViewState {
+  const anyActive =
+    isResearchActive(research.job?.status) ||
+    (research.activeJobs ?? []).some((j) => isResearchActive(j.status));
   return {
-    active: isResearchActive(research.job?.status),
+    active: anyActive,
     failed: research.job?.status === 'failed' && !research.result,
     hasResult: research.result !== null,
   };

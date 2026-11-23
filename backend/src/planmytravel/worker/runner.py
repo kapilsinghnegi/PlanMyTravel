@@ -40,7 +40,15 @@ logger = logging.getLogger(__name__)
 MAX_ERROR_LENGTH = 2000
 
 
-def _completion_message(content: ResearchContent) -> str:
+def _completion_message(
+    content: ResearchContent,
+    *,
+    run_type: str = "full",
+    target_category: str | None = None,
+) -> str:
+    if run_type == "category_retry" and target_category:
+        label = target_category.replace("_", " ")
+        return f"Updated {label} research for {content.destination}."
     if content.synthesis_status is SynthesisStatus.INCOMPLETE:
         return (
             f"I gathered sources for {content.destination}, but I couldn't put together the "
@@ -52,6 +60,21 @@ def _completion_message(content: ResearchContent) -> str:
         "I've added destination insights, attraction and local experience ideas, transport and "
         "stay guidance, practical information and a budget estimate to your trip."
     )
+
+
+def _user_safe_error(error: BaseException) -> str:
+    """Return a clean user-facing failure message without exposing internal tools or keys."""
+    if isinstance(error, TimeoutError):
+        return "Research timed out before finishing. Please try again."
+    if isinstance(error, LLMProviderFailure):
+        if error.is_rate_limit:
+            return "Research service is temporarily busy. Please retry in a moment."
+        return "Unable to synthesize research details right now. Please try again."
+    if isinstance(error, WebResearchFailure):
+        if error.is_rate_limit:
+            return "Search capacity is temporarily busy. Please try again shortly."
+        return "Unable to retrieve destination sources right now. Please try again."
+    return "Research could not be completed this time. Please try again."
 
 
 class LeaseLostError(Exception):
@@ -180,8 +203,21 @@ class ResearchWorker:
                 await asyncio.gather(work, return_exceptions=True)
 
     async def _execute(self, job: ResearchJob) -> ResearchContent:
-        requirements = await self._load_requirements(job.id)
+        requirements, active_content = await self._load_execution_context(job.id)
         try:
+            if getattr(job, "run_type", "full") == "category_retry" and getattr(
+                job, "target_category", None
+            ):
+                return await asyncio.wait_for(
+                    self.executor.run(
+                        job.id,
+                        requirements,
+                        run_type=job.run_type,
+                        target_category=job.target_category,
+                        active_content=active_content,
+                    ),
+                    timeout=self.settings.research_job_timeout_seconds,
+                )
             return await asyncio.wait_for(
                 self.executor.run(job.id, requirements),
                 timeout=self.settings.research_job_timeout_seconds,
@@ -190,6 +226,12 @@ class ResearchWorker:
             raise ResearchJobTimeoutError("Research timed out") from exc
 
     async def _load_requirements(self, job_id: uuid.UUID) -> TripRequirements:
+        requirements, _ = await self._load_execution_context(job_id)
+        return requirements
+
+    async def _load_execution_context(
+        self, job_id: uuid.UUID
+    ) -> tuple[TripRequirements, ResearchContent | None]:
         async with self.session_factory() as session:
             job = await session.get(ResearchJob, job_id)
             if job is None:
@@ -197,7 +239,16 @@ class ResearchWorker:
             trip = await session.get(Trip, job.trip_id)
             if trip is None:
                 raise LeaseLostError("Trip no longer exists")
-            return TripRequirements.model_validate(trip.requirements or {})
+            req_data = getattr(job, "requirements_snapshot", None) or trip.requirements or {}
+            requirements = TripRequirements.model_validate(req_data)
+            active_record = await ResearchResultRepository(session).get_active_for_trip(job.trip_id)
+            active_content: ResearchContent | None = None
+            if active_record is not None:
+                payload = {**active_record.result, "sources": active_record.sources}
+                payload.setdefault("schema_version", active_record.schema_version)
+                with suppress(ValidationError):
+                    active_content = ResearchContent.model_validate(payload)
+            return requirements, active_content
 
     async def _renew_lease_loop(self, job_id: uuid.UUID) -> None:
         interval = max(self.settings.research_lease_seconds / 3, 1.0)
@@ -238,9 +289,19 @@ class ResearchWorker:
                     result=payload,
                     sources=sources,
                     schema_version=content.schema_version,
+                    is_active=True,
+                    previous_result_id=getattr(job, "previous_result_id", None),
+                    requirements_snapshot=getattr(job, "requirements_snapshot", None) or {},
+                    completeness_status=content.completeness_status.value,
+                    expected_previous_id=getattr(job, "previous_result_id", None),
+                    min_job_created_at=job.created_at,
                 )
             await jobs.mark_completed(job=job)
-            message = _completion_message(content)
+            message = _completion_message(
+                content,
+                run_type=getattr(job, "run_type", "full"),
+                target_category=getattr(job, "target_category", None),
+            )
             await self._add_message(
                 session,
                 trip_id=job.trip_id,
@@ -298,9 +359,22 @@ class ResearchWorker:
                                     result=payload,
                                     sources=result_sources,
                                     schema_version=content.schema_version,
+                                    is_active=True,
+                                    previous_result_id=getattr(job, "previous_result_id", None),
+                                    requirements_snapshot=getattr(
+                                        job, "requirements_snapshot", None
+                                    )
+                                    or {},
+                                    completeness_status=content.completeness_status.value,
+                                    expected_previous_id=getattr(job, "previous_result_id", None),
+                                    min_job_created_at=job.created_at,
                                 )
                             await jobs.mark_completed(job=job)
-                            message = _completion_message(content)
+                            message = _completion_message(
+                                content,
+                                run_type=getattr(job, "run_type", "full"),
+                                target_category=getattr(job, "target_category", None),
+                            )
                             await self._add_message(
                                 session,
                                 trip_id=job.trip_id,
@@ -316,14 +390,26 @@ class ResearchWorker:
                             fallback_exc,
                         )
 
-                await jobs.mark_failed(job=job, error=safe_error)
+                await jobs.mark_failed(
+                    job=job,
+                    error=safe_error,
+                    safe_error=_user_safe_error(error),
+                )
                 destination = await self._destination(session, job.trip_id)
+                active_prior = await ResearchResultRepository(session).get_active_for_trip(
+                    job.trip_id
+                )
+                prior_note = (
+                    " Your previous research results are still available."
+                    if active_prior is not None
+                    else ""
+                )
                 await self._add_message(
                     session,
                     trip_id=job.trip_id,
                     content=(
-                        f"I wasn't able to finish researching {destination} this time. "
-                        "Your trip details are saved, so you can try starting the research again."
+                        f"I wasn't able to finish researching {destination} this time.{prior_note} "
+                        "You can try starting the research again."
                     ),
                 )
                 logger.warning("Research job %s exhausted its attempts", job_id)

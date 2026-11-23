@@ -8,7 +8,7 @@ export function Footer() {
     <footer className="border-border border-t">
       <div className="container-shell flex flex-col gap-6 py-10 sm:flex-row sm:items-center sm:justify-between">
         <Link href="/" className="flex items-center gap-2.5">
-          <span className="bg-primary flex size-8 items-center justify-center rounded-lg text-white">
+          <span className="bg-accent flex size-8 items-center justify-center rounded-lg text-white">
             <Compass size={18} />
           </span>
           <span className="font-bold">

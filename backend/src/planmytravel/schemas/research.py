@@ -3,6 +3,7 @@ from __future__ import annotations
 import enum
 import uuid
 from datetime import datetime
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -42,8 +43,12 @@ class DataConfidence(enum.StrEnum):
 class PriceScope(enum.StrEnum):
     PER_PERSON = "per_person"
     PER_ROOM_PER_NIGHT = "per_room_per_night"
+    PER_ROOM_PER_BOOKING = "per_room_per_booking"
+    PER_PERSON_PER_NIGHT = "per_person_per_night"
+    PER_BOOKING = "per_booking"
     PER_GROUP = "per_group"
     ONE_TIME = "one_time"
+    FIXED_TOTAL = "fixed_total"
     ROUND_TRIP = "round_trip"
     DAILY = "daily"
     UNKNOWN = "unknown"
@@ -74,14 +79,58 @@ class BookingCategoryState(enum.StrEnum):
     SKIPPED = "skipped"
 
 
+class ResearchRunType(enum.StrEnum):
+    FULL = "full"
+    CATEGORY_RETRY = "category_retry"
+
+
+class ResearchCompletenessStatus(enum.StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETE = "complete"
+    PARTIAL = "partial"
+    FAILED = "failed"
+    NOT_APPLICABLE = "not_applicable"
+
+
+class AttractionUserState(enum.StrEnum):
+    MUST_VISIT = "must_visit"
+    SELECTED = "selected"
+    EXCLUDED = "excluded"
+    RECOMMENDED = "recommended"
+
+
+RESEARCH_TOP_LEVEL_CATEGORIES: tuple[str, ...] = (
+    "insights",
+    "attractions",
+    "accommodation",
+    "transportation",
+    "practical_info",
+    "pricing",
+    "images",
+)
+
+RESEARCH_RETRYABLE_CATEGORIES: tuple[str, ...] = (
+    *RESEARCH_TOP_LEVEL_CATEGORIES,
+    "flights",
+    "trains",
+    "transfers",
+)
+
+
 class CategoryResearchStatus(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     category: str = Field(min_length=1, max_length=60)
     status: BookingCategoryState = BookingCategoryState.COMPLETED
+    completeness: ResearchCompletenessStatus | None = None
     message: str | None = Field(default=None, max_length=300)
     option_count: int = Field(default=0, ge=0)
     last_researched_at: datetime | None = None
+    retryable: bool = True
+    outdated: bool = False
+    outdated_reason: str | None = Field(default=None, max_length=200)
+    last_error: str | None = Field(default=None, max_length=300)
 
 
 class ExternalLinkSchema(BaseModel):
@@ -441,6 +490,14 @@ class BudgetBreakdownItem(BaseModel):
     scope: PriceScope = PriceScope.ONE_TIME
     is_missing: bool = False
     note: str | None = Field(default=None, max_length=300)
+    pricing_basis: str | None = Field(default=None, max_length=40)
+    unit_amount: float | None = Field(default=None, ge=0)
+    nights: int | None = Field(default=None, ge=1)
+    rooms: int | None = Field(default=None, ge=1)
+    travellers: int | None = Field(default=None, ge=1)
+    price_source: str | None = Field(default=None, max_length=40)
+    calculation_label: str | None = Field(default=None, max_length=240)
+    assumption_note: str | None = Field(default=None, max_length=240)
 
 
 class BudgetDraft(BaseModel):
@@ -509,9 +566,11 @@ class ResearchContent(ResearchBody):
     budget: BudgetEstimate
     sources: list[ResearchSource] = Field(default_factory=list)
     destination_image: ImageMetadataSchema | None = None
-    category_statuses: list[CategoryResearchStatus] = Field(default_factory=list, max_length=12)
+    category_statuses: list[CategoryResearchStatus] = Field(default_factory=list, max_length=16)
     booking_selection_note: str | None = Field(default=None, max_length=400)
     synthesis_status: SynthesisStatus = SynthesisStatus.COMPLETE
+    completeness_status: ResearchCompletenessStatus = ResearchCompletenessStatus.COMPLETE
+    category_snapshots: dict[str, dict[str, Any]] = Field(default_factory=dict)
     research_notes: list[str] = Field(default_factory=list, max_length=8)
     last_researched_at: datetime | None = None
     schema_version: str = RESEARCH_SCHEMA_VERSION
@@ -540,9 +599,41 @@ class ResearchJobResponse(BaseModel):
     id: uuid.UUID
     trip_id: uuid.UUID
     status: str
+    run_type: ResearchRunType = ResearchRunType.FULL
+    target_category: str | None = None
+    completeness_status: ResearchCompletenessStatus = ResearchCompletenessStatus.PENDING
     stages: list[ResearchStage] = Field(default_factory=list)
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    failure_reason: str | None = None
+    previous_result_id: uuid.UUID | None = None
+    idempotency_key: str | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class AttractionSelectionStatus(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    attraction_id: str = Field(min_length=1, max_length=120)
+    name: str = Field(min_length=1, max_length=200)
+    category: str | None = Field(default=None, max_length=80)
+    state: AttractionUserState
+    matched_in_research: bool = True
+    is_unconfirmed: bool = False
+    updated_at: datetime | None = None
+
+
+class ResearchOperationOutcome(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["completed", "partial", "failed", "running", "idle"]
+    run_type: ResearchRunType | None = None
+    target_category: str | None = None
+    completeness_status: ResearchCompletenessStatus | None = None
+    preserved_previous_result: bool = False
+    reused_active_job: bool = False
+    message: str | None = None
 
 
 class ResearchLatestResponse(BaseModel):
@@ -550,10 +641,37 @@ class ResearchLatestResponse(BaseModel):
 
     job: ResearchJobResponse | None = None
     result: ResearchContent | None = None
+    active_jobs: list[ResearchJobResponse] = Field(default_factory=list)
+    active_result_id: uuid.UUID | None = None
+    previous_result_id: uuid.UUID | None = None
+    outdated_categories: dict[str, str] = Field(default_factory=dict)
+    attraction_selections: list[AttractionSelectionStatus] = Field(default_factory=list)
+    operation_outcome: ResearchOperationOutcome | None = None
 
 
 class ResearchDetailResponse(ResearchLatestResponse):
     pass
+
+
+class StartResearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class CategoryRetryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class AttractionSelectionUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    attraction_id: str = Field(min_length=1, max_length=120)
+    name: str = Field(min_length=1, max_length=200)
+    category: str | None = Field(default=None, max_length=80)
+    state: AttractionUserState
 
 
 class BookingSelectionRequest(BaseModel):

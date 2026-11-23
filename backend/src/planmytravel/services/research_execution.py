@@ -21,9 +21,27 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from planmytravel.ai.llm.base import LLMProvider
 from planmytravel.ai.llm.errors import LLMErrorCategory, LLMProviderFailure
+from planmytravel.ai.research.attraction_recovery import (
+    build_category_queries_for_target,
+    recover_attractions_from_evidence,
+)
+from planmytravel.ai.research.booking.orchestrator import BookingResearchOrchestrator
 from planmytravel.ai.research.brief import build_brief
-from planmytravel.ai.research.engine import assemble_research, build_incomplete_research
+from planmytravel.ai.research.engine import (
+    assemble_research,
+    build_incomplete_research,
+    compute_category_statuses,
+    compute_overall_completeness,
+    merge_sources,
+    recompute_pricing_only,
+)
 from planmytravel.ai.research.evidence import classify_evidence
+from planmytravel.ai.research.normalization import (
+    normalize_attractions,
+    normalize_day_trips,
+    normalize_experiences,
+    normalize_restaurants,
+)
 from planmytravel.ai.research.queries import ResearchQuery, build_queries
 from planmytravel.ai.research.sources import normalize_url, sources_from_evidence
 from planmytravel.ai.research.synthesis import ResearchSynthesizer
@@ -32,9 +50,14 @@ from planmytravel.ai.research.web.provider import WebResearchProvider
 from planmytravel.ai.research.web.types import WebResearchFailure, WebSearchResponse
 from planmytravel.core.config import Settings
 from planmytravel.core.exceptions import AIProviderNotConfiguredError, ResearchUnavailableError
+from planmytravel.planning.images import ImageEnricher
+from planmytravel.planning.zones import normalize_place_identity
 from planmytravel.repositories.research import ResearchEvidenceRepository
 from planmytravel.schemas.requirements import TripRequirements
-from planmytravel.schemas.research import ResearchContent
+from planmytravel.schemas.research import (
+    ResearchContent,
+)
+from planmytravel.services.research_freshness import extract_category_snapshot
 from planmytravel.services.usage import UsageRecorder
 
 logger = logging.getLogger(__name__)
@@ -68,7 +91,23 @@ class ResearchExecutor:
         self.usage = usage
         self.synthesizer = ResearchSynthesizer(llm, settings)
 
-    async def run(self, job_id: uuid.UUID, requirements: TripRequirements) -> ResearchContent:
+    async def run(
+        self,
+        job_id: uuid.UUID,
+        requirements: TripRequirements,
+        *,
+        run_type: str = "full",
+        target_category: str | None = None,
+        active_content: ResearchContent | None = None,
+    ) -> ResearchContent:
+        if run_type == "category_retry" and target_category and active_content is not None:
+            return await self.run_category_retry(
+                job_id=job_id,
+                requirements=requirements,
+                target_category=target_category,
+                active_content=active_content,
+            )
+
         brief = build_brief(requirements)
         queries = _dedupe_queries(build_queries(brief, self.settings, requirements=requirements))
 
@@ -145,6 +184,68 @@ class ResearchExecutor:
                 completion=completion,
             )
 
+        # Focused attraction recovery: if the broad synthesis returned 0 attractions
+        # while retrieved sources exist, run a secondary attraction extraction pass
+        # strictly grounded in retrieved evidence (never fabricated).
+        if not draft.attractions and evidence:
+            try:
+                att_evidence_count = sum(
+                    1 for item in evidence if getattr(item, "section", None) == "attractions"
+                )
+                if att_evidence_count < 2:
+                    extra = [
+                        ResearchQuery(
+                            section=sec,
+                            query=q,
+                            max_results=self.settings.research_max_results_per_query,
+                            search_depth=self.settings.tavily_search_depth,
+                        )
+                        for sec, q in build_category_queries_for_target(
+                            target_category="attractions",
+                            brief=brief,
+                            max_queries=2,
+                        )
+                    ]
+                    extra_pending = [q for q in _dedupe_queries(extra) if q.query not in completed]
+                    if extra_pending:
+                        await self._collect(job_id, extra_pending)
+                        evidence = await self._load_evidence(job_id)
+                        sources = sources_from_evidence(
+                            evidence,
+                            max_sources=self.settings.research_max_sources,
+                            default_retrieved_at=datetime.now(UTC),
+                        )
+
+                recovered, rec_completion = await recover_attractions_from_evidence(
+                    provider=self.llm,
+                    brief=brief,
+                    sources=sources,
+                    evidence_items=evidence,
+                    reasoning_effort=self.settings.research_reasoning_effort,
+                )
+                if self.usage is not None and rec_completion.data:
+                    await self.usage.record_completion(
+                        job_id=job_id,
+                        operation="research_attraction_recovery",
+                        completion=rec_completion,
+                    )
+                if recovered.attractions:
+                    draft = draft.model_copy(
+                        update={
+                            "attractions": recovered.attractions,
+                            "local_experiences": draft.local_experiences
+                            or recovered.local_experiences,
+                            "day_trips": draft.day_trips or recovered.day_trips,
+                            "restaurants": draft.restaurants or recovered.restaurants,
+                        }
+                    )
+            except Exception as rec_exc:
+                logger.warning(
+                    "Attraction recovery fallback failed safely for job %s: %s",
+                    job_id,
+                    rec_exc,
+                )
+
         evidence_dicts = [
             {
                 "url": str(getattr(item, "url", "") or ""),
@@ -160,6 +261,315 @@ class ResearchExecutor:
             evidence=evidence_dicts,
         )
         return await enrich_research_images(assembled)
+
+    async def run_category_retry(
+        self,
+        *,
+        job_id: uuid.UUID,
+        requirements: TripRequirements,
+        target_category: str,
+        active_content: ResearchContent,
+    ) -> ResearchContent:
+        """Refresh a single research category without discarding unrelated sections."""
+        now = datetime.now(UTC)
+        brief = build_brief(requirements)
+
+        if target_category == "images":
+            enriched = await enrich_research_images(active_content)
+            snapshots = dict(enriched.category_snapshots or {})
+            snapshots["images"] = extract_category_snapshot(requirements, "images")
+            temp = enriched.model_copy(
+                update={"last_researched_at": now, "category_snapshots": snapshots}
+            )
+            statuses = compute_category_statuses(temp, now=now)
+            return temp.model_copy(
+                update={
+                    "category_statuses": statuses,
+                    "completeness_status": compute_overall_completeness(
+                        statuses, synthesis_status=temp.synthesis_status
+                    ),
+                }
+            )
+
+        if target_category == "pricing":
+            return recompute_pricing_only(active_content, requirements, now=now)
+
+        # Build category-specific search queries
+        raw_queries: list[ResearchQuery] = []
+        if target_category in {"accommodation", "flights", "trains", "transfers", "transportation"}:
+            cat_entries = BookingResearchOrchestrator.build_category_queries(
+                brief, requirements, self.settings
+            )
+            allowed_sections = (
+                {"accommodation"}
+                if target_category == "accommodation"
+                else (
+                    {target_category}
+                    if target_category in {"flights", "trains", "transfers"}
+                    else {"flights", "trains", "transfers", "transportation"}
+                )
+            )
+            for sec, q_str in cat_entries:
+                if sec in allowed_sections:
+                    raw_queries.append(
+                        ResearchQuery(
+                            section=sec,
+                            query=q_str,
+                            max_results=self.settings.research_max_results_per_query,
+                            search_depth=self.settings.tavily_search_depth,
+                        )
+                    )
+            for q in build_queries(brief, self.settings, requirements=requirements):
+                if q.section in allowed_sections:
+                    raw_queries.append(q)
+        else:
+            for sec, q_str in build_category_queries_for_target(
+                target_category=target_category,
+                brief=brief,
+                max_queries=3,
+            ):
+                raw_queries.append(
+                    ResearchQuery(
+                        section=sec,
+                        query=q_str,
+                        max_results=self.settings.research_max_results_per_query,
+                        search_depth=self.settings.tavily_search_depth,
+                    )
+                )
+
+        deduped = _dedupe_queries(raw_queries)
+        existing = await self._load_evidence(job_id)
+        completed = {str(getattr(item, "query", "") or "") for item in existing}
+        pending = [query for query in deduped if query.query not in completed]
+        failures = await self._collect(job_id, pending)
+        evidence = await self._load_evidence(job_id)
+        if not evidence:
+            if failures:
+                raise failures[0]
+            raise ResearchUnavailableError(
+                f"Could not gather sources to refresh {target_category.replace('_', ' ')}"
+            )
+
+        new_sources = sources_from_evidence(
+            evidence,
+            max_sources=self.settings.research_max_sources,
+            default_retrieved_at=now,
+        )
+        merged_sources, id_map = merge_sources(
+            active_content.sources, new_sources, max_sources=self.settings.research_max_sources
+        )
+        source_map = {src.id: src for src in merged_sources}
+        evidence_dicts = [
+            {
+                "url": str(getattr(item, "url", "") or ""),
+                "title": str(getattr(item, "title", "") or ""),
+            }
+            for item in evidence
+        ]
+
+        if target_category == "attractions":
+            recovered, rec_completion = await recover_attractions_from_evidence(
+                provider=self.llm,
+                brief=brief,
+                sources=new_sources,
+                evidence_items=evidence,
+                reasoning_effort=self.settings.research_reasoning_effort,
+            )
+            if self.usage is not None and rec_completion.data:
+                await self.usage.record_completion(
+                    job_id=job_id,
+                    operation="research_category_attractions",
+                    completion=rec_completion,
+                )
+            remap_attractions = [
+                a.model_copy(update={"source_ids": [id_map.get(sid, sid) for sid in a.source_ids]})
+                for a in recovered.attractions
+            ]
+            remap_exps = [
+                e.model_copy(update={"source_ids": [id_map.get(sid, sid) for sid in e.source_ids]})
+                for e in recovered.local_experiences
+            ]
+            remap_trips = [
+                d.model_copy(update={"source_ids": [id_map.get(sid, sid) for sid in d.source_ids]})
+                for d in recovered.day_trips
+            ]
+            remap_rests = [
+                r.model_copy(update={"source_ids": [id_map.get(sid, sid) for sid in r.source_ids]})
+                for r in recovered.restaurants
+            ]
+            enricher = ImageEnricher(allow_category_fallback=False)
+            destination = requirements.destination or active_content.destination
+            currency = active_content.budget.currency or (
+                requirements.budget.currency if requirements.budget else None
+            )
+            prev_att_images = {
+                normalize_place_identity(a.name): a.image
+                for a in active_content.attractions
+                if a.image is not None and a.image.image_url
+            }
+            norm_att = normalize_attractions(
+                remap_attractions,
+                destination=destination,
+                source_map=source_map,
+                evidence=evidence_dicts,
+                default_currency=currency,
+                now=now,
+                enricher=enricher,
+            )
+            norm_att = [
+                a.model_copy(update={"image": prev_att_images[normalize_place_identity(a.name)]})
+                if (
+                    normalize_place_identity(a.name) in prev_att_images
+                    and (a.image is None or not a.image.image_url)
+                )
+                else a
+                for a in norm_att
+            ]
+            att_identities = {normalize_place_identity(a.name) for a in norm_att}
+            norm_exp = normalize_experiences(
+                remap_exps,
+                destination=destination,
+                existing_identities=att_identities,
+                source_map=source_map,
+                evidence=evidence_dicts,
+                default_currency=currency,
+                now=now,
+                enricher=enricher,
+            )
+            norm_trips = normalize_day_trips(
+                remap_trips,
+                destination=destination,
+                source_map=source_map,
+                evidence=evidence_dicts,
+                now=now,
+                enricher=enricher,
+            )
+            norm_rest = normalize_restaurants(
+                remap_rests,
+                destination=destination,
+                source_map=source_map,
+                evidence=evidence_dicts,
+                now=now,
+                enricher=enricher,
+            )
+            snapshots = dict(active_content.category_snapshots or {})
+            snapshots["attractions"] = extract_category_snapshot(requirements, "attractions")
+            merged_content = active_content.model_copy(
+                update={
+                    "attractions": norm_att,
+                    "local_experiences": norm_exp or active_content.local_experiences,
+                    "day_trips": norm_trips or active_content.day_trips,
+                    "restaurants": norm_rest or active_content.restaurants,
+                    "sources": merged_sources,
+                    "last_researched_at": now,
+                    "category_snapshots": snapshots,
+                }
+            )
+            enriched = await enrich_research_images(merged_content)
+            statuses = compute_category_statuses(enriched, now=now)
+            return enriched.model_copy(
+                update={
+                    "category_statuses": statuses,
+                    "completeness_status": compute_overall_completeness(
+                        statuses, synthesis_status=enriched.synthesis_status
+                    ),
+                }
+            )
+
+        # General category retry via synthesizer for remaining section-scoped categories
+        draft, completion = await self.synthesizer.synthesize(
+            brief=brief,
+            evidence=evidence,
+            sources=new_sources,
+        )
+        if self.usage is not None:
+            await self.usage.record_completion(
+                job_id=job_id,
+                operation=f"research_category_{target_category}",
+                completion=completion,
+            )
+        re_assembled = assemble_research(
+            draft,
+            new_sources,
+            requirements,
+            cost_evidence=True,
+            evidence=evidence_dicts,
+        )
+        updates: dict[str, object] = {
+            "sources": merged_sources,
+            "last_researched_at": now,
+        }
+        snapshots = dict(active_content.category_snapshots or {})
+        selected_hotel_ids = {
+            h.id for h in active_content.accommodation.hotels if h.is_selected and h.id
+        }
+        selected_route_ids = {
+            r.id for r in active_content.transportation.routes if r.is_selected and r.id
+        }
+
+        if target_category == "insights":
+            updates["overview"] = re_assembled.overview
+            updates["highlights"] = re_assembled.highlights
+            updates["insights"] = re_assembled.insights
+            snapshots["insights"] = extract_category_snapshot(requirements, "insights")
+        elif target_category == "practical_info":
+            updates["practical_info"] = re_assembled.practical_info
+            snapshots["practical_info"] = extract_category_snapshot(requirements, "practical_info")
+        elif target_category == "accommodation":
+            prev_hotel_images = {
+                normalize_place_identity(h.name): h.image
+                for h in active_content.accommodation.hotels
+                if h.image is not None and h.image.image_url
+            }
+            hotels = [
+                h.model_copy(
+                    update={
+                        "is_selected": (h.id in selected_hotel_ids) or h.is_selected,
+                        "image": (
+                            prev_hotel_images[normalize_place_identity(h.name)]
+                            if normalize_place_identity(h.name) in prev_hotel_images
+                            and (h.image is None or not h.image.image_url)
+                            else h.image
+                        ),
+                    }
+                )
+                for h in re_assembled.accommodation.hotels
+            ]
+            updates["accommodation"] = re_assembled.accommodation.model_copy(
+                update={"hotels": hotels}
+            )
+            snapshots["accommodation"] = extract_category_snapshot(requirements, "accommodation")
+        elif target_category in {"transportation", "flights", "trains", "transfers"}:
+            routes = [
+                r.model_copy(update={"is_selected": (r.id in selected_route_ids) or r.is_selected})
+                for r in re_assembled.transportation.routes
+            ]
+            updates["transportation"] = re_assembled.transportation.model_copy(
+                update={"routes": routes}
+            )
+            for key in ("transportation", "flights", "trains", "transfers"):
+                snapshots[key] = extract_category_snapshot(requirements, key)
+
+        updates["category_snapshots"] = snapshots
+        merged_content = active_content.model_copy(update=updates)
+        if target_category in {
+            "accommodation",
+            "transportation",
+            "flights",
+            "trains",
+            "transfers",
+        }:
+            merged_content = recompute_pricing_only(merged_content, requirements, now=now)
+        enriched = await enrich_research_images(merged_content)
+        statuses = compute_category_statuses(enriched, now=now)
+        return enriched.model_copy(
+            update={
+                "category_statuses": statuses,
+                "completeness_status": compute_overall_completeness(
+                    statuses, synthesis_status=enriched.synthesis_status
+                ),
+            }
+        )
 
     async def _collect(
         self,

@@ -1,6 +1,12 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { Info, Menu, Moon, Sun } from 'lucide-react';
 import { useTheme } from 'next-themes';
 
@@ -36,7 +42,9 @@ import {
   getStoredTripId,
   getTrip,
   patchTripRequirements,
+  refreshResearch,
   rejectItineraryProposal,
+  retryResearchCategory,
   reviseItineraryProposal,
   selectResearchBookingOption,
   sendTripMessage,
@@ -45,10 +53,22 @@ import {
   storeGuestSessionId,
   storeTripId,
   TripApiError,
+  updateAttractionSelection,
   userFacingApiError,
 } from '@/features/trip-creation/services/trip-api';
+import type { AttractionUserState } from '@/features/trip-creation/types';
 import { mapItineraryProposalResponse } from '@/features/trip-creation/services/itinerary-mapping';
-import type { ItineraryEditProposal } from '@/features/trip-creation/types/itinerary';
+import {
+  notifyProposalApproved,
+  notifyProposalApproveFailed,
+  notifyResearchStarted,
+  notifyResearchStartFailed,
+  observeResearchState,
+} from '@/features/trip-creation/services/operation-notifications';
+import type {
+  ConflictResolutionDecision,
+  ItineraryEditProposal,
+} from '@/features/trip-creation/types/itinerary';
 import {
   emptyProfile,
   workspaceHref,
@@ -90,17 +110,33 @@ interface WorkspaceState {
   updatedAt: string | null;
 }
 
+const noopSubscribe = () => () => {};
+
 function ThemeToggle() {
-  const { theme, setTheme } = useTheme();
+  const { resolvedTheme, setTheme } = useTheme();
+  const mounted = useSyncExternalStore(
+    noopSubscribe,
+    () => true,
+    () => false
+  );
+
+  const isDark = resolvedTheme === 'dark';
 
   return (
     <button
       type="button"
       aria-label="Toggle theme"
-      onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+      onClick={() => setTheme(isDark ? 'light' : 'dark')}
       className="icon-button"
+      disabled={!mounted}
     >
-      {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+      {!mounted ? (
+        <span className="inline-block size-4.5" />
+      ) : isDark ? (
+        <Sun size={18} />
+      ) : (
+        <Moon size={18} />
+      )}
     </button>
   );
 }
@@ -215,6 +251,10 @@ export default function TripNewPage() {
   const applyResearch = useCallback((next: ResearchState) => {
     researchRef.current = next;
     setResearch(next);
+    const activeTripId = stateRef.current.tripId ?? next.job?.tripId ?? null;
+    if (activeTripId) {
+      observeResearchState(activeTripId, next);
+    }
   }, []);
 
   const beginResearch = useCallback(
@@ -225,12 +265,19 @@ export default function TripNewPage() {
       researchStartRef.current = true;
       setResearchError(null);
       try {
-        const job = await startResearch(tripId, guestSessionId);
+        const mappedJob = mapResearchJob(
+          await startResearch(tripId, guestSessionId)
+        );
+        notifyResearchStarted(mappedJob);
         applyResearch({
-          job: mapResearchJob(job),
+          ...researchRef.current,
+          job: mappedJob,
           result: researchRef.current.result,
         });
       } catch (error) {
+        notifyResearchStartFailed(error, {
+          isRefresh: Boolean(researchRef.current.result),
+        });
         setResearchError(failureMessage(error));
       } finally {
         researchStartRef.current = false;
@@ -245,18 +292,17 @@ export default function TripNewPage() {
       guestSessionId: string,
       tripStatus: ApiTripStatus
     ) => {
-      if (tripStatus !== 'ready_for_research') {
-        return;
-      }
       try {
         const latest = await getLatestResearch(tripId, guestSessionId);
         const mapped = mapResearchResponse(latest);
         applyResearch({
-          job: mapped.job,
+          ...mapped,
           result: mapped.result ?? researchRef.current.result,
         });
-        if (mapped.job) {
-          researchAutoStartRef.current = tripId;
+        if (mapped.job || tripStatus !== 'ready_for_research') {
+          if (mapped.job) {
+            researchAutoStartRef.current = tripId;
+          }
           return;
         }
         if (researchAutoStartRef.current === tripId) {
@@ -550,6 +596,11 @@ export default function TripNewPage() {
     [commit, syncResearch]
   );
 
+  const [retryingCategory, setRetryingCategory] = useState<string | null>(null);
+  const [updatingAttractionId, setUpdatingAttractionId] = useState<
+    string | null
+  >(null);
+
   const handleRetryResearch = useCallback(() => {
     const current = stateRef.current;
     if (!current.tripId || !current.guestSessionId) {
@@ -559,9 +610,101 @@ export default function TripNewPage() {
     void beginResearch(current.tripId, current.guestSessionId);
   }, [beginResearch]);
 
-  const [selectingOptionId, setSelectingOptionId] = useState<string | null>(null);
+  const handleRefreshResearch = useCallback(async () => {
+    const current = stateRef.current;
+    if (!current.tripId || !current.guestSessionId) {
+      return;
+    }
+    setResearchError(null);
+    try {
+      const mappedJob = mapResearchJob(
+        await refreshResearch(current.tripId, current.guestSessionId)
+      );
+      notifyResearchStarted(mappedJob);
+      applyResearch({
+        ...researchRef.current,
+        job: mappedJob,
+        result: researchRef.current.result,
+      });
+    } catch (error) {
+      notifyResearchStartFailed(error, { isRefresh: true });
+      setResearchError(failureMessage(error));
+    }
+  }, [applyResearch]);
+
+  const handleRetryCategory = useCallback(
+    async (category: string) => {
+      const current = stateRef.current;
+      if (!current.tripId || !current.guestSessionId) {
+        return;
+      }
+      setResearchError(null);
+      setRetryingCategory(category);
+      try {
+        const mappedJob = mapResearchJob(
+          await retryResearchCategory(
+            current.tripId,
+            current.guestSessionId,
+            category
+          )
+        );
+        notifyResearchStarted(mappedJob);
+        applyResearch({
+          ...researchRef.current,
+          job: mappedJob,
+          result: researchRef.current.result,
+        });
+      } catch (error) {
+        notifyResearchStartFailed(error, { category });
+        setResearchError(failureMessage(error));
+      } finally {
+        setRetryingCategory(null);
+      }
+    },
+    [applyResearch]
+  );
+
+  const handleUpdateAttractionSelection = useCallback(
+    async (payload: {
+      attraction_id: string;
+      name: string;
+      category?: string | null;
+      state: AttractionUserState;
+    }) => {
+      const current = stateRef.current;
+      if (!current.tripId || !current.guestSessionId) {
+        return;
+      }
+      setUpdatingAttractionId(payload.attraction_id);
+      try {
+        const updated = await updateAttractionSelection(
+          current.tripId,
+          current.guestSessionId,
+          payload
+        );
+        const mapped = mapResearchResponse(updated);
+        applyResearch({
+          ...mapped,
+          result: mapped.result ?? researchRef.current.result,
+        });
+      } catch (error) {
+        setResearchError(failureMessage(error));
+      } finally {
+        setUpdatingAttractionId(null);
+      }
+    },
+    [applyResearch]
+  );
+
+  const [selectingOptionId, setSelectingOptionId] = useState<string | null>(
+    null
+  );
   const handleApproveProposal = useCallback(
-    async (proposalId: string) => {
+    async (
+      proposalId: string,
+      conflictResolutions?: Record<string, ConflictResolutionDecision>,
+      idempotencyKey?: string
+    ) => {
       const current = stateRef.current;
       if (!current.tripId || !current.guestSessionId) return;
       setProposalBusy('approve');
@@ -570,23 +713,29 @@ export default function TripNewPage() {
           current.tripId,
           proposalId,
           current.guestSessionId,
-          current.activeProposal?.baseVersionNumber ?? null
+          current.activeProposal?.baseVersionNumber ?? null,
+          conflictResolutions,
+          idempotencyKey ?? `approve-${proposalId}`
         );
         const latest = stateRef.current;
+        const msgText =
+          res.checkpoint_created === false
+            ? 'Proposal approved with no net changes; the current itinerary stays unchanged.'
+            : `Applied approved itinerary changes as Draft v${res.itinerary.version_number}. Open Itinerary or Budget to review.`;
         commit({
           ...latest,
           activeProposal: null,
-          messages: [
-            ...latest.messages,
-            makeMessage(
-              'assistant',
-              `Applied the approved itinerary updates as v${res.itinerary.version_number}. Open the Itinerary or Budget tabs to review the updated schedule and costs.`
-            ),
-          ],
+          messages: [...latest.messages, makeMessage('assistant', msgText)],
           error: null,
         });
+        notifyProposalApproved(
+          proposalId,
+          res.itinerary.version_number,
+          res.checkpoint_created ?? true
+        );
         setItineraryVersionKey((k) => k + 1);
       } catch (err) {
+        notifyProposalApproveFailed(err);
         commit({
           ...stateRef.current,
           error: failureMessage(err),
@@ -693,7 +842,7 @@ export default function TripNewPage() {
         );
         const mapped = mapResearchResponse(updated);
         applyResearch({
-          job: mapped.job,
+          ...mapped,
           result: mapped.result ?? researchRef.current.result,
         });
       } catch (error) {
@@ -707,10 +856,17 @@ export default function TripNewPage() {
 
   const researchStatus = research.job?.status ?? null;
   const researchJobId = research.job?.id ?? null;
-  const researchOutdated = isResearchOutdated(
-    state.updatedAt,
-    research.job?.createdAt ?? null
+  const anyActiveResearchJob =
+    isResearchActive(researchStatus) ||
+    (research.activeJobs ?? []).some((j) => isResearchActive(j.status));
+  const hasCategoryFreshness = Boolean(
+    research.result?.categoryStatuses?.some((c) => c.category === 'insights')
   );
+  const backendOutdated =
+    Object.keys(research.outdatedCategories ?? {}).length > 0;
+  const researchOutdated = hasCategoryFreshness
+    ? backendOutdated
+    : isResearchOutdated(state.updatedAt, research.job?.createdAt ?? null);
   const tripId = state.tripId;
   const guestSessionId = state.guestSessionId;
 
@@ -718,7 +874,7 @@ export default function TripNewPage() {
     if (!tripId || !guestSessionId) {
       return;
     }
-    if (!isResearchActive(researchStatus)) {
+    if (!anyActiveResearchJob) {
       return;
     }
 
@@ -731,7 +887,7 @@ export default function TripNewPage() {
         }
         const mapped = mapResearchResponse(latest);
         applyResearch({
-          job: mapped.job,
+          ...mapped,
           result: mapped.result ?? researchRef.current.result,
         });
         if (
@@ -761,6 +917,7 @@ export default function TripNewPage() {
   }, [
     tripId,
     guestSessionId,
+    anyActiveResearchJob,
     researchStatus,
     researchJobId,
     applyResearch,
@@ -887,6 +1044,12 @@ export default function TripNewPage() {
               researchError={researchError}
               loading={!state.tripId && isSending}
               onRetryResearch={state.tripId ? handleRetryResearch : undefined}
+              onRefreshResearch={
+                state.tripId ? handleRefreshResearch : undefined
+              }
+              onRetryCategory={state.tripId ? handleRetryCategory : undefined}
+              retryingCategory={retryingCategory}
+              onExploreAttractions={() => selectView('attractions')}
               onSelectBookingOption={
                 state.tripId ? handleSelectBookingOption : undefined
               }
@@ -898,6 +1061,13 @@ export default function TripNewPage() {
               research={research}
               loading={!state.tripId && isSending}
               onRetryResearch={state.tripId ? handleRetryResearch : undefined}
+              onRetryCategory={state.tripId ? handleRetryCategory : undefined}
+              retryingCategory={retryingCategory}
+              onUpdateAttractionSelection={
+                state.tripId ? handleUpdateAttractionSelection : undefined
+              }
+              updatingAttractionId={updatingAttractionId}
+              onGoToResearch={() => selectView('research')}
               onGoToChat={() => selectView('overview')}
             />
           ) : view === 'budget' ? (

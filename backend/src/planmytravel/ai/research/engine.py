@@ -15,24 +15,28 @@ from planmytravel.ai.research.visual import image_metadata_from_enriched
 from planmytravel.planning.booking import BookingLinkBuilder
 from planmytravel.planning.budget import (
     BudgetAggregationService,
-    BudgetLineItem,
-    CanonicalBudgetCategory,
-    classify_budget_category,
+    StayParameters,
     normalize_line_item_amount,
+    reconcile_macro_budget_items,
+    resolve_stay_parameters,
 )
+from planmytravel.planning.image_validation import validate_remote_image_url
 from planmytravel.planning.images import ImageEnricher
 from planmytravel.planning.zones import normalize_place_identity
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import (
     Accommodation,
+    BookingCategoryState,
     BudgetBreakdownItem,
     BudgetCompleteness,
     BudgetDraft,
     BudgetEstimate,
+    CategoryResearchStatus,
     HotelOption,
     ImageMetadataSchema,
     PracticalInfo,
     PriceScope,
+    ResearchCompletenessStatus,
     ResearchContent,
     ResearchDraft,
     ResearchSource,
@@ -40,6 +44,10 @@ from planmytravel.schemas.research import (
     SynthesisStatus,
     Transportation,
     TransportRouteOption,
+)
+from planmytravel.services.research_freshness import (
+    build_all_category_snapshots,
+    extract_category_snapshot,
 )
 
 logger = logging.getLogger(__name__)
@@ -228,7 +236,8 @@ def assemble_research(
         routes=normalized_routes,
     )
     payload["budget"] = assembled_budget
-    return ResearchContent(
+
+    provisional = ResearchContent(
         **payload,
         sources=sources,
         destination_image=destination_image,
@@ -237,6 +246,17 @@ def assemble_research(
         synthesis_status=synthesis_status,
         research_notes=[note for note in (research_notes or []) if note.strip()][:8],
         last_researched_at=now,
+    )
+    full_statuses = compute_category_statuses(provisional, now=now)
+    overall_completeness = compute_overall_completeness(
+        full_statuses, synthesis_status=synthesis_status
+    )
+    return provisional.model_copy(
+        update={
+            "category_statuses": full_statuses,
+            "completeness_status": overall_completeness,
+            "category_snapshots": build_all_category_snapshots(requirements),
+        }
     )
 
 
@@ -252,7 +272,8 @@ def build_incomplete_research(
         reason,
         "The sources below were retrieved successfully and remain available for reference.",
     ]
-    return ResearchContent(
+    now = datetime.now(UTC)
+    content = ResearchContent(
         destination=destination,
         overview=(
             f"We gathered source material for {destination}, but could not assemble the "
@@ -285,8 +306,18 @@ def build_incomplete_research(
             )
         ),
         synthesis_status=SynthesisStatus.INCOMPLETE,
+        completeness_status=ResearchCompletenessStatus.PARTIAL
+        if sources
+        else ResearchCompletenessStatus.FAILED,
         research_notes=notes[:8],
-        last_researched_at=datetime.now(UTC),
+        last_researched_at=now,
+    )
+    statuses = compute_category_statuses(content, now=now)
+    return content.model_copy(
+        update={
+            "category_statuses": statuses,
+            "category_snapshots": build_all_category_snapshots(requirements),
+        }
     )
 
 
@@ -347,109 +378,6 @@ def _apply_source_usage(draft: ResearchDraft, sources: list[ResearchSource]) -> 
             source.section = section_by_source[source.id]
 
 
-def _pick_single_option_cost(
-    *,
-    hotels: list[HotelOption],
-    routes: list[TransportRouteOption],
-    primary_currency: str | None,
-    days: int,
-    nights: int,
-    travellers: int,
-    rooms: int,
-) -> tuple[BudgetBreakdownItem | None, BudgetBreakdownItem | None, list[str]]:
-    """Resolve at most one hotel and one route for budget aggregation (no double counting)."""
-    notes: list[str] = []
-    hotel_item: BudgetBreakdownItem | None = None
-    priced_hotels = [
-        h
-        for h in hotels
-        if h.price_per_night is not None
-        and h.price_scope != PriceScope.UNKNOWN
-        and (
-            not primary_currency or not h.currency or h.currency.upper() == primary_currency.upper()
-        )
-    ]
-    if priced_hotels:
-        selected_hotel = next((h for h in priced_hotels if h.is_selected), None)
-        if selected_hotel is None:
-            budget_fit = [h for h in priced_hotels if h.matches_budget is True]
-            pool = budget_fit or priced_hotels
-            selected_hotel = min(pool, key=lambda h: h.price_per_night or float("inf"))
-            notes.append(
-                f"Accommodation estimate uses {selected_hotel.name} "
-                f"({nights} nights x {rooms} room(s)); alternative hotels excluded."
-            )
-        else:
-            notes.append(
-                f"Accommodation uses your selected stay: {selected_hotel.name} "
-                f"({nights} nights x {rooms} room(s))."
-            )
-        total_h = normalize_line_item_amount(
-            amount=selected_hotel.price_per_night,
-            scope=selected_hotel.price_scope.value,
-            days=days,
-            nights=nights,
-            travellers=travellers,
-            rooms=rooms,
-        )
-        if total_h is not None:
-            hotel_item = BudgetBreakdownItem(
-                category="Accommodation",
-                amount=selected_hotel.price_per_night,
-                currency=selected_hotel.currency or primary_currency,
-                scope=selected_hotel.price_scope,
-                is_missing=False,
-                note=f"{selected_hotel.name} (~{selected_hotel.price_per_night:.0f}/night)",
-            )
-
-    route_item: BudgetBreakdownItem | None = None
-    priced_routes = [
-        r
-        for r in routes
-        if r.price_amount is not None
-        and r.price_scope != PriceScope.UNKNOWN
-        and (
-            not primary_currency
-            or not r.price_currency
-            or r.price_currency.upper() == primary_currency.upper()
-        )
-    ]
-    if priced_routes:
-        selected_route = next((r for r in priced_routes if r.is_selected), None)
-        if selected_route is None:
-            selected_route = min(priced_routes, key=lambda r: r.price_amount or float("inf"))
-            notes.append(
-                f"Travel estimate uses baseline {selected_route.mode} option; "
-                "alternative routes excluded."
-            )
-        else:
-            notes.append(
-                f"Travel estimate uses your selected {selected_route.mode} option"
-                + (f" ({selected_route.operator})" if selected_route.operator else "")
-                + "."
-            )
-        total_r = normalize_line_item_amount(
-            amount=selected_route.price_amount,
-            scope=selected_route.price_scope.value,
-            days=days,
-            nights=nights,
-            travellers=travellers,
-            rooms=rooms,
-        )
-        if total_r is not None:
-            route_dep = selected_route.departure_location or ""
-            route_arr = selected_route.arrival_location or ""
-            route_item = BudgetBreakdownItem(
-                category="Flights & Rail",
-                amount=selected_route.price_amount,
-                currency=selected_route.price_currency or primary_currency,
-                scope=selected_route.price_scope,
-                is_missing=False,
-                note=f"{selected_route.mode}: {route_dep} -> {route_arr}".strip(),
-            )
-    return hotel_item, route_item, notes
-
-
 def _assemble_budget(
     draft: BudgetDraft,
     requirements: TripRequirements,
@@ -472,131 +400,74 @@ def _assemble_budget(
             ),
         )
 
-    days = max(1, requirements.duration_days or 3)
-    nights = max(1, days - 1) if days > 1 else 1
-    travellers = max(1, requirements.travellers or 1)
-    rooms = max(1, (travellers + 1) // 2)
+    stay = resolve_stay_parameters(
+        days=requirements.duration_days,
+        start_date=requirements.travel_dates.start_date if requirements.travel_dates else None,
+        end_date=requirements.travel_dates.end_date if requirements.travel_dates else None,
+        explicit_nights=requirements.duration_nights,
+        travellers=requirements.travellers,
+        explicit_rooms=requirements.rooms,
+    )
+    days = stay.days
+    travellers = stay.travellers
     primary_currency = draft.currency or (stated.currency if stated else None)
 
     notes: list[str] = []
-    notes.extend(_budget_consistency_notes(draft, travellers=requirements.travellers))
+    notes.extend(_budget_consistency_notes(draft, stay=stay))
 
-    chosen_hotel_item, chosen_route_item, selection_notes = _pick_single_option_cost(
-        hotels=list(hotels),
-        routes=list(routes),
-        primary_currency=primary_currency,
-        days=days,
-        nights=nights,
-        travellers=travellers,
-        rooms=rooms,
-    )
     has_explicit_hotel = any(h.is_selected for h in hotels)
     has_explicit_route = any(r.is_selected for r in routes)
 
-    # Normalize breakdown items via BudgetAggregationService
-    normalized_items: list[BudgetLineItem] = []
+    normalized_items, selection_notes, _ = reconcile_macro_budget_items(
+        stay=stay,
+        primary_currency=primary_currency,
+        raw_breakdown=[b.model_dump(mode="python") for b in draft.breakdown],
+        hotels=[h.model_dump(mode="python") for h in hotels],
+        routes=[r.model_dump(mode="python") for r in routes],
+        skip_activities=False,
+        allow_routes_without_origin=True,
+        departure_location=requirements.departure_location,
+    )
+
     reconciled_breakdown: list[BudgetBreakdownItem] = []
     breakdown_sum = 0.0
     same_currency_count = 0
-    seen_cats: set[CanonicalBudgetCategory] = set()
 
-    for item in draft.breakdown:
-        cat = classify_budget_category(item.category)
+    for item in normalized_items:
         if (
-            cat == CanonicalBudgetCategory.ACCOMMODATION
-            and chosen_hotel_item
-            and (has_explicit_hotel or item.amount is None or item.is_missing)
+            not item.is_missing
+            and item.total_amount is not None
+            and primary_currency
+            and item.currency.upper() == primary_currency.upper()
         ):
-            item = chosen_hotel_item
-            chosen_hotel_item = None
-        elif (
-            cat == CanonicalBudgetCategory.FLIGHTS
-            and chosen_route_item
-            and (has_explicit_route or item.amount is None or item.is_missing)
-        ):
-            item = chosen_route_item
-            chosen_route_item = None
-
-        seen_cats.add(cat)
-        item_curr = (item.currency or primary_currency or "USD").upper()
-        scope_val = item.scope.value if isinstance(item.scope, PriceScope) else str(item.scope)
-        norm_total = normalize_line_item_amount(
-            amount=item.amount,
-            scope=scope_val,
-            days=days,
-            nights=nights,
-            travellers=travellers,
-            rooms=rooms,
-        )
-        is_missing = item.is_missing or norm_total is None or scope_val == PriceScope.UNKNOWN.value
-
-        if norm_total is not None and primary_currency and item_curr == primary_currency.upper():
-            breakdown_sum += norm_total
+            breakdown_sum += item.total_amount
             same_currency_count += 1
 
-        normalized_items.append(
-            BudgetLineItem(
-                category=cat,
-                label=item.category,
-                unit_amount=item.amount,
-                total_amount=norm_total,
-                currency=item_curr,
-                scope=scope_val,
-                is_missing=is_missing,
-                note=item.note,
-            )
-        )
-        reconciled_breakdown.append(
-            item.model_copy(
-                update={
-                    "currency": item.currency or primary_currency,
-                    "is_missing": is_missing,
-                    "amount": round(norm_total, 2) if norm_total is not None else None,
-                }
-            )
-        )
+        try:
+            item_scope = PriceScope(item.scope)
+        except ValueError:
+            item_scope = PriceScope.UNKNOWN if item.is_missing else PriceScope.FIXED_TOTAL
 
-    for extra_cat, extra_item in (
-        (CanonicalBudgetCategory.ACCOMMODATION, chosen_hotel_item),
-        (CanonicalBudgetCategory.FLIGHTS, chosen_route_item),
-    ):
-        if extra_item is not None and extra_cat not in seen_cats:
-            item_curr = (extra_item.currency or primary_currency or "USD").upper()
-            extra_total = normalize_line_item_amount(
-                amount=extra_item.amount,
-                scope=extra_item.scope.value,
-                days=days,
-                nights=nights,
-                travellers=travellers,
-                rooms=rooms,
+        reconciled_breakdown.append(
+            BudgetBreakdownItem(
+                category=item.label,
+                amount=round(item.total_amount, 2)
+                if (not item.is_missing and item.total_amount is not None)
+                else None,
+                currency=item.currency or primary_currency,
+                scope=item_scope,
+                is_missing=item.is_missing,
+                note=item.note,
+                pricing_basis=item.pricing_basis,
+                unit_amount=(round(item.unit_amount, 2) if item.unit_amount is not None else None),
+                nights=item.nights,
+                rooms=item.rooms,
+                travellers=item.travellers,
+                price_source=item.price_source,
+                calculation_label=item.calculation_label,
+                assumption_note=item.assumption_note,
             )
-            if (
-                extra_total is not None
-                and primary_currency
-                and item_curr == primary_currency.upper()
-            ):
-                breakdown_sum += extra_total
-                same_currency_count += 1
-            normalized_items.append(
-                BudgetLineItem(
-                    category=extra_cat,
-                    label=extra_item.category,
-                    unit_amount=extra_item.amount,
-                    total_amount=extra_total,
-                    currency=item_curr,
-                    scope=extra_item.scope.value,
-                    is_missing=extra_total is None,
-                    note=extra_item.note,
-                )
-            )
-            reconciled_breakdown.append(
-                extra_item.model_copy(
-                    update={
-                        "amount": round(extra_total, 2) if extra_total is not None else None,
-                        "is_missing": extra_total is None,
-                    }
-                )
-            )
+        )
 
     # Reconcile total_estimate when multi-category breakdown sums cleanly or raw total is absent
     effective_total = draft.total_estimate
@@ -738,9 +609,17 @@ def apply_booking_selection(
                 category=item.category,
                 amount=item.amount,
                 currency=item.currency,
-                scope=PriceScope.ONE_TIME,
+                scope=item.scope,
                 is_missing=item.is_missing,
                 note=item.note,
+                pricing_basis=item.pricing_basis,
+                unit_amount=item.unit_amount,
+                nights=item.nights,
+                rooms=item.rooms,
+                travellers=item.travellers,
+                price_source=item.price_source,
+                calculation_label=item.calculation_label,
+                assumption_note=item.assumption_note,
             )
             for item in content.budget.breakdown
         ],
@@ -774,11 +653,23 @@ def _has_budget_figures(draft: BudgetDraft) -> bool:
 def _budget_consistency_notes(
     draft: BudgetDraft,
     *,
-    travellers: int | None,
+    stay: StayParameters,
 ) -> list[str]:
-    """Flag internally inconsistent estimates instead of trusting them blindly."""
+    """Flag internally inconsistent estimates after normalizing scoped line items."""
     notes: list[str] = []
-    breakdown_total = sum(item.amount for item in draft.breakdown if item.amount is not None)
+    breakdown_total = 0.0
+    for item in draft.breakdown:
+        scope_val = item.scope.value if isinstance(item.scope, PriceScope) else str(item.scope)
+        norm = normalize_line_item_amount(
+            amount=item.amount,
+            scope=scope_val,
+            days=stay.days,
+            nights=stay.nights,
+            travellers=stay.travellers,
+            rooms=stay.rooms,
+        )
+        if norm is not None:
+            breakdown_total += norm
     if draft.total_estimate and breakdown_total > 0:
         difference = abs(draft.total_estimate - breakdown_total)
         if difference / max(draft.total_estimate, breakdown_total) > 0.25:
@@ -786,8 +677,8 @@ def _budget_consistency_notes(
                 "The estimated total differs from the sum of the category estimates, "
                 "so treat the overall figure as approximate."
             )
-    if draft.total_estimate and draft.per_person_estimate and travellers and travellers > 0:
-        expected = draft.per_person_estimate * travellers
+    if draft.total_estimate and draft.per_person_estimate and stay.travellers > 0:
+        expected = draft.per_person_estimate * stay.travellers
         difference = abs(draft.total_estimate - expected)
         if difference / max(draft.total_estimate, expected) > 0.25:
             notes.append(
@@ -797,4 +688,347 @@ def _budget_consistency_notes(
     return notes
 
 
-__all__ = ["apply_booking_selection", "assemble_research", "build_incomplete_research"]
+def _to_completeness(
+    state: BookingCategoryState,
+) -> ResearchCompletenessStatus:
+    if state == BookingCategoryState.COMPLETED:
+        return ResearchCompletenessStatus.COMPLETE
+    if state == BookingCategoryState.PARTIAL:
+        return ResearchCompletenessStatus.PARTIAL
+    if state == BookingCategoryState.FAILED:
+        return ResearchCompletenessStatus.FAILED
+    return ResearchCompletenessStatus.NOT_APPLICABLE
+
+
+def compute_category_statuses(
+    content: ResearchContent, *, now: datetime | None = None
+) -> list[CategoryResearchStatus]:
+    """Compute normalized status + completeness entries for every user research category."""
+    stamp = now or content.last_researched_at or datetime.now(UTC)
+    existing_map = {item.category: item for item in content.category_statuses}
+
+    has_insights = bool(content.overview.strip()) and (
+        bool(content.highlights) or bool(content.insights)
+    )
+    insights_state = (
+        BookingCategoryState.COMPLETED
+        if has_insights
+        else (
+            BookingCategoryState.PARTIAL
+            if bool(content.overview.strip())
+            and content.synthesis_status == SynthesisStatus.COMPLETE
+            else BookingCategoryState.FAILED
+        )
+    )
+    insights_status = CategoryResearchStatus(
+        category="insights",
+        status=insights_state,
+        completeness=_to_completeness(insights_state),
+        message=(
+            None
+            if insights_state == BookingCategoryState.COMPLETED
+            else "Destination highlights are sparse; retry Overview to refresh insights."
+        ),
+        option_count=len(content.insights) + len(content.highlights),
+        last_researched_at=stamp,
+        retryable=True,
+    )
+
+    attraction_count = len(content.attractions)
+    if attraction_count >= 3:
+        att_state = BookingCategoryState.COMPLETED
+        att_msg = None
+    elif attraction_count >= 1:
+        att_state = BookingCategoryState.PARTIAL
+        att_msg = (
+            f"Found {attraction_count} attraction(s); retry Attractions to discover more options."
+        )
+    else:
+        att_state = BookingCategoryState.FAILED
+        att_msg = (
+            "No verified attractions were found for this destination. "
+            "Retry Attractions to search again."
+        )
+    attractions_status = CategoryResearchStatus(
+        category="attractions",
+        status=att_state,
+        completeness=_to_completeness(att_state),
+        message=att_msg,
+        option_count=attraction_count,
+        last_researched_at=stamp,
+        retryable=True,
+    )
+
+    acc_existing = existing_map.get("accommodation")
+    hotel_count = len(content.accommodation.hotels)
+    area_count = len(content.accommodation.areas)
+    if acc_existing is not None:
+        acc_status = acc_existing.model_copy(
+            update={
+                "completeness": _to_completeness(acc_existing.status),
+                "retryable": True,
+                "last_researched_at": acc_existing.last_researched_at or stamp,
+            }
+        )
+    else:
+        acc_state = (
+            BookingCategoryState.COMPLETED
+            if hotel_count >= 1
+            else (BookingCategoryState.PARTIAL if area_count >= 1 else BookingCategoryState.FAILED)
+        )
+        acc_status = CategoryResearchStatus(
+            category="accommodation",
+            status=acc_state,
+            completeness=_to_completeness(acc_state),
+            message=None if hotel_count >= 1 else "No hotel options compared yet.",
+            option_count=hotel_count or area_count,
+            last_researched_at=stamp,
+            retryable=True,
+        )
+
+    fl_existing = existing_map.get("flights")
+    tr_existing = existing_map.get("trains")
+    xf_existing = existing_map.get("transfers")
+    route_count = len(content.transportation.routes)
+    transfer_count = len(content.transportation.transfers)
+    option_count = len(content.transportation.options)
+    if route_count > 0 or transfer_count > 0:
+        trans_state = BookingCategoryState.COMPLETED
+        trans_msg = None
+    elif option_count > 0 and content.synthesis_status == SynthesisStatus.COMPLETE:
+        trans_state = BookingCategoryState.PARTIAL
+        trans_msg = "General transport advice available; retry Transportation for specific routes."
+    else:
+        trans_state = BookingCategoryState.FAILED
+        trans_msg = "Transportation routes could not be verified yet."
+    transportation_status = CategoryResearchStatus(
+        category="transportation",
+        status=trans_state,
+        completeness=_to_completeness(trans_state),
+        message=trans_msg,
+        option_count=route_count + transfer_count + option_count,
+        last_researched_at=stamp,
+        retryable=True,
+    )
+
+    practical_fields = (
+        content.practical_info.visa,
+        content.practical_info.safety,
+        content.practical_info.health,
+        content.practical_info.money,
+        content.practical_info.connectivity,
+        content.practical_info.local_customs,
+        content.practical_info.best_time_to_visit,
+        content.practical_info.packing,
+    )
+    populated_practical = sum(1 for val in practical_fields if val and val.strip())
+    if populated_practical >= 3:
+        prac_state = BookingCategoryState.COMPLETED
+        prac_msg = None
+    elif populated_practical >= 1:
+        prac_state = BookingCategoryState.PARTIAL
+        prac_msg = "Some practical travel tips are missing."
+    else:
+        prac_state = BookingCategoryState.FAILED
+        prac_msg = "Practical travel guidance is incomplete."
+    practical_status = CategoryResearchStatus(
+        category="practical_info",
+        status=prac_state,
+        completeness=_to_completeness(prac_state),
+        message=prac_msg,
+        option_count=populated_practical,
+        last_researched_at=stamp,
+        retryable=True,
+    )
+
+    b_comp = content.budget.completeness_status
+    has_figures = bool(
+        content.budget.total_estimate is not None
+        or any(not item.is_missing and item.amount is not None for item in content.budget.breakdown)
+    )
+    if b_comp == BudgetCompleteness.COMPLETE and has_figures:
+        price_state = BookingCategoryState.COMPLETED
+        price_msg = None
+    elif has_figures:
+        price_state = BookingCategoryState.PARTIAL
+        missing_txt = ", ".join(content.budget.missing_categories[:3])
+        price_msg = (
+            f"Partial budget estimate (missing {missing_txt})."
+            if missing_txt
+            else "Partial cost breakdown; confirm missing items before booking."
+        )
+    else:
+        price_state = BookingCategoryState.FAILED
+        price_msg = "Budget estimates could not be calculated from available pricing."
+    pricing_status = CategoryResearchStatus(
+        category="pricing",
+        status=price_state,
+        completeness=_to_completeness(price_state),
+        message=price_msg,
+        option_count=sum(1 for item in content.budget.breakdown if not item.is_missing),
+        last_researched_at=stamp,
+        retryable=True,
+    )
+
+    verified_images = sum(
+        1
+        for meta in (
+            content.destination_image,
+            *[a.image for a in content.attractions],
+            *[e.image for e in content.local_experiences],
+            *[r.image for r in content.restaurants],
+            *[d.image for d in content.day_trips],
+            *[h.image for h in content.accommodation.hotels],
+        )
+        if meta is not None
+        and meta.image_url is not None
+        and validate_remote_image_url(meta.image_url) is not None
+    )
+    img_state = (
+        BookingCategoryState.COMPLETED if verified_images >= 1 else BookingCategoryState.PARTIAL
+    )
+    images_status = CategoryResearchStatus(
+        category="images",
+        status=img_state,
+        completeness=_to_completeness(img_state),
+        message=(
+            None
+            if verified_images >= 1
+            else "No verified photos loaded; discovery links remain available."
+        ),
+        option_count=verified_images,
+        last_researched_at=stamp,
+        retryable=True,
+    )
+
+    ordered: list[CategoryResearchStatus] = [
+        insights_status,
+        attractions_status,
+        acc_status,
+        transportation_status,
+        practical_status,
+        pricing_status,
+        images_status,
+    ]
+    for sub in (fl_existing, tr_existing, xf_existing):
+        if sub is not None:
+            ordered.append(
+                sub.model_copy(
+                    update={
+                        "completeness": _to_completeness(sub.status),
+                        "retryable": True,
+                        "last_researched_at": sub.last_researched_at or stamp,
+                    }
+                )
+            )
+    return ordered
+
+
+def compute_overall_completeness(
+    statuses: list[CategoryResearchStatus],
+    *,
+    synthesis_status: SynthesisStatus,
+) -> ResearchCompletenessStatus:
+    """Summarize overall research completeness across core user categories."""
+    if synthesis_status == SynthesisStatus.INCOMPLETE:
+        has_any_complete = any(
+            item.status == BookingCategoryState.COMPLETED
+            for item in statuses
+            if item.category in {"insights", "attractions", "accommodation", "transportation"}
+        )
+        return (
+            ResearchCompletenessStatus.PARTIAL
+            if has_any_complete
+            else ResearchCompletenessStatus.FAILED
+        )
+
+    core = {
+        item.category: item
+        for item in statuses
+        if item.category
+        in {
+            "insights",
+            "attractions",
+            "accommodation",
+            "transportation",
+            "practical_info",
+            "pricing",
+        }
+    }
+    if not core:
+        return ResearchCompletenessStatus.COMPLETE
+    if any(
+        item.status in {BookingCategoryState.FAILED, BookingCategoryState.PARTIAL}
+        for item in core.values()
+    ):
+        return ResearchCompletenessStatus.PARTIAL
+    return ResearchCompletenessStatus.COMPLETE
+
+
+def merge_sources(
+    existing: list[ResearchSource],
+    new_sources: list[ResearchSource],
+    *,
+    max_sources: int = 40,
+) -> tuple[list[ResearchSource], dict[str, str]]:
+    """Merge new sources with existing sources cleanly, remapping new ``S#`` IDs."""
+    merged: list[ResearchSource] = list(existing)
+    by_url: dict[str, str] = {src.url: src.id for src in existing}
+    next_num = 1
+    for src in existing:
+        if src.id.startswith("S") and src.id[1:].isdigit():
+            next_num = max(next_num, int(src.id[1:]) + 1)
+
+    id_map: dict[str, str] = {}
+    for src in new_sources:
+        if src.url in by_url:
+            id_map[src.id] = by_url[src.url]
+            continue
+        if len(merged) >= max_sources:
+            id_map[src.id] = src.id
+            continue
+        assigned_id = f"S{next_num}"
+        next_num += 1
+        by_url[src.url] = assigned_id
+        id_map[src.id] = assigned_id
+        merged.append(src.model_copy(update={"id": assigned_id}))
+    return merged, id_map
+
+
+def recompute_pricing_only(
+    content: ResearchContent,
+    requirements: TripRequirements,
+    *,
+    now: datetime | None = None,
+) -> ResearchContent:
+    """Re-run shared budget assembly cleanly without fabrication."""
+    stamp = now or datetime.now(UTC)
+    recomputed = apply_booking_selection(content, requirements)
+    snapshots = dict(recomputed.category_snapshots or {})
+    snapshots["pricing"] = extract_category_snapshot(requirements, "pricing")
+    temp = recomputed.model_copy(
+        update={
+            "last_researched_at": stamp,
+            "category_snapshots": snapshots,
+        }
+    )
+    statuses = compute_category_statuses(temp, now=stamp)
+    return temp.model_copy(
+        update={
+            "category_statuses": statuses,
+            "completeness_status": compute_overall_completeness(
+                statuses, synthesis_status=temp.synthesis_status
+            ),
+        }
+    )
+
+
+__all__ = [
+    "apply_booking_selection",
+    "assemble_research",
+    "build_incomplete_research",
+    "compute_category_statuses",
+    "compute_overall_completeness",
+    "merge_sources",
+    "recompute_pricing_only",
+]

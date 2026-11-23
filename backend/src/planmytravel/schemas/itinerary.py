@@ -3,12 +3,13 @@ from __future__ import annotations
 import datetime as dt
 import enum
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from planmytravel.models.itinerary import (
     ActivityType,
+    CheckpointSourceType,
     EditOperationType,
     ItineraryJobStatus,
     ItineraryStatus,
@@ -241,14 +242,20 @@ class ItineraryResponse(BaseModel):
     trip_id: uuid.UUID
     version_number: int
     is_active: bool
+    is_head: bool = False
+    is_currently_finalized: bool = False
+    was_ever_finalized: bool = False
     status: ItineraryStatus
     title: str
     description: str | None = None
     total_cost: float | None = None
     currency: str
     version_summary: str | None = None
+    source_type: CheckpointSourceType = CheckpointSourceType.INITIAL_GENERATION
     source_version_id: uuid.UUID | None = None
     parent_version_number: int | None = None
+    change_stats: dict[str, int] = Field(default_factory=dict)
+    idempotency_key: str | None = None
     finalized_at: dt.datetime | None = None
     reopened_at: dt.datetime | None = None
     days_count: int = 0
@@ -266,11 +273,16 @@ class ItineraryVersionSummaryResponse(BaseModel):
     trip_id: uuid.UUID
     version_number: int
     is_active: bool
+    is_head: bool = False
+    is_currently_finalized: bool = False
+    was_ever_finalized: bool = False
     status: ItineraryStatus
     title: str
     version_summary: str | None = None
+    source_type: CheckpointSourceType = CheckpointSourceType.INITIAL_GENERATION
     source_version_id: uuid.UUID | None = None
     parent_version_number: int | None = None
+    change_stats: dict[str, int] = Field(default_factory=dict)
     finalized_at: dt.datetime | None = None
     reopened_at: dt.datetime | None = None
     days_count: int = 0
@@ -318,11 +330,20 @@ class EditOperationSchema(BaseModel):
     reason: str | None = Field(default=None, max_length=400)
 
 
+class FieldConflictDetailSchema(BaseModel):
+    conflict_key: str
+    field: str
+    existing_value: str | None = None
+    proposed_value: str | None = None
+    resolution: Literal["preserve_manual", "allow_ai"] = "preserve_manual"
+
+
 class ManualEditConflictSchema(BaseModel):
     activity_id: uuid.UUID
     activity_title: str
     day_number: int
     conflicting_fields: list[str] = Field(default_factory=list)
+    field_conflicts: list[FieldConflictDetailSchema] = Field(default_factory=list)
     resolution: str = "preserved_manual_edit"
     message: str
 
@@ -358,6 +379,8 @@ class PreviewDiffSchema(BaseModel):
     items: list[PreviewDiffItemSchema] = Field(default_factory=list)
     day_changes: list[PreviewDayDiffSchema] = Field(default_factory=list)
     metadata_changes: list[str] = Field(default_factory=list)
+    content_changed: bool = True
+    has_metadata_only_changes: bool = False
 
 
 class BudgetImpactSchema(BaseModel):
@@ -417,11 +440,16 @@ class CreateProposalRequest(BaseModel):
 
 class ApproveProposalRequest(BaseModel):
     expected_version_number: int | None = Field(default=None, ge=1)
+    conflict_resolutions: dict[str, Literal["preserve_manual", "allow_ai"]] = Field(
+        default_factory=dict
+    )
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 class ApproveProposalResponse(BaseModel):
     itinerary: ItineraryResponse
     proposal: ItineraryEditProposalResponse
+    checkpoint_created: bool = True
 
 
 class ReviseProposalRequest(BaseModel):
@@ -430,15 +458,56 @@ class ReviseProposalRequest(BaseModel):
 
 class RestoreVersionRequest(BaseModel):
     expected_active_version_number: int | None = Field(default=None, ge=1)
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 class CheckpointRequest(BaseModel):
     summary: str | None = Field(default=None, max_length=500)
     expected_version_number: int | None = Field(default=None, ge=1)
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class SaveCheckpointRequest(BaseModel):
+    operations: list[EditOperationSchema] = Field(default_factory=list)
+    summary: str | None = Field(default=None, max_length=500)
+    expected_version_number: int | None = Field(default=None, ge=1)
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class SaveCheckpointResponse(BaseModel):
+    itinerary: ItineraryResponse
+    checkpoint_created: bool
+    message: str
 
 
 class FinalizeRequest(BaseModel):
     expected_version_number: int | None = Field(default=None, ge=1)
+
+
+class PublicationStatusResponse(BaseModel):
+    trip_id: uuid.UUID
+    head_itinerary_id: uuid.UUID | None = None
+    head_version_number: int | None = None
+    head_status: ItineraryStatus | None = None
+    is_head_finalized: bool = False
+    official_itinerary_id: uuid.UUID | None = None
+    official_version_number: int | None = None
+    official_finalized_at: dt.datetime | None = None
+    has_unpublished_draft_changes: bool = False
+
+
+class ItineraryExportResponse(BaseModel):
+    exported_at: dt.datetime
+    trip_id: uuid.UUID
+    itinerary_id: uuid.UUID
+    version_number: int
+    source_type: CheckpointSourceType
+    is_head: bool
+    is_currently_finalized: bool
+    was_ever_finalized: bool
+    parent_version_number: int | None = None
+    version_summary: str | None = None
+    itinerary: ItineraryResponse
 
 
 class ItineraryComparisonResponse(BaseModel):

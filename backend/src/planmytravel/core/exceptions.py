@@ -1,4 +1,5 @@
 import logging
+from typing import Any
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
@@ -14,9 +15,16 @@ class AppError(Exception):
     status_code = status.HTTP_400_BAD_REQUEST
     code = "application_error"
 
-    def __init__(self, message: str, *, code: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.message = message
+        self.details = details
         if code:
             self.code = code
 
@@ -125,12 +133,16 @@ class ConfigurationError(AppError):
 def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
     async def _handle_app_error(_: Request, exc: AppError) -> JSONResponse:
+        body: dict[str, Any] = {
+            "detail": getattr(exc, "public_message", exc.message),
+            "code": getattr(exc, "public_code", exc.code),
+        }
+        details = getattr(exc, "details", None)
+        if details:
+            body["details"] = details
         return JSONResponse(
             status_code=getattr(exc, "public_status_code", exc.status_code),
-            content={
-                "detail": getattr(exc, "public_message", exc.message),
-                "code": getattr(exc, "public_code", exc.code),
-            },
+            content=body,
         )
 
     @app.exception_handler(RequestValidationError)

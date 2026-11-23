@@ -60,7 +60,7 @@ export function TripSidebar({
             href="/"
             aria-label="PlanMyTravel home"
             className={cn(
-              'bg-primary flex size-9 shrink-0 items-center justify-center rounded-xl text-white',
+              'bg-accent flex size-9 shrink-0 items-center justify-center rounded-xl text-white',
               collapsed && 'group-hover:w-0'
             )}
           >
@@ -140,9 +140,7 @@ export function TripSidebar({
                 }}
                 className={cn(
                   'hover:bg-accent-soft hover:text-accent flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors',
-                  active
-                    ? 'bg-accent-soft text-accent'
-                    : 'text-foreground',
+                  active ? 'bg-accent-soft text-accent' : 'text-foreground',
                   collapsed && 'lg:justify-center lg:px-0'
                 )}
               >

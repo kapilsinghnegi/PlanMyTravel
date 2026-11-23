@@ -53,6 +53,14 @@ class EditOperationType(enum.StrEnum):
     UPDATE_ITINERARY_METADATA = "UPDATE_ITINERARY_METADATA"
 
 
+class CheckpointSourceType(enum.StrEnum):
+    INITIAL_GENERATION = "initial_generation"
+    MANUAL_SAVE = "manual_save"
+    AI_APPROVAL = "ai_approval"
+    RESTORATION = "restoration"
+    CHECKPOINT = "checkpoint"
+
+
 class ActivityType(enum.StrEnum):
     ATTRACTION = "attraction"
     MEAL = "meal"
@@ -97,13 +105,30 @@ class Itinerary(TimestampMixin, Base):
         nullable=True,
     )
     parent_version_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source_type: Mapped[CheckpointSourceType] = mapped_column(
+        SAEnum(
+            CheckpointSourceType,
+            name="itinerary_source_type",
+            native_enum=False,
+            length=32,
+            values_callable=lambda members: [member.value for member in members],
+        ),
+        nullable=False,
+        default=CheckpointSourceType.INITIAL_GENERATION,
+    )
+    was_ever_finalized: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    change_stats: Mapped[dict[str, int]] = mapped_column(JSONType, nullable=False, default=dict)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     finalized_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     reopened_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     generation_metadata: Mapped[dict[str, Any]] = mapped_column(
         JSONType, nullable=False, default=dict
     )
 
-    trip: Mapped["Trip"] = relationship(back_populates="itineraries")
+    trip: Mapped["Trip"] = relationship(
+        back_populates="itineraries",
+        foreign_keys="[Itinerary.trip_id]",
+    )
     days: Mapped[list["ItineraryDay"]] = relationship(
         back_populates="itinerary",
         cascade="all, delete-orphan",
@@ -113,8 +138,23 @@ class Itinerary(TimestampMixin, Base):
 
     __table_args__ = (
         UniqueConstraint("trip_id", "version_number", name="uq_itineraries_trip_version"),
+        UniqueConstraint("trip_id", "idempotency_key", name="uq_itineraries_trip_idempotency"),
         Index("ix_itineraries_trip_active", "trip_id", "is_active"),
         Index("ix_itineraries_trip_created", "trip_id", "created_at"),
+        Index(
+            "uq_itineraries_single_head",
+            "trip_id",
+            unique=True,
+            postgresql_where=text("is_active IS TRUE"),
+            sqlite_where=text("is_active = 1"),
+        ),
+        Index(
+            "uq_itineraries_single_finalized",
+            "trip_id",
+            unique=True,
+            postgresql_where=text("status = 'finalized'"),
+            sqlite_where=text("status = 'finalized'"),
+        ),
     )
 
 

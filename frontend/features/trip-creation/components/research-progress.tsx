@@ -32,6 +32,9 @@ interface ResearchProgressProps {
   stages?: ResearchStage[];
   onRetry?: () => void;
   defaultOpen?: boolean;
+  targetCategory?: string | null;
+  failureReason?: string | null;
+  hasPreviousResult?: boolean;
 }
 
 const DEFAULT_STAGES: Array<{
@@ -81,22 +84,37 @@ export function ResearchProgress({
   stages,
   onRetry,
   defaultOpen = true,
+  targetCategory,
+  failureReason,
+  hasPreviousResult = false,
 }: ResearchProgressProps) {
   const [open, setOpen] = useState(defaultOpen);
+  const categoryLabel = targetCategory
+    ? targetCategory.replace(/_/g, ' ')
+    : null;
 
   if (status === 'failed') {
     return (
       <Alert variant="destructive" className="w-full max-w-2xl">
         <AlertCircle className="size-4" />
-        <AlertTitle>Research didn&apos;t finish</AlertTitle>
+        <AlertTitle>
+          {categoryLabel
+            ? `Could not refresh ${categoryLabel}`
+            : "Research didn't finish"}
+        </AlertTitle>
         <AlertDescription>
-          Your trip details are saved. You can try the research again.
+          {failureReason
+            ? failureReason
+            : 'Your trip details are saved. You can try the research again.'}
+          {hasPreviousResult
+            ? ' Your previous research results are preserved below.'
+            : ''}
         </AlertDescription>
         {onRetry && (
           <AlertAction>
             <Button type="button" size="sm" variant="outline" onClick={onRetry}>
               <RefreshCw className="size-3.5" />
-              Try research again
+              {categoryLabel ? `Retry ${categoryLabel}` : 'Try research again'}
             </Button>
           </AlertAction>
         )}

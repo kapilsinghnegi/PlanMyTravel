@@ -11,6 +11,7 @@ from sqlalchemy.orm import selectinload
 from planmytravel.db.base import utcnow
 from planmytravel.models.itinerary import (
     ActivityType,
+    CheckpointSourceType,
     Itinerary,
     ItineraryActivity,
     ItineraryDay,
@@ -18,6 +19,7 @@ from planmytravel.models.itinerary import (
     ItineraryStatus,
     ProposalStatus,
 )
+from planmytravel.models.trip import Trip
 from planmytravel.planning.editor import WorkingItinerary
 
 
@@ -95,24 +97,86 @@ class ItineraryRepository:
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 
+    async def get_by_idempotency_key(
+        self,
+        trip_id: uuid.UUID,
+        idempotency_key: str,
+    ) -> Itinerary | None:
+        """Fetch an itinerary checkpoint previously created with this idempotency key."""
+        stmt = (
+            select(Itinerary)
+            .options(selectinload(Itinerary.days).selectinload(ItineraryDay.activities))
+            .where(
+                Itinerary.trip_id == trip_id,
+                Itinerary.idempotency_key == idempotency_key,
+            )
+        )
+        result = await self.session.execute(stmt)
+        return result.scalar_one_or_none()
+
     async def set_active_version(
         self,
         trip_id: uuid.UUID,
         itinerary_id: uuid.UUID,
     ) -> Itinerary | None:
-        """Transactionally set one itinerary as active and deactivate all other versions."""
-        # Deactivate all versions for this trip
+        """Transactionally move HEAD to target itinerary version without duplicating snapshots."""
+        target = await self.get_by_id(itinerary_id, trip_id=trip_id)
+        if target is None:
+            return None
         await self.session.execute(
             update(Itinerary).where(Itinerary.trip_id == trip_id).values(is_active=False)
         )
-        # Activate target version
         await self.session.execute(
             update(Itinerary)
             .where(Itinerary.id == itinerary_id, Itinerary.trip_id == trip_id)
             .values(is_active=True)
         )
+        await self.session.execute(
+            update(Trip)
+            .where(Trip.id == trip_id)
+            .values(
+                head_itinerary_id=itinerary_id,
+                finalized_itinerary_id=(
+                    itinerary_id if target.status == ItineraryStatus.FINALIZED else None
+                ),
+            )
+        )
         await self.session.flush()
-        return await self.get_by_id(itinerary_id, trip_id=trip_id)
+        return await self.get_by_id(itinerary_id, trip_id=trip_id, populate_existing=True)
+
+    async def mark_head_finalized(self, trip: Trip, head: Itinerary) -> Itinerary:
+        """Atomically finalize the active HEAD and supersede any prior finalized version."""
+        await self.session.execute(
+            update(Itinerary)
+            .where(
+                Itinerary.trip_id == trip.id,
+                Itinerary.id != head.id,
+                Itinerary.status == ItineraryStatus.FINALIZED,
+            )
+            .values(status=ItineraryStatus.ARCHIVED, was_ever_finalized=True)
+        )
+        now = utcnow()
+        head.status = ItineraryStatus.FINALIZED
+        head.was_ever_finalized = True
+        head.finalized_at = now
+        trip.head_itinerary_id = head.id
+        trip.finalized_itinerary_id = head.id
+        trip.published_itinerary_id = head.id
+        await self.session.flush()
+        reloaded = await self.get_by_id(head.id, trip_id=trip.id, populate_existing=True)
+        assert reloaded is not None
+        return reloaded
+
+    async def mark_head_reopened(self, trip: Trip, head: Itinerary) -> Itinerary:
+        """Reopen the currently finalized HEAD back into an editable Reopened Draft state."""
+        head.status = ItineraryStatus.REOPENED
+        head.reopened_at = utcnow()
+        trip.head_itinerary_id = head.id
+        trip.finalized_itinerary_id = None
+        await self.session.flush()
+        reloaded = await self.get_by_id(head.id, trip_id=trip.id, populate_existing=True)
+        assert reloaded is not None
+        return reloaded
 
     async def create_itinerary(
         self,
@@ -125,21 +189,34 @@ class ItineraryRepository:
         is_active: bool = True,
         status: ItineraryStatus = ItineraryStatus.DRAFT,
         version_summary: str | None = None,
+        source_type: CheckpointSourceType = CheckpointSourceType.INITIAL_GENERATION,
         source_version_id: uuid.UUID | None = None,
         parent_version_number: int | None = None,
+        was_ever_finalized: bool = False,
+        change_stats: dict[str, int] | None = None,
+        idempotency_key: str | None = None,
         finalized_at: dt.datetime | None = None,
         reopened_at: dt.datetime | None = None,
         generation_metadata: dict[str, Any] | None = None,
         days_data: list[dict[str, Any]] | None = None,
     ) -> Itinerary:
-        """Create a new itinerary with versioning and optional days/activities."""
+        """Create a new immutable itinerary checkpoint and update authoritative HEAD pointers."""
         version_number = await self.get_next_version_number(trip_id)
 
         if is_active:
-            # Deactivate older versions
+            # Deactivate older HEAD and supersede any prior finalized HEAD (history preserved).
             await self.session.execute(
                 update(Itinerary).where(Itinerary.trip_id == trip_id).values(is_active=False)
             )
+            await self.session.execute(
+                update(Itinerary)
+                .where(
+                    Itinerary.trip_id == trip_id,
+                    Itinerary.status == ItineraryStatus.FINALIZED,
+                )
+                .values(status=ItineraryStatus.ARCHIVED, was_ever_finalized=True)
+            )
+            await self.session.flush()
 
         itinerary = Itinerary(
             trip_id=trip_id,
@@ -151,14 +228,30 @@ class ItineraryRepository:
             total_cost=total_cost,
             currency=currency,
             version_summary=version_summary,
+            source_type=source_type,
             source_version_id=source_version_id,
             parent_version_number=parent_version_number,
+            was_ever_finalized=was_ever_finalized or (status == ItineraryStatus.FINALIZED),
+            change_stats=dict(change_stats or {}),
+            idempotency_key=idempotency_key,
             finalized_at=finalized_at,
             reopened_at=reopened_at,
             generation_metadata=generation_metadata or {},
         )
         self.session.add(itinerary)
         await self.session.flush()
+
+        if is_active:
+            await self.session.execute(
+                update(Trip)
+                .where(Trip.id == trip_id)
+                .values(
+                    head_itinerary_id=itinerary.id,
+                    finalized_itinerary_id=(
+                        itinerary.id if status == ItineraryStatus.FINALIZED else None
+                    ),
+                )
+            )
 
         if days_data:
             for day_dict in days_data:
@@ -213,8 +306,11 @@ class ItineraryRepository:
         working: WorkingItinerary,
         status: ItineraryStatus = ItineraryStatus.DRAFT,
         version_summary: str | None = None,
+        source_type: CheckpointSourceType = CheckpointSourceType.MANUAL_SAVE,
         source_version_id: uuid.UUID | None = None,
         parent_version_number: int | None = None,
+        change_stats: dict[str, int] | None = None,
+        idempotency_key: str | None = None,
         reopened_at: dt.datetime | None = None,
         is_manual_branch: bool = False,
     ) -> Itinerary:
@@ -264,8 +360,11 @@ class ItineraryRepository:
             is_active=True,
             status=status,
             version_summary=version_summary,
+            source_type=source_type,
             source_version_id=source_version_id,
             parent_version_number=parent_version_number,
+            change_stats=change_stats,
+            idempotency_key=idempotency_key,
             reopened_at=reopened_at,
             generation_metadata=meta,
             days_data=days_data,
@@ -393,10 +492,16 @@ class ItineraryRepository:
         if is_active is True and not itinerary.is_active:
             await self.session.execute(
                 update(Itinerary)
-                .where(Itinerary.trip_id == itinerary.trip_id)
+                .where(Itinerary.trip_id == itinerary.trip_id, Itinerary.id != itinerary.id)
                 .values(is_active=False)
             )
+            await self.session.flush()
             itinerary.is_active = True
+            await self.session.execute(
+                update(Trip)
+                .where(Trip.id == itinerary.trip_id)
+                .values(head_itinerary_id=itinerary.id)
+            )
         elif is_active is False:
             itinerary.is_active = False
 

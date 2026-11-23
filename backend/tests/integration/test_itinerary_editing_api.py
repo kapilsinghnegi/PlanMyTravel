@@ -175,15 +175,17 @@ async def test_full_unified_editing_proposal_versioning_and_lifecycle_api(
     assert v2["version_number"] == 2
     assert approve_resp.json()["proposal"]["status"] == "approved"
 
-    # Duplicate approval -> 409
+    # Duplicate approval is idempotent -> 200 without creating a duplicate version
     dup_resp = await client.post(
         f"/api/v1/trips/{trip_id}/itineraries/proposals/{proposal_id}/approve",
         headers=headers,
         json={},
     )
-    assert dup_resp.status_code == 409
+    assert dup_resp.status_code == 200
+    assert dup_resp.json()["checkpoint_created"] is False
+    assert dup_resp.json()["itinerary"]["version_number"] == 2
 
-    # 5. Compare v1 & v2, Restore v1 as v3 (preserving v1 and v2!)
+    # 5. Compare v1 & v2, Restore v1 as v3 (parent=2, preserving v1 and v2!)
     cmp_resp = await client.get(
         f"/api/v1/trips/{trip_id}/itineraries/compare?base_id={v1_id}&target_id={v2_id}",
         headers=headers,
@@ -201,8 +203,9 @@ async def test_full_unified_editing_proposal_versioning_and_lifecycle_api(
     v3_id = v3["id"]
     assert v3["version_number"] == 3
     assert v3["source_version_id"] == v1_id
+    assert v3["parent_version_number"] == 2
 
-    # 6. Finalize -> blocks edits (409) -> Reopen -> allows edits
+    # 6. Finalize -> blocks direct CRUD (409), allows working-copy save-checkpoint -> Reopen
     fin_resp = await client.post(
         f"/api/v1/trips/{trip_id}/itineraries/{v3_id}/finalize",
         headers=headers,
@@ -210,6 +213,7 @@ async def test_full_unified_editing_proposal_versioning_and_lifecycle_api(
     )
     assert fin_resp.status_code == 200
     assert fin_resp.json()["status"] == "finalized"
+    assert fin_resp.json()["is_currently_finalized"] is True
 
     blocked_edit = await client.post(
         f"/api/v1/trips/{trip_id}/itineraries/{v3_id}/days/1/activities",
@@ -218,10 +222,63 @@ async def test_full_unified_editing_proposal_versioning_and_lifecycle_api(
     )
     assert blocked_edit.status_code == 409
 
-    reopen_resp = await client.post(
-        f"/api/v1/trips/{trip_id}/itineraries/{v3_id}/reopen",
+    # No-op save-checkpoint creates no version
+    noop_save = await client.post(
+        f"/api/v1/trips/{trip_id}/itineraries/{v3_id}/save-checkpoint",
         headers=headers,
-        json={},
+        json={"operations": [], "expected_version_number": 3},
     )
-    assert reopen_resp.status_code == 200
-    assert reopen_resp.json()["status"] == "reopened"
+    assert noop_save.status_code == 200
+    assert noop_save.json()["checkpoint_created"] is False
+
+    # Working-copy save-checkpoint over finalized v3 creates Draft HEAD v4 while preserving v3
+    wc_save = await client.post(
+        f"/api/v1/trips/{trip_id}/itineraries/{v3_id}/save-checkpoint",
+        headers=headers,
+        json={
+            "operations": [
+                {
+                    "operation_type": "ADD_ACTIVITY",
+                    "day_number": 1,
+                    "title": "Fushimi Inari Morning",
+                    "start_time": "08:00",
+                    "end_time": "09:30",
+                }
+            ],
+            "expected_version_number": 3,
+            "idempotency_key": "wc-v4",
+        },
+    )
+    assert wc_save.status_code == 200
+    assert wc_save.json()["checkpoint_created"] is True
+    v4 = wc_save.json()["itinerary"]
+    assert v4["version_number"] == 4
+    assert v4["status"] == "draft"
+    assert v4["is_currently_finalized"] is False
+
+    # Stale HEAD save returns structured 409 conflict details
+    stale_save = await client.post(
+        f"/api/v1/trips/{trip_id}/itineraries/{v4['id']}/save-checkpoint",
+        headers=headers,
+        json={"operations": [], "expected_version_number": 3},
+    )
+    assert stale_save.status_code == 409
+    assert stale_save.json()["details"]["current_head_version"] == 4
+
+    # Publication status shows v4 Draft ahead of official finalized v3; export works cleanly
+    pub_resp = await client.get(
+        f"/api/v1/trips/{trip_id}/itineraries/publication-status",
+        headers=headers,
+    )
+    assert pub_resp.status_code == 200
+    assert pub_resp.json()["head_version_number"] == 4
+    assert pub_resp.json()["official_version_number"] == 3
+    assert pub_resp.json()["has_unpublished_draft_changes"] is True
+
+    exp_resp = await client.get(
+        f"/api/v1/trips/{trip_id}/itineraries/{v4['id']}/export",
+        headers=headers,
+    )
+    assert exp_resp.status_code == 200
+    assert exp_resp.json()["version_number"] == 4
+    assert exp_resp.json()["is_head"] is True

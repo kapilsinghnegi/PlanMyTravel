@@ -16,10 +16,14 @@ import type {
   ApiItineraryComparison,
   ApiItineraryCreateRequest,
   ApiItineraryEditProposal,
+  ApiItineraryExport,
   ApiItineraryJobResponse,
   ApiItineraryResponse,
   ApiItineraryUpdateRequest,
   ApiItineraryVersionSummary,
+  ApiPublicationStatus,
+  ApiSaveCheckpointRequest,
+  ApiSaveCheckpointResponse,
   ItineraryJob,
 } from '../types/itinerary';
 import { mapItineraryJobResponse } from './itinerary-mapping';
@@ -353,13 +357,65 @@ export async function patchTripRequirements(
 
 export async function startResearch(
   tripId: string,
-  guestSessionId: string
+  guestSessionId: string,
+  idempotencyKey?: string
 ): Promise<ApiResearchJob> {
   return request<ApiResearchJob>(`/trips/${tripId}/research`, {
     method: 'POST',
     guestSessionId,
+    body: idempotencyKey ? { idempotency_key: idempotencyKey } : undefined,
     retries: 1,
   });
+}
+
+export async function refreshResearch(
+  tripId: string,
+  guestSessionId: string,
+  idempotencyKey?: string
+): Promise<ApiResearchJob> {
+  return request<ApiResearchJob>(`/trips/${tripId}/research/refresh`, {
+    method: 'POST',
+    guestSessionId,
+    body: idempotencyKey ? { idempotency_key: idempotencyKey } : undefined,
+    retries: 1,
+  });
+}
+
+export async function retryResearchCategory(
+  tripId: string,
+  guestSessionId: string,
+  category: string,
+  idempotencyKey?: string
+): Promise<ApiResearchJob> {
+  return request<ApiResearchJob>(
+    `/trips/${tripId}/research/categories/${encodeURIComponent(category)}/retry`,
+    {
+      method: 'POST',
+      guestSessionId,
+      body: idempotencyKey ? { idempotency_key: idempotencyKey } : undefined,
+      retries: 1,
+    }
+  );
+}
+
+export async function updateAttractionSelection(
+  tripId: string,
+  guestSessionId: string,
+  payload: {
+    attraction_id: string;
+    name: string;
+    category?: string | null;
+    state: 'must_visit' | 'selected' | 'excluded' | 'recommended';
+  }
+): Promise<ApiResearchResponse> {
+  return request<ApiResearchResponse>(
+    `/trips/${tripId}/research/attractions/selection`,
+    {
+      method: 'PATCH',
+      guestSessionId,
+      body: payload,
+    }
+  );
 }
 
 export async function getLatestResearch(
@@ -572,12 +628,50 @@ export async function compareItineraryVersions(
   );
 }
 
+export async function saveItineraryCheckpoint(
+  tripId: string,
+  itineraryId: string,
+  guestSessionId: string,
+  payload: ApiSaveCheckpointRequest
+): Promise<ApiSaveCheckpointResponse> {
+  return request<ApiSaveCheckpointResponse>(
+    `/trips/${tripId}/itineraries/${itineraryId}/save-checkpoint`,
+    {
+      method: 'POST',
+      guestSessionId,
+      body: payload,
+    }
+  );
+}
+
+export async function getItineraryPublicationStatus(
+  tripId: string,
+  guestSessionId: string
+): Promise<ApiPublicationStatus> {
+  return request<ApiPublicationStatus>(
+    `/trips/${tripId}/itineraries/publication-status`,
+    { guestSessionId }
+  );
+}
+
+export async function exportItineraryVersion(
+  tripId: string,
+  itineraryId: string,
+  guestSessionId: string
+): Promise<ApiItineraryExport> {
+  return request<ApiItineraryExport>(
+    `/trips/${tripId}/itineraries/${itineraryId}/export`,
+    { guestSessionId }
+  );
+}
+
 export async function createItineraryCheckpoint(
   tripId: string,
   itineraryId: string,
   guestSessionId: string,
   summary?: string | null,
-  expectedVersionNumber?: number | null
+  expectedVersionNumber?: number | null,
+  idempotencyKey?: string | null
 ): Promise<ApiItineraryResponse> {
   return request<ApiItineraryResponse>(
     `/trips/${tripId}/itineraries/${itineraryId}/checkpoint`,
@@ -587,6 +681,7 @@ export async function createItineraryCheckpoint(
       body: {
         summary: summary ?? null,
         expected_version_number: expectedVersionNumber ?? null,
+        idempotency_key: idempotencyKey ?? null,
       },
     }
   );
@@ -596,7 +691,8 @@ export async function restoreItineraryVersion(
   tripId: string,
   sourceItineraryId: string,
   guestSessionId: string,
-  expectedActiveVersionNumber?: number | null
+  expectedActiveVersionNumber?: number | null,
+  idempotencyKey?: string | null
 ): Promise<ApiItineraryResponse> {
   return request<ApiItineraryResponse>(
     `/trips/${tripId}/itineraries/${sourceItineraryId}/restore`,
@@ -605,6 +701,7 @@ export async function restoreItineraryVersion(
       guestSessionId,
       body: {
         expected_active_version_number: expectedActiveVersionNumber ?? null,
+        idempotency_key: idempotencyKey ?? null,
       },
     }
   );
@@ -685,14 +782,20 @@ export async function approveItineraryProposal(
   tripId: string,
   proposalId: string,
   guestSessionId: string,
-  expectedVersionNumber?: number | null
+  expectedVersionNumber?: number | null,
+  conflictResolutions?: Record<string, 'preserve_manual' | 'allow_ai'>,
+  idempotencyKey?: string | null
 ): Promise<ApiApproveProposalResponse> {
   return request<ApiApproveProposalResponse>(
     `/trips/${tripId}/itineraries/proposals/${proposalId}/approve`,
     {
       method: 'POST',
       guestSessionId,
-      body: { expected_version_number: expectedVersionNumber ?? null },
+      body: {
+        expected_version_number: expectedVersionNumber ?? null,
+        conflict_resolutions: conflictResolutions ?? {},
+        idempotency_key: idempotencyKey ?? null,
+      },
     }
   );
 }

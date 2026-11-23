@@ -3,9 +3,11 @@
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Compass,
   MapPin,
+  RefreshCw,
   Search,
   Wallet,
 } from 'lucide-react';
@@ -29,10 +31,19 @@ import {
 import { ResearchProgress } from './research-progress';
 import { Spinner } from '@/components/ui/spinner';
 import { formatBudget } from '@/features/trip-creation/services/trip-mapping';
-import { formatResearchMoney, researchViewState } from '@/features/trip-creation/services/research-mapping';
+import {
+  formatPriceSourceLabel,
+  formatPricingBasisLabel,
+  formatResearchDate,
+  formatResearchMoney,
+  isResearchActive,
+  researchViewState,
+} from '@/features/trip-creation/services/research-mapping';
 import { mapItineraryResponse } from '@/features/trip-creation/services/itinerary-mapping';
 import { getActiveItinerary } from '@/features/trip-creation/services/trip-api';
 import type {
+  AttractionSelectionStatus,
+  AttractionUserState,
   ResearchState,
   TripProfile,
 } from '@/features/trip-creation/types';
@@ -115,16 +126,38 @@ export function ResearchView({
   researchError,
   loading,
   onRetryResearch,
+  onRefreshResearch,
+  onRetryCategory,
+  retryingCategory,
+  onExploreAttractions,
   onSelectBookingOption,
   selectingOptionId,
   onGoToChat,
 }: SectionProps & {
   researchOutdated: boolean;
   researchError: string | null;
+  onRefreshResearch?: () => void;
+  onRetryCategory?: (category: string) => void;
+  retryingCategory?: string | null;
+  onExploreAttractions?: () => void;
   onSelectBookingOption?: (selection: { hotelId?: string; routeId?: string }) => void;
   selectingOptionId?: string | null;
 }) {
   const { active, failed, hasResult } = researchViewState(research);
+  const refreshFailed = research.job?.status === 'failed' && hasResult;
+  const refreshAction = onRefreshResearch ?? onRetryResearch;
+  const activeJobCategories = (research.activeJobs ?? [])
+    .filter((j) => isResearchActive(j.status) && j.targetCategory)
+    .map((j) => j.targetCategory as string);
+  const fullRefreshRunning =
+    isResearchActive(research.job?.status) &&
+    (research.job?.runType ?? 'full') === 'full';
+  const outdatedEntries = Object.entries(research.outdatedCategories ?? {});
+  const completenessLabel =
+    research.result?.completenessStatus === 'partial' ||
+    research.result?.synthesisStatus === 'incomplete'
+      ? 'Partial research'
+      : 'Research complete';
 
   if (loading) {
     return (
@@ -141,56 +174,141 @@ export function ResearchView({
       description="Structured destination guide, hotel comparison, transport routes, and verified sources"
     >
       {researchError && (
-        <Alert variant="destructive" className="mb-4 w-full max-w-xl">
+        <Alert variant="destructive" className="mb-4 w-full max-w-3xl">
           <AlertTitle>Research couldn&apos;t start</AlertTitle>
           <AlertDescription>{researchError}</AlertDescription>
         </Alert>
       )}
-      {(active || failed) && (
-        <div className="mb-4">
+      {(active || failed || refreshFailed) && (
+        <div className="mb-4 flex flex-col gap-2">
           <ResearchProgress
             status={research.job?.status ?? null}
             stages={research.job?.stages}
-            onRetry={onRetryResearch}
+            targetCategory={research.job?.targetCategory ?? null}
+            failureReason={research.job?.failureReason ?? null}
+            hasPreviousResult={hasResult}
+            onRetry={
+              research.job?.runType === 'category_retry' &&
+              research.job?.targetCategory &&
+              onRetryCategory
+                ? () => onRetryCategory(research.job!.targetCategory!)
+                : refreshAction
+            }
           />
+          {active && hasResult && (
+            <Alert className="w-full max-w-3xl">
+              <AlertTitle>Refreshing research</AlertTitle>
+              <AlertDescription>
+                Showing your previous saved results until the new research
+                finishes.
+              </AlertDescription>
+            </Alert>
+          )}
         </div>
       )}
       {researchOutdated && hasResult && (
-        <Alert className="mb-4 w-full max-w-xl">
+        <Alert className="mb-4 w-full max-w-3xl">
+          <AlertTriangle className="size-4" />
           <AlertTitle>Your trip details changed</AlertTitle>
-          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+          <AlertDescription className="flex flex-col gap-2">
             <span>
-              These results may be outdated. Run the research again to refresh them.
+              {outdatedEntries.length > 0
+                ? `Affected sections: ${outdatedEntries
+                    .map(
+                      ([cat, reason]) => `${cat.replace(/_/g, ' ')} (${reason})`
+                    )
+                    .join(', ')}.`
+                : 'These results may be outdated. Run research again to refresh them.'}
             </span>
-            {onRetryResearch && !active && (
-              <Button type="button" size="sm" variant="outline" onClick={onRetryResearch}>
-                Refresh research
-              </Button>
-            )}
+            <div className="flex flex-wrap gap-2">
+              {onRetryCategory &&
+                outdatedEntries.slice(0, 4).map(([cat]) => (
+                  <Button
+                    key={cat}
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={active}
+                    onClick={() => onRetryCategory(cat)}
+                  >
+                    <RefreshCw className="mr-1.5 size-3.5" />
+                    Retry {cat.replace(/_/g, ' ')}
+                  </Button>
+                ))}
+              {refreshAction && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={fullRefreshRunning}
+                  onClick={refreshAction}
+                >
+                  <RefreshCw className="mr-1.5 size-3.5" />
+                  Research again
+                </Button>
+              )}
+            </div>
           </AlertDescription>
         </Alert>
       )}
       {hasResult && research.result ? (
         <div className="flex flex-col items-start gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge variant="outline">Research complete</Badge>
-            {onRetryResearch &&
-              !active &&
-              research.result.synthesisStatus === 'incomplete' && (
+          <div className="flex w-full max-w-3xl flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge
+                variant={
+                  completenessLabel === 'Partial research'
+                    ? 'outline'
+                    : 'secondary'
+                }
+              >
+                {completenessLabel}
+              </Badge>
+              {research.result.lastResearchedAt && (
+                <span className="text-muted-foreground text-xs">
+                  Updated {formatResearchDate(research.result.lastResearchedAt)}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {onExploreAttractions && (
                 <Button
                   type="button"
                   size="sm"
                   variant="outline"
-                  onClick={onRetryResearch}
+                  onClick={onExploreAttractions}
                 >
-                  Refresh incomplete research
+                  <Compass className="mr-1.5 size-3.5" />
+                  Explore attractions
                 </Button>
               )}
+              {refreshAction && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={fullRefreshRunning}
+                  onClick={refreshAction}
+                >
+                  <RefreshCw
+                    className={`mr-1.5 size-3.5 ${
+                      fullRefreshRunning ? 'animate-spin' : ''
+                    }`}
+                  />
+                  {fullRefreshRunning ? 'Refreshing...' : 'Research again'}
+                </Button>
+              )}
+            </div>
           </div>
           <ResearchResults
             result={research.result}
             onSelectBookingOption={onSelectBookingOption}
             selectingOptionId={selectingOptionId}
+            onRetryCategory={onRetryCategory}
+            retryingCategory={retryingCategory}
+            activeJobCategories={activeJobCategories}
+            isRefreshing={fullRefreshRunning}
+            onExploreAttractions={onExploreAttractions}
           />
         </div>
       ) : (
@@ -216,14 +334,38 @@ export function AttractionsView({
   research,
   loading,
   onRetryResearch,
+  onRetryCategory,
+  retryingCategory,
+  onUpdateAttractionSelection,
+  updatingAttractionId,
+  onGoToResearch,
   onGoToChat,
-}: SectionProps) {
+}: SectionProps & {
+  onRetryCategory?: (category: string) => void;
+  retryingCategory?: string | null;
+  onUpdateAttractionSelection?: (payload: {
+    attraction_id: string;
+    name: string;
+    category?: string | null;
+    state: AttractionUserState;
+  }) => void;
+  updatingAttractionId?: string | null;
+  onGoToResearch?: () => void;
+}) {
   const { active, failed, hasResult } = researchViewState(research);
   const attractions = research.result?.attractions ?? [];
   const experiences = research.result?.localExperiences ?? [];
   const dayTrips = research.result?.dayTrips ?? [];
   const destination = research.result?.destination;
-  const hasAny = attractions.length > 0 || experiences.length > 0 || dayTrips.length > 0;
+  const selections = research.attractionSelections ?? [];
+  const selectionsById: Record<string, AttractionSelectionStatus> = {};
+  for (const sel of selections) {
+    selectionsById[sel.attractionId] = sel;
+  }
+  const unconfirmedSelections = selections.filter((sel) => sel.isUnconfirmed);
+  const hasAny =
+    attractions.length > 0 || experiences.length > 0 || dayTrips.length > 0;
+  const attractionsBusy = retryingCategory === 'attractions' || active;
 
   if (loading) {
     return (
@@ -237,22 +379,123 @@ export function AttractionsView({
   return (
     <SectionShell
       title="Attractions"
-      description="Landmarks, local experiences, and day trips organized with hours and discovery links"
+      description="Landmarks, local experiences, and day trips — select your must-visit picks for itinerary planning"
     >
       {(active || failed) && (
         <div className="mb-4">
           <ResearchProgress
             status={research.job?.status ?? null}
-            onRetry={onRetryResearch}
+            targetCategory={research.job?.targetCategory ?? null}
+            failureReason={research.job?.failureReason ?? null}
+            hasPreviousResult={hasResult}
+            onRetry={
+              onRetryCategory
+                ? () => onRetryCategory('attractions')
+                : onRetryResearch
+            }
           />
         </div>
       )}
+      {unconfirmedSelections.length > 0 && (
+        <Alert className="mb-4 w-full max-w-3xl">
+          <AlertTriangle className="size-4" />
+          <AlertTitle>Saved attractions needing review</AlertTitle>
+          <AlertDescription className="flex flex-col gap-2">
+            <span>
+              These saved picks were not found in the latest research update. We
+              kept your choices so nothing was lost.
+            </span>
+            <div className="flex flex-wrap gap-2">
+              {unconfirmedSelections.map((sel) => (
+                <div
+                  key={sel.attractionId}
+                  className="border-border bg-muted/40 flex items-center gap-2 rounded-md border px-2.5 py-1 text-xs"
+                >
+                  <span className="font-medium">{sel.name}</span>
+                  <Badge variant="outline">Unconfirmed after refresh</Badge>
+                  {onUpdateAttractionSelection && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={updatingAttractionId === sel.attractionId}
+                      onClick={() =>
+                        onUpdateAttractionSelection({
+                          attraction_id: sel.attractionId,
+                          name: sel.name,
+                          category: sel.category,
+                          state: 'recommended',
+                        })
+                      }
+                      className="h-6 px-1.5 text-[11px]"
+                    >
+                      Remove
+                    </Button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </AlertDescription>
+        </Alert>
+      )}
       {hasAny ? (
         <Card className="w-full max-w-3xl">
-          <CardContent className="flex flex-col gap-6 pt-6">
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant="secondary">
+                {attractions.length} attraction
+                {attractions.length === 1 ? '' : 's'}
+              </Badge>
+              {selections.length > 0 && (
+                <Badge variant="outline">
+                  {selections.filter((s) => s.state !== 'excluded').length} saved
+                  picks
+                </Badge>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {onGoToResearch && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={onGoToResearch}
+                >
+                  Back to research
+                </Button>
+              )}
+              {onRetryCategory && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={attractionsBusy}
+                  onClick={() => onRetryCategory('attractions')}
+                >
+                  <RefreshCw
+                    className={`mr-1.5 size-3.5 ${
+                      attractionsBusy ? 'animate-spin' : ''
+                    }`}
+                  />
+                  {attractionsBusy ? 'Refreshing...' : 'Refresh attractions'}
+                </Button>
+              )}
+            </div>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-6 pt-2">
             <ResearchAttractions
               attractions={attractions}
               destination={destination}
+              showEmptyAlert
+              onRetryAttractions={
+                onRetryCategory
+                  ? () => onRetryCategory('attractions')
+                  : onRetryResearch
+              }
+              retryingAttractions={attractionsBusy}
+              selectionsById={selectionsById}
+              onUpdateSelection={onUpdateAttractionSelection}
+              updatingAttractionId={updatingAttractionId}
             />
             <ResearchLocalExperiences
               experiences={experiences}
@@ -272,13 +515,26 @@ export function AttractionsView({
             title={hasResult ? 'No attractions found' : 'Attractions are not ready'}
             description={
               hasResult
-                ? 'The research did not return attraction suggestions.'
+                ? 'This research run did not return attractions yet. Retry attraction discovery or return to the assistant.'
                 : 'Research your destination first, then attractions will appear here.'
             }
             action={
-              <Button type="button" variant="outline" onClick={onGoToChat}>
-                Back to the assistant
-              </Button>
+              <div className="flex flex-wrap justify-center gap-2">
+                {hasResult && onRetryCategory && (
+                  <Button
+                    type="button"
+                    variant="default"
+                    disabled={attractionsBusy}
+                    onClick={() => onRetryCategory('attractions')}
+                  >
+                    <RefreshCw className="mr-1.5 size-3.5" />
+                    Retry attractions
+                  </Button>
+                )}
+                <Button type="button" variant="outline" onClick={onGoToChat}>
+                  Back to the assistant
+                </Button>
+              </div>
             }
           />
         )
@@ -336,9 +592,18 @@ export function BudgetView({
   const itineraryBudgetMeta = activeItinerary?.generationMetadata?.budget_analysis as
     | {
         total_estimated_cost?: number;
+        per_person_estimate?: number | null;
+        budget_limit?: number | null;
         currency?: string;
         completeness_status?: string;
         is_within_budget?: boolean | null;
+        deviation_amount?: number;
+        deviation_percentage?: number;
+        remaining_budget?: number | null;
+        nights?: number | null;
+        rooms?: number | null;
+        travellers?: number;
+        assumptions?: string[];
         missing_categories?: string[];
         explanation?: string;
         suggestions?: string[];
@@ -347,11 +612,40 @@ export function BudgetView({
           amount: number;
           percentage: number;
           currency?: string;
+          scope?: string;
+          pricing_basis?: string | null;
+          unit_amount?: number | null;
+          nights?: number | null;
+          rooms?: number | null;
+          travellers?: number | null;
+          price_source?: string | null;
+          calculation_label?: string | null;
+          assumption_note?: string | null;
           is_missing?: boolean;
           note?: string | null;
         }>;
       }
     | undefined;
+
+  const metaCurrency =
+    itineraryBudgetMeta?.currency ?? activeItinerary?.currency ?? 'USD';
+  const metaPerPerson = formatResearchMoney(
+    itineraryBudgetMeta?.per_person_estimate ?? null,
+    metaCurrency
+  );
+  const metaTarget = formatResearchMoney(
+    itineraryBudgetMeta?.budget_limit ?? null,
+    metaCurrency
+  );
+  const metaRemaining = formatResearchMoney(
+    itineraryBudgetMeta?.remaining_budget ?? null,
+    metaCurrency
+  );
+  const metaOver =
+    itineraryBudgetMeta?.deviation_amount &&
+    itineraryBudgetMeta.deviation_amount > 0
+      ? formatResearchMoney(itineraryBudgetMeta.deviation_amount, metaCurrency)
+      : null;
 
   return (
     <SectionShell
@@ -385,22 +679,55 @@ export function BudgetView({
             </CardHeader>
             <CardContent className="flex flex-col gap-4">
               <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <span className="text-foreground text-xl font-bold">
-                  {formatResearchMoney(
-                    itineraryBudgetMeta.total_estimated_cost ?? activeItinerary?.totalCost ?? null,
-                    itineraryBudgetMeta.currency ?? activeItinerary?.currency ?? 'USD'
-                  ) ?? 'Unavailable'}
-                </span>
+                <div className="flex flex-wrap items-baseline gap-3">
+                  <span className="text-foreground text-xl font-bold">
+                    {formatResearchMoney(
+                      itineraryBudgetMeta.total_estimated_cost ?? activeItinerary?.totalCost ?? null,
+                      metaCurrency
+                    ) ?? 'Unavailable'}
+                  </span>
+                  {metaPerPerson && (itineraryBudgetMeta.travellers ?? 1) > 1 && (
+                    <span className="text-muted-foreground text-xs">
+                      ({metaPerPerson} / person)
+                    </span>
+                  )}
+                </div>
                 {itineraryBudgetMeta.is_within_budget === true && (
                   <Badge variant="secondary" className="gap-1">
                     <CheckCircle2 className="size-3" />
-                    Within budget
+                    Within budget{metaRemaining ? ` (${metaRemaining} buffer)` : ''}
                   </Badge>
                 )}
                 {itineraryBudgetMeta.is_within_budget === false && (
-                  <Badge variant="destructive">Exceeds target budget</Badge>
+                  <Badge variant="destructive">
+                    Exceeds target budget{metaOver ? ` by ${metaOver}` : ''}
+                  </Badge>
                 )}
               </div>
+
+              {metaTarget && (
+                <div className="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                  <span>Target budget: {metaTarget}</span>
+                  {metaRemaining && itineraryBudgetMeta.is_within_budget === true && (
+                    <span>Remaining: {metaRemaining}</span>
+                  )}
+                  {metaOver && itineraryBudgetMeta.is_within_budget === false && (
+                    <span>Over target: +{metaOver}</span>
+                  )}
+                </div>
+              )}
+
+              {itineraryBudgetMeta.missing_categories &&
+                itineraryBudgetMeta.missing_categories.length > 0 && (
+                  <Alert>
+                    <AlertTitle>Unpriced budget categories</AlertTitle>
+                    <AlertDescription className="text-xs">
+                      Missing or unverified:{' '}
+                      {itineraryBudgetMeta.missing_categories.join(', ')}. Verify
+                      live prices before finalizing.
+                    </AlertDescription>
+                  </Alert>
+                )}
 
               {itineraryBudgetMeta.explanation && (
                 <p className="text-muted-foreground text-xs leading-relaxed">
@@ -410,22 +737,54 @@ export function BudgetView({
 
               {itineraryBudgetMeta.breakdown && itineraryBudgetMeta.breakdown.length > 0 && (
                 <ItemGroup className="gap-2">
-                  {itineraryBudgetMeta.breakdown.map((b) => (
-                    <Item key={b.category} variant="outline" size="sm">
-                      <ItemContent>
-                        <ItemTitle>{b.category}</ItemTitle>
-                        {b.note && <ItemDescription>{b.note}</ItemDescription>}
-                      </ItemContent>
-                      <span className="text-sm font-medium">
-                        {b.is_missing
-                          ? 'Unverified'
-                          : (formatResearchMoney(
-                              b.amount,
-                              b.currency ?? itineraryBudgetMeta.currency ?? 'USD'
-                            ) ?? '—')}
-                      </span>
-                    </Item>
-                  ))}
+                  {itineraryBudgetMeta.breakdown.map((b) => {
+                    const basisLabel = formatPricingBasisLabel(
+                      b.pricing_basis ?? b.scope
+                    );
+                    const sourceLabel = formatPriceSourceLabel(b.price_source);
+                    return (
+                      <Item key={b.category} variant="outline" size="sm">
+                        <ItemContent>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <ItemTitle>{b.category}</ItemTitle>
+                            {basisLabel && !b.is_missing && (
+                              <Badge
+                                variant="outline"
+                                className="text-[10px] font-normal"
+                              >
+                                {basisLabel}
+                              </Badge>
+                            )}
+                            {sourceLabel && (
+                              <Badge
+                                variant="secondary"
+                                className="text-[10px] font-normal"
+                              >
+                                {sourceLabel}
+                              </Badge>
+                            )}
+                          </div>
+                          {b.calculation_label && !b.is_missing && (
+                            <ItemDescription className="text-foreground/85 font-medium">
+                              {b.calculation_label}
+                            </ItemDescription>
+                          )}
+                          {b.assumption_note && (
+                            <ItemDescription>{b.assumption_note}</ItemDescription>
+                          )}
+                          {b.note && <ItemDescription>{b.note}</ItemDescription>}
+                        </ItemContent>
+                        <span className="text-sm font-medium">
+                          {b.is_missing
+                            ? 'Unverified'
+                            : (formatResearchMoney(
+                                b.amount,
+                                b.currency ?? metaCurrency
+                              ) ?? '—')}
+                        </span>
+                      </Item>
+                    );
+                  })}
                 </ItemGroup>
               )}
 

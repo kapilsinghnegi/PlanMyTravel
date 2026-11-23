@@ -224,6 +224,20 @@ def parse_duration_days(value: int | str | None) -> int | None:
     return amount if 1 <= amount <= 365 else None
 
 
+def parse_duration_nights(value: int | str | None) -> int | None:
+    parsed = _coerce_int(value)
+    if parsed is None:
+        return None
+    return parsed if 1 <= parsed <= 365 else None
+
+
+def parse_rooms(value: int | str | None) -> int | None:
+    parsed = _coerce_int(value)
+    if parsed is None:
+        return None
+    return parsed if 1 <= parsed <= 20 else None
+
+
 def parse_travellers(value: int | str | None) -> int | None:
     if value is None:
         return None
@@ -542,6 +556,10 @@ def normalize_update(update: RequirementUpdate) -> dict[str, Any]:
         duration = parse_duration_days(update.duration_days)
         if duration:
             result["duration_days"] = duration
+    if update.duration_nights is not None:
+        nights = parse_duration_nights(update.duration_nights)
+        if nights:
+            result["duration_nights"] = nights
     if update.travel_dates is not None:
         dates = _normalize_travel_dates(update.travel_dates)
         if dates:
@@ -552,6 +570,10 @@ def normalize_update(update: RequirementUpdate) -> dict[str, Any]:
         travellers = parse_travellers(update.travellers)
         if travellers:
             result["travellers"] = travellers
+    if update.rooms is not None:
+        rooms = parse_rooms(update.rooms)
+        if rooms:
+            result["rooms"] = rooms
     if update.budget is not None:
         budget = _normalize_budget(update.budget)
         if budget and (budget.amount is not None or budget.currency is not None):
@@ -628,8 +650,12 @@ def apply_patch(current: TripRequirements, patch: RequirementsPatch) -> TripRequ
         value = getattr(patch, field)
         if field == "duration_days":
             data[field] = parse_duration_days(value) if value is not None else None
+        elif field == "duration_nights":
+            data[field] = parse_duration_nights(value) if value is not None else None
         elif field == "travellers":
             data[field] = parse_travellers(value) if value is not None else None
+        elif field == "rooms":
+            data[field] = parse_rooms(value) if value is not None else None
         elif field == "budget":
             normalized = _normalize_budget(value) if value is not None else None
             data[field] = normalized.model_dump() if normalized else None

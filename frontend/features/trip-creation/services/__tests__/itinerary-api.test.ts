@@ -7,8 +7,10 @@ import {
   createItineraryCheckpoint,
   createItineraryProposal,
   deleteItineraryActivity,
+  exportItineraryVersion,
   finalizeItinerary,
   getActiveItinerary,
+  getItineraryPublicationStatus,
   getLatestItineraryJob,
   listItineraryVersions,
   moveItineraryActivity,
@@ -17,6 +19,7 @@ import {
   reorderItineraryActivities,
   restoreItineraryVersion,
   reviseItineraryProposal,
+  saveItineraryCheckpoint,
   startItineraryGeneration,
   submitAttractionReview,
   updateItinerary,
@@ -345,12 +348,21 @@ describe('itinerary API client methods', () => {
       expect.any(Object)
     );
 
+    await saveItineraryCheckpoint('trip-1', 'itin-1', 'guest-1', {
+      operations: [],
+      expected_version_number: 2,
+      idempotency_key: 'save-k1',
+    });
+    await getItineraryPublicationStatus('trip-1', 'guest-1');
+    await exportItineraryVersion('trip-1', 'itin-1', 'guest-1');
     await createItineraryCheckpoint('trip-1', 'itin-1', 'guest-1', 'Save');
     await restoreItineraryVersion('trip-1', 'itin-1', 'guest-1', 2);
     await finalizeItinerary('trip-1', 'itin-1', 'guest-1', 2);
     await reopenItinerary('trip-1', 'itin-1', 'guest-1', 2);
     await createItineraryProposal('trip-1', 'guest-1', 'Add museum', 2);
-    await approveItineraryProposal('trip-1', 'prop-1', 'guest-1', 2);
+    await approveItineraryProposal('trip-1', 'prop-1', 'guest-1', 2, {
+      'act-1:title': 'allow_ai',
+    });
     await rejectItineraryProposal('trip-1', 'prop-1', 'guest-1');
     await reviseItineraryProposal('trip-1', 'prop-1', 'guest-1', 'Keep afternoon free');
 

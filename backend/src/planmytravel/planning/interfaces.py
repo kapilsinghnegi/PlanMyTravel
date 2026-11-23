@@ -104,6 +104,8 @@ class PlanningConstraints:
     days_count: int
     destination: str
     start_date: date | None = None
+    end_date: date | None = None
+    duration_nights: int | None = None
     departure_location: str | None = None
     budget_amount: float | None = None
     budget_currency: str = "USD"
@@ -111,6 +113,7 @@ class PlanningConstraints:
     interests: list[str] = field(default_factory=list)
     pace: str = "moderate"
     travellers: int = 1
+    rooms: int | None = None
     special_requirements: list[str] = field(default_factory=list)
     preferred_area: str | None = None
     restaurants: list[dict[str, Any]] = field(default_factory=list)

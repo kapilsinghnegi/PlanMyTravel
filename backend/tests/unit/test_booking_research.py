@@ -347,18 +347,25 @@ def test_budget_excludes_unknown_scope_and_avoids_double_counting_alternatives()
             ),
         }
     )
-    req = _dehradun_requirements()  # 5 days -> 4 nights, 2 travellers -> 1 room
-    content = assemble_research(draft, [_source("s1")], req)
-
-    # Food (1000*5=5000) + Hotel A (3000*4*1=12000) + Train (1000*2=2000) = 19,000 INR
+    # Explicit range Dec 10 -> Dec 15 = 5 nights:
+    # Food (1000*5=5000) + Hotel A (3000*5*1=15000) + Train (1000*2=2000) = 22,000 INR
     # Unknown-scope Activities (9999) is excluded; Hotel B & Flight are NOT double-counted!
-    assert content.budget.total_estimate == 19000.0
+    req_dates = _dehradun_requirements(with_dates=True)
+    content = assemble_research(draft, [_source("s1")], req_dates)
+    assert content.budget.total_estimate == 22000.0
     assert content.booking_selection_note is not None
     assert "Hotel A" in content.booking_selection_note
 
-    # Switching selection to Hotel B (5000/night -> 20,000) updates total cleanly to 27,000 INR
+    # Switching selection to Hotel B (5000/night -> 25,000) updates total cleanly to 32,000 INR
     hotel_b_id = next(h.id for h in content.accommodation.hotels if h.name == "Hotel B")
-    updated = apply_booking_selection(content, req, hotel_id=hotel_b_id)
-    assert updated.budget.total_estimate == 27000.0
+    updated = apply_booking_selection(content, req_dates, hotel_id=hotel_b_id)
+    assert updated.budget.total_estimate == 32000.0
     assert updated.booking_selection_note is not None
     assert "Hotel B" in updated.booking_selection_note
+
+    # Missing dates fallback to (duration_days - 1) = 4 nights:
+    # Food (5000) + Hotel A (3000*4=12000) + Train (2000) = 19,000 INR
+    no_dates_content = assemble_research(
+        draft, [_source("s1")], _dehradun_requirements(with_dates=False)
+    )
+    assert no_dates_content.budget.total_estimate == 19000.0

@@ -11,6 +11,7 @@ import {
   CheckCircle2,
   Clock,
   Compass,
+  Download,
   Edit2,
   History,
   Lock,
@@ -47,35 +48,48 @@ import {
   mapVersionSummary,
 } from '@/features/trip-creation/services/itinerary-mapping';
 import {
+  notifyCheckpointSaved,
+  notifyCheckpointSaveFailed,
+  notifyItineraryGenerationStarted,
+  notifyItineraryGenerationStartFailed,
+  notifyProposalApproved,
+  notifyProposalApproveFailed,
+  notifyVersionFinalizationChanged,
+  notifyVersionFinalizationFailed,
+  notifyVersionRestored,
+  notifyVersionRestoreFailed,
+  observeItineraryJob,
+} from '@/features/trip-creation/services/operation-notifications';
+import {
   formatResearchMoney,
   googleImagesSearchUrl,
   researchViewState,
 } from '@/features/trip-creation/services/research-mapping';
 import {
-  addItineraryActivity,
   approveItineraryProposal,
-  createItineraryCheckpoint,
   createItineraryProposal,
-  deleteItineraryActivity,
+  exportItineraryVersion,
   finalizeItinerary,
   getActiveItinerary,
+  getItineraryPublicationStatus,
   getLatestItineraryJob,
   getLatestItineraryProposal,
   listItineraryVersions,
-  moveItineraryActivity,
   rejectItineraryProposal,
   reopenItinerary,
-  reorderItineraryActivities,
   restoreItineraryVersion,
   reviseItineraryProposal,
+  saveItineraryCheckpoint,
   startItineraryGeneration,
   submitAttractionReview,
-  updateItineraryActivity,
-  updateItineraryDay,
+  TripApiError,
   userFacingApiError,
 } from '@/features/trip-creation/services/trip-api';
 import type { ResearchState } from '@/features/trip-creation/types';
 import type {
+  ApiEditOperation,
+  ApiPublicationStatus,
+  ConflictResolutionDecision,
   Itinerary,
   ItineraryActivity,
   ItineraryEditProposal,
@@ -106,9 +120,16 @@ interface ItineraryViewProps {
   isRevisingProposal?: boolean;
   itineraryVersionKey?: number;
   onProposalCreated?: (proposal: ItineraryEditProposal) => void;
-  onApproveProposal?: (proposalId: string) => void | Promise<void>;
+  onApproveProposal?: (
+    proposalId: string,
+    conflictResolutions?: Record<string, ConflictResolutionDecision>,
+    idempotencyKey?: string
+  ) => void | Promise<void>;
   onRejectProposal?: (proposalId: string) => void | Promise<void>;
-  onReviseProposal?: (proposalId: string, feedback: string) => void | Promise<void>;
+  onReviseProposal?: (
+    proposalId: string,
+    feedback: string
+  ) => void | Promise<void>;
   onItineraryChanged?: () => void;
   onGoToChat: () => void;
 }
@@ -120,6 +141,10 @@ const ACTIVE_JOB_STATUSES = new Set([
   'scheduling',
   'validating',
 ]);
+
+function cloneItinerary(it: Itinerary): Itinerary {
+  return structuredClone(it);
+}
 
 export function ItineraryView({
   tripId,
@@ -142,7 +167,16 @@ export function ItineraryView({
   const destination = research.result?.destination || 'your destination';
 
   const [itinerary, setItinerary] = useState<Itinerary | null>(null);
+  const [draftItinerary, setDraftItinerary] = useState<Itinerary | null>(null);
+  const [pendingOps, setPendingOps] = useState<
+    Array<{ op: ApiEditOperation; tempId?: string }>
+  >([]);
+  const [pendingSaveKey, setPendingSaveKey] = useState<string>('');
+  const [isEditingWorkingCopy, setIsEditingWorkingCopy] = useState(false);
+
   const [versions, setVersions] = useState<ItineraryVersionSummary[]>([]);
+  const [publicationStatus, setPublicationStatus] =
+    useState<ApiPublicationStatus | null>(null);
   const [localProposal, setLocalProposal] =
     useState<ItineraryEditProposal | null>(null);
   const [job, setJob] = useState<ItineraryJob | null>(null);
@@ -152,6 +186,7 @@ export function ItineraryView({
   const [isStartingJob, setIsStartingJob] = useState<boolean>(false);
   const [isSubmittingReview, setIsSubmittingReview] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [selectedDayNumber, setSelectedDayNumber] = useState<number>(1);
   const [reloadKey, setReloadKey] = useState<number>(0);
 
@@ -159,6 +194,7 @@ export function ItineraryView({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [isTogglingLifecycle, setIsTogglingLifecycle] = useState(false);
   const [isCheckpointing, setIsCheckpointing] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
 
   // Conversational AI edit prompt bar
   const [aiEditPrompt, setAiEditPrompt] = useState('');
@@ -174,10 +210,12 @@ export function ItineraryView({
   const [editingActivity, setEditingActivity] =
     useState<ItineraryActivity | null>(null);
   const [editingDayOpen, setEditingDayOpen] = useState(false);
-  const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   const displayedProposal =
     activeProposal !== undefined ? activeProposal : localProposal;
+
+  const workingItinerary = draftItinerary ?? itinerary;
+  const hasUnsavedChanges = pendingOps.length > 0;
 
   const triggerReload = useCallback(() => {
     setReloadKey((prev) => prev + 1);
@@ -198,11 +236,14 @@ export function ItineraryView({
 
     const load = async () => {
       try {
-        const [itinData, jobData, versionsData, latestProposal] =
+        const [itinData, jobData, versionsData, pubData, latestProposal] =
           await Promise.all([
             getActiveItinerary(tripId, guestSessionId),
             getLatestItineraryJob(tripId, guestSessionId).catch(() => null),
             listItineraryVersions(tripId, guestSessionId).catch(() => []),
+            getItineraryPublicationStatus(tripId, guestSessionId).catch(
+              () => null
+            ),
             activeProposal === undefined
               ? getLatestItineraryProposal(tripId, guestSessionId).catch(
                   () => null
@@ -215,6 +256,10 @@ export function ItineraryView({
         if (itinData) {
           const mapped = mapItineraryResponse(itinData);
           setItinerary(mapped);
+          setDraftItinerary(mapped);
+          setPendingOps([]);
+          setPendingSaveKey('');
+          setIsEditingWorkingCopy(false);
           if (mapped.days.length > 0) {
             setSelectedDayNumber((prev) =>
               mapped.days.some((d) => d.dayNumber === prev)
@@ -224,15 +269,18 @@ export function ItineraryView({
           }
         } else {
           setItinerary(null);
+          setDraftItinerary(null);
         }
 
         setVersions(versionsData.map(mapVersionSummary));
+        setPublicationStatus(pubData);
         if (activeProposal === undefined) {
           setLocalProposal(
             latestProposal ? mapItineraryProposalResponse(latestProposal) : null
           );
         }
         setJob(jobData);
+        observeItineraryJob(tripId, jobData);
       } catch (err) {
         if (!cancelled) {
           setError(userFacingApiError(err));
@@ -270,20 +318,27 @@ export function ItineraryView({
         if (!isPolling || !latestJob) return;
 
         setJob(latestJob);
+        observeItineraryJob(tripId, latestJob);
 
         if (latestJob.status === 'completed') {
-          const [newItin, newVersions] = await Promise.all([
+          const [newItin, newVersions, pubData] = await Promise.all([
             getActiveItinerary(tripId, guestSessionId),
             listItineraryVersions(tripId, guestSessionId).catch(() => []),
+            getItineraryPublicationStatus(tripId, guestSessionId).catch(
+              () => null
+            ),
           ]);
           if (newItin) {
             const mapped = mapItineraryResponse(newItin);
             setItinerary(mapped);
+            setDraftItinerary(mapped);
+            setPendingOps([]);
             if (mapped.days.length > 0) {
               setSelectedDayNumber(mapped.days[0].dayNumber);
             }
           }
           setVersions(newVersions.map(mapVersionSummary));
+          setPublicationStatus(pubData);
           onItineraryChanged?.();
         }
       } catch {
@@ -303,9 +358,13 @@ export function ItineraryView({
     setError(null);
     try {
       const newJob = await startItineraryGeneration(tripId, guestSessionId);
+      notifyItineraryGenerationStarted(newJob);
       setJob(newJob);
       setItinerary(null);
+      setDraftItinerary(null);
+      setPendingOps([]);
     } catch (err) {
+      notifyItineraryGenerationStartFailed(err);
       setError(userFacingApiError(err));
     } finally {
       setIsStartingJob(false);
@@ -357,9 +416,13 @@ export function ItineraryView({
     }
   };
 
-  const handleProposalApprove = async (proposalId: string) => {
+  const handleProposalApprove = async (
+    proposalId: string,
+    conflictResolutions?: Record<string, ConflictResolutionDecision>,
+    idempotencyKey?: string
+  ) => {
     if (onApproveProposal) {
-      await onApproveProposal(proposalId);
+      await onApproveProposal(proposalId, conflictResolutions, idempotencyKey);
       setReloadKey((k) => k + 1);
       return;
     }
@@ -371,12 +434,23 @@ export function ItineraryView({
         tripId,
         proposalId,
         guestSessionId,
-        itinerary?.versionNumber ?? null
+        itinerary?.versionNumber ?? null,
+        conflictResolutions,
+        idempotencyKey
       );
-      setItinerary(mapItineraryResponse(res.itinerary));
+      const mapped = mapItineraryResponse(res.itinerary);
+      setItinerary(mapped);
+      setDraftItinerary(mapped);
+      setPendingOps([]);
       setLocalProposal(null);
+      notifyProposalApproved(
+        proposalId,
+        mapped.versionNumber,
+        res.checkpoint_created ?? true
+      );
       triggerReload();
     } catch (err) {
+      notifyProposalApproveFailed(err);
       setError(userFacingApiError(err));
     } finally {
       setLocalBusyProposalAction(null);
@@ -424,44 +498,112 @@ export function ItineraryView({
     }
   };
 
+  const queueOperation = (
+    op: ApiEditOperation,
+    mutateDraft: (draft: Itinerary) => void,
+    tempId?: string
+  ) => {
+    const base = draftItinerary ?? itinerary;
+    if (!base) return;
+    const next = cloneItinerary(base);
+    mutateDraft(next);
+    next.activitiesCount = next.days.reduce(
+      (sum, d) => sum + d.activities.length,
+      0
+    );
+    setDraftItinerary(next);
+    setPendingOps((prev) => [...prev, { op, tempId }]);
+    setPendingSaveKey(crypto.randomUUID());
+    setSaveNotice(null);
+    setError(null);
+  };
+
   const handleSaveCheckpoint = async () => {
     if (!tripId || !guestSessionId || !itinerary) return;
     setIsCheckpointing(true);
     setError(null);
+    setSaveNotice(null);
     try {
-      const saved = await createItineraryCheckpoint(
+      const res = await saveItineraryCheckpoint(
         tripId,
         itinerary.id,
         guestSessionId,
-        `Manual checkpoint from v${itinerary.versionNumber}`,
-        itinerary.versionNumber
+        {
+          operations: pendingOps.map((entry) => entry.op),
+          expected_version_number: itinerary.versionNumber,
+          idempotency_key: pendingSaveKey || crypto.randomUUID(),
+        }
       );
-      setItinerary(mapItineraryResponse(saved));
-      triggerReload();
+      const saved = mapItineraryResponse(res.itinerary);
+      setItinerary(saved);
+      setDraftItinerary(saved);
+      setPendingOps([]);
+      setPendingSaveKey('');
+      setIsEditingWorkingCopy(false);
+      notifyCheckpointSaved(saved, res.checkpoint_created, pendingSaveKey);
+      if (res.checkpoint_created) {
+        triggerReload();
+      }
     } catch (err) {
-      setError(userFacingApiError(err));
+      notifyCheckpointSaveFailed(err);
+      if (err instanceof TripApiError && err.status === 409) {
+        setError(
+          `${userFacingApiError(err)} Reload to see the latest version before saving.`
+        );
+      } else {
+        setError(userFacingApiError(err));
+      }
     } finally {
       setIsCheckpointing(false);
     }
   };
 
+  const handleDiscardDraft = () => {
+    if (!itinerary) return;
+    setDraftItinerary(itinerary);
+    setPendingOps([]);
+    setPendingSaveKey('');
+    setIsEditingWorkingCopy(false);
+    setSaveNotice('Discarded unsaved edits.');
+    setError(null);
+  };
+
   const handleRestoreVersion = async (sourceItineraryId: string) => {
     if (!tripId || !guestSessionId) return;
     setError(null);
-    const restored = await restoreItineraryVersion(
-      tripId,
-      sourceItineraryId,
-      guestSessionId,
-      itinerary?.versionNumber ?? null
-    );
-    setItinerary(mapItineraryResponse(restored));
-    triggerReload();
+    setSaveNotice(null);
+    try {
+      const restored = await restoreItineraryVersion(
+        tripId,
+        sourceItineraryId,
+        guestSessionId,
+        itinerary?.versionNumber ?? null,
+        crypto.randomUUID()
+      );
+      const mapped = mapItineraryResponse(restored);
+      setItinerary(mapped);
+      setDraftItinerary(mapped);
+      setPendingOps([]);
+      setIsEditingWorkingCopy(false);
+      notifyVersionRestored(mapped);
+      triggerReload();
+    } catch (err) {
+      notifyVersionRestoreFailed(err);
+      throw err;
+    }
   };
 
   const handleToggleFinalized = async () => {
     if (!tripId || !guestSessionId || !itinerary) return;
+    if (hasUnsavedChanges) {
+      setError(
+        'Save or discard your pending edits before changing finalization state.'
+      );
+      return;
+    }
     setIsTogglingLifecycle(true);
     setError(null);
+    setSaveNotice(null);
     try {
       const updated =
         itinerary.status === 'finalized'
@@ -477,60 +619,209 @@ export function ItineraryView({
               guestSessionId,
               itinerary.versionNumber
             );
-      setItinerary(mapItineraryResponse(updated));
+      const mapped = mapItineraryResponse(updated);
+      setItinerary(mapped);
+      setDraftItinerary(mapped);
+      notifyVersionFinalizationChanged(mapped);
       triggerReload();
     } catch (err) {
+      notifyVersionFinalizationFailed(err);
       setError(userFacingApiError(err));
     } finally {
       setIsTogglingLifecycle(false);
     }
   };
 
-  const handleSaveActivityDialog = async (payload: ActivityFormPayload) => {
+  const handleExportVersion = async () => {
     if (!tripId || !guestSessionId || !itinerary) return;
-    setIsSavingEdit(true);
+    setIsExporting(true);
     setError(null);
     try {
-      if (activityDialogMode === 'create') {
-        await addItineraryActivity(
-          tripId,
-          itinerary.id,
-          payload.target_day_number,
-          guestSessionId,
-          {
+      const exported = await exportItineraryVersion(
+        tripId,
+        itinerary.id,
+        guestSessionId
+      );
+      const blob = new Blob([JSON.stringify(exported, null, 2)], {
+        type: 'application/json',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `itinerary-v${exported.version_number}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setSaveNotice(
+        `Exported version v${exported.version_number} (${
+          exported.is_currently_finalized ? 'Finalized' : 'Draft'
+        }).`
+      );
+    } catch (err) {
+      setError(userFacingApiError(err));
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const handleSaveActivityDialog = async (payload: ActivityFormPayload) => {
+    if (!workingItinerary) return;
+    if (activityDialogMode === 'create') {
+      const tempId = `draft-${crypto.randomUUID()}`;
+      queueOperation(
+        {
+          operation_type: 'ADD_ACTIVITY',
+          day_number: payload.target_day_number,
+          title: payload.title,
+          activity_type: payload.activity_type,
+          start_time: payload.start_time,
+          end_time: payload.end_time,
+          location_name: payload.location_name,
+          cost_amount: payload.cost_amount,
+          currency: payload.currency,
+          description: payload.description,
+          is_custom: true,
+          is_must_visit: payload.is_must_visit,
+        },
+        (draft) => {
+          const day = draft.days.find(
+            (d) => d.dayNumber === payload.target_day_number
+          );
+          if (!day) return;
+          day.activities.push({
+            id: tempId,
+            dayId: day.id,
+            orderIndex: day.activities.length,
             title: payload.title,
-            activity_type: payload.activity_type,
-            start_time: payload.start_time,
-            end_time: payload.end_time,
-            location_name: payload.location_name,
-            cost_amount: payload.cost_amount,
-            currency: payload.currency,
             description: payload.description,
-            is_custom: true,
-            is_must_visit: payload.is_must_visit,
-            expected_version_number: itinerary.versionNumber,
+            activityType: payload.activity_type,
+            startTime: payload.start_time,
+            endTime: payload.end_time,
+            durationMinutes: null,
+            locationName: payload.location_name,
+            locationAddress: null,
+            latitude: null,
+            longitude: null,
+            costAmount: payload.cost_amount,
+            currency: payload.currency,
+            sourceEvidenceIds: [],
+            isCustom: true,
+            isManuallyEdited: false,
+            manuallyEditedFields: [],
+            isMustVisit: payload.is_must_visit,
+            metadata: {},
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          });
+          day.activityCount = day.activities.length;
+        },
+        tempId
+      );
+      setSelectedDayNumber(payload.target_day_number);
+    } else if (activityDialogMode === 'edit' && editingActivity) {
+      const targetId = editingActivity.id;
+      const isPersisted = !targetId.startsWith('draft-');
+      if (!isPersisted) {
+        const base = draftItinerary ?? itinerary;
+        if (base) {
+          const next = cloneItinerary(base);
+          const src = next.days.find((d) =>
+            d.activities.some((a) => a.id === targetId)
+          );
+          const dst = next.days.find(
+            (d) => d.dayNumber === payload.target_day_number
+          );
+          if (src && dst) {
+            const idx = src.activities.findIndex((a) => a.id === targetId);
+            if (idx >= 0) {
+              const [item] = src.activities.splice(idx, 1);
+              item.dayId = dst.id;
+              item.title = payload.title;
+              item.activityType = payload.activity_type;
+              item.startTime = payload.start_time;
+              item.endTime = payload.end_time;
+              item.locationName = payload.location_name;
+              item.costAmount = payload.cost_amount;
+              item.currency = payload.currency;
+              item.description = payload.description;
+              item.isMustVisit = payload.is_must_visit;
+              dst.activities.push(item);
+              src.activityCount = src.activities.length;
+              dst.activityCount = dst.activities.length;
+            }
           }
-        );
-      } else if (activityDialogMode === 'edit' && editingActivity) {
+          next.activitiesCount = next.days.reduce(
+            (sum, d) => sum + d.activities.length,
+            0
+          );
+          setDraftItinerary(next);
+          setPendingOps((prev) =>
+            prev.map((entry) =>
+              entry.tempId === targetId
+                ? {
+                    ...entry,
+                    op: {
+                      ...entry.op,
+                      day_number: payload.target_day_number,
+                      title: payload.title,
+                      activity_type: payload.activity_type,
+                      start_time: payload.start_time,
+                      end_time: payload.end_time,
+                      location_name: payload.location_name,
+                      cost_amount: payload.cost_amount,
+                      currency: payload.currency,
+                      description: payload.description,
+                      is_must_visit: payload.is_must_visit,
+                    },
+                  }
+                : entry
+            )
+          );
+          setPendingSaveKey(crypto.randomUUID());
+          setSaveNotice(null);
+          setSelectedDayNumber(payload.target_day_number);
+        }
+      } else {
         if (payload.target_day_number !== selectedDayNumber) {
-          await moveItineraryActivity(
-            tripId,
-            itinerary.id,
-            editingActivity.id,
-            guestSessionId,
+          queueOperation(
             {
+              operation_type: 'MOVE_ACTIVITY',
+              activity_id: targetId,
               target_day_number: payload.target_day_number,
-              expected_version_number: itinerary.versionNumber,
+              start_time: payload.start_time,
+              end_time: payload.end_time,
+            },
+            (draft) => {
+              const src = draft.days.find((d) =>
+                d.activities.some((a) => a.id === targetId)
+              );
+              const dst = draft.days.find(
+                (d) => d.dayNumber === payload.target_day_number
+              );
+              if (!src || !dst) return;
+              const idx = src.activities.findIndex((a) => a.id === targetId);
+              if (idx < 0) return;
+              const [moved] = src.activities.splice(idx, 1);
+              moved.title = payload.title;
+              moved.activityType = payload.activity_type;
+              moved.startTime = payload.start_time;
+              moved.endTime = payload.end_time;
+              moved.locationName = payload.location_name;
+              moved.costAmount = payload.cost_amount;
+              moved.currency = payload.currency;
+              moved.description = payload.description;
+              moved.isMustVisit = payload.is_must_visit;
+              moved.isManuallyEdited = true;
+              dst.activities.push(moved);
+              src.activityCount = src.activities.length;
+              dst.activityCount = dst.activities.length;
             }
           );
           setSelectedDayNumber(payload.target_day_number);
         }
-        await updateItineraryActivity(
-          tripId,
-          itinerary.id,
-          editingActivity.id,
-          guestSessionId,
+        queueOperation(
           {
+            operation_type: 'UPDATE_ACTIVITY',
+            activity_id: targetId,
             title: payload.title,
             activity_type: payload.activity_type,
             start_time: payload.start_time,
@@ -540,18 +831,29 @@ export function ItineraryView({
             currency: payload.currency,
             description: payload.description,
             is_must_visit: payload.is_must_visit,
-            expected_version_number: itinerary.versionNumber,
+          },
+          (draft) => {
+            for (const day of draft.days) {
+              const found = day.activities.find((a) => a.id === targetId);
+              if (found) {
+                found.title = payload.title;
+                found.activityType = payload.activity_type;
+                found.startTime = payload.start_time;
+                found.endTime = payload.end_time;
+                found.locationName = payload.location_name;
+                found.costAmount = payload.cost_amount;
+                found.currency = payload.currency;
+                found.description = payload.description;
+                found.isMustVisit = payload.is_must_visit;
+                found.isManuallyEdited = true;
+              }
+            }
           }
         );
       }
-      setActivityDialogMode(null);
-      setEditingActivity(null);
-      triggerReload();
-    } catch (err) {
-      setError(userFacingApiError(err));
-    } finally {
-      setIsSavingEdit(false);
     }
+    setActivityDialogMode(null);
+    setEditingActivity(null);
   };
 
   const handleSaveDayDialog = async (payload: {
@@ -560,71 +862,97 @@ export function ItineraryView({
     description: string | null;
     notes: string | null;
   }) => {
-    if (!tripId || !guestSessionId || !itinerary) return;
-    setIsSavingEdit(true);
-    setError(null);
-    try {
-      await updateItineraryDay(
-        tripId,
-        itinerary.id,
-        selectedDayNumber,
-        guestSessionId,
-        {
-          ...payload,
-          expected_version_number: itinerary.versionNumber,
+    queueOperation(
+      {
+        operation_type: 'UPDATE_DAY',
+        day_number: selectedDayNumber,
+        day_title: payload.title,
+        day_date: payload.date,
+        day_description: payload.description,
+        day_notes: payload.notes,
+      },
+      (draft) => {
+        const day = draft.days.find((d) => d.dayNumber === selectedDayNumber);
+        if (!day) return;
+        day.title = payload.title;
+        day.date = payload.date;
+        day.description = payload.description;
+        day.notes = payload.notes;
+      }
+    );
+    setEditingDayOpen(false);
+  };
+
+  const handleDeleteActivity = (activityId: string) => {
+    if (activityId.startsWith('draft-')) {
+      // Remove draft-only item from both working snapshot and queued ADD_ACTIVITY ops
+      const base = draftItinerary ?? itinerary;
+      if (!base) return;
+      const next = cloneItinerary(base);
+      for (const day of next.days) {
+        day.activities = day.activities.filter((a) => a.id !== activityId);
+        day.activityCount = day.activities.length;
+      }
+      next.activitiesCount = next.days.reduce(
+        (sum, d) => sum + d.activities.length,
+        0
+      );
+      setDraftItinerary(next);
+      setPendingOps((prev) =>
+        prev.filter((entry) => entry.tempId !== activityId)
+      );
+      setPendingSaveKey(crypto.randomUUID());
+      setSaveNotice(null);
+      return;
+    }
+    queueOperation(
+      {
+        operation_type: 'REMOVE_ACTIVITY',
+        activity_id: activityId,
+      },
+      (draft) => {
+        for (const day of draft.days) {
+          day.activities = day.activities.filter((a) => a.id !== activityId);
+          day.activityCount = day.activities.length;
         }
-      );
-      setEditingDayOpen(false);
-      triggerReload();
-    } catch (err) {
-      setError(userFacingApiError(err));
-    } finally {
-      setIsSavingEdit(false);
-    }
+      }
+    );
   };
 
-  const handleDeleteActivity = async (activityId: string) => {
-    if (!tripId || !guestSessionId || !itinerary) return;
-    setError(null);
-    try {
-      await deleteItineraryActivity(
-        tripId,
-        itinerary.id,
-        activityId,
-        guestSessionId
-      );
-      triggerReload();
-    } catch (err) {
-      setError(userFacingApiError(err));
-    }
-  };
-
-  const handleMoveOrder = async (
+  const handleMoveOrder = (
     dayNumber: number,
     activities: ItineraryActivity[],
     index: number,
     direction: -1 | 1
   ) => {
-    if (!tripId || !guestSessionId || !itinerary) return;
     const swapIdx = index + direction;
     if (swapIdx < 0 || swapIdx >= activities.length) return;
     const reordered = [...activities];
     const [moved] = reordered.splice(index, 1);
     reordered.splice(swapIdx, 0, moved);
-    setError(null);
-    try {
-      await reorderItineraryActivities(
-        tripId,
-        itinerary.id,
-        dayNumber,
-        guestSessionId,
-        reordered.map((a) => a.id),
-        itinerary.versionNumber
+    const orderedPersistedIds = reordered
+      .filter((a) => !a.id.startsWith('draft-'))
+      .map((a) => a.id);
+
+    if (orderedPersistedIds.length !== reordered.length) {
+      setError(
+        'Save pending new activities before reordering mixed draft items.'
       );
-      triggerReload();
-    } catch (err) {
-      setError(userFacingApiError(err));
+      return;
     }
+
+    queueOperation(
+      {
+        operation_type: 'REORDER_ACTIVITIES',
+        day_number: dayNumber,
+        ordered_activity_ids: orderedPersistedIds,
+      },
+      (draft) => {
+        const day = draft.days.find((d) => d.dayNumber === dayNumber);
+        if (!day) return;
+        day.activities = reordered.map((a, idx) => ({ ...a, orderIndex: idx }));
+      }
+    );
   };
 
   if (loading || isLoading) {
@@ -649,17 +977,18 @@ export function ItineraryView({
   }
 
   const selectedDay =
-    itinerary?.days.find((d) => d.dayNumber === selectedDayNumber) ??
-    itinerary?.days[0] ??
+    workingItinerary?.days.find((d) => d.dayNumber === selectedDayNumber) ??
+    workingItinerary?.days[0] ??
     null;
 
-  const isFinalized = itinerary?.status === 'finalized';
+  const isFinalized = Boolean(itinerary?.isCurrentlyFinalized);
+  const canEditWorkingCopy = !isFinalized || isEditingWorkingCopy;
   const isAwaitingReview =
     job?.status === 'awaiting_attraction_review' &&
     (job.shortlist?.length ?? 0) > 0;
   const isJobRunning = job !== null && ACTIVE_JOB_STATUSES.has(job.status);
 
-  const dayDetailsMap = (itinerary?.generationMetadata?.day_details ??
+  const dayDetailsMap = (workingItinerary?.generationMetadata?.day_details ??
     {}) as Record<
     string,
     {
@@ -679,7 +1008,7 @@ export function ItineraryView({
   const selectedDayMeta = selectedDay
     ? dayDetailsMap[String(selectedDay.dayNumber)]
     : undefined;
-  const budgetMeta = itinerary?.generationMetadata?.budget_analysis as
+  const budgetMeta = workingItinerary?.generationMetadata?.budget_analysis as
     | {
         is_within_budget?: boolean | null;
         completeness_status?: string;
@@ -687,9 +1016,9 @@ export function ItineraryView({
         suggestions?: string[];
       }
     | undefined;
-  const feasibilityScore = itinerary?.generationMetadata?.feasibility_score as
-    | number
-    | undefined;
+  const feasibilityScore = workingItinerary?.generationMetadata
+    ?.feasibility_score as number | undefined;
+  const statusMeta = itinerary ? itineraryStatusLabel(itinerary) : null;
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -697,7 +1026,7 @@ export function ItineraryView({
         <div className="min-w-0">
           <h2 className="text-lg font-bold">Itinerary</h2>
           <p className="text-muted-foreground text-sm">
-            Edit directly or collaborate with AI while preserving your changes
+            Save versions, compare changes, and finalize your trip plan
           </p>
         </div>
         {itinerary && (
@@ -711,22 +1040,24 @@ export function ItineraryView({
                 className="shrink-0 gap-1.5"
               >
                 <History className="size-3.5" />
-                Versions ({versions.length})
+                History ({versions.length})
               </Button>
             )}
-            {!isFinalized && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={isCheckpointing}
-                onClick={handleSaveCheckpoint}
-                className="shrink-0 gap-1.5"
-              >
-                <BookmarkPlus className="size-3.5" />
-                {isCheckpointing ? 'Saving...' : 'Save Checkpoint'}
-              </Button>
-            )}
+            <Button
+              type="button"
+              variant={hasUnsavedChanges ? 'default' : 'outline'}
+              size="sm"
+              disabled={isCheckpointing}
+              onClick={() => void handleSaveCheckpoint()}
+              className="shrink-0 gap-1.5"
+            >
+              <BookmarkPlus className="size-3.5" />
+              {isCheckpointing
+                ? 'Saving...'
+                : hasUnsavedChanges
+                  ? `Save Checkpoint (${pendingOps.length})`
+                  : 'Save Checkpoint'}
+            </Button>
             <Button
               type="button"
               variant={isFinalized ? 'outline' : 'default'}
@@ -738,7 +1069,7 @@ export function ItineraryView({
               {isFinalized ? (
                 <>
                   <Unlock className="size-3.5" />
-                  {isTogglingLifecycle ? 'Reopening...' : 'Reopen Itinerary'}
+                  {isTogglingLifecycle ? 'Reopening...' : 'Reopen Draft'}
                 </>
               ) : (
                 <>
@@ -747,19 +1078,33 @@ export function ItineraryView({
                 </>
               )}
             </Button>
-            {hasResult && !isJobRunning && !isAwaitingReview && !isFinalized && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={isStartingJob}
-                onClick={handleStartGeneration}
-                className="shrink-0 gap-1.5"
-              >
-                <RefreshCw className="size-3.5" />
-                {isStartingJob ? 'Starting...' : 'Regenerate'}
-              </Button>
-            )}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={isExporting}
+              onClick={() => void handleExportVersion()}
+              className="shrink-0 gap-1.5"
+            >
+              <Download className="size-3.5" />
+              Export v{itinerary.versionNumber}
+            </Button>
+            {hasResult &&
+              !isJobRunning &&
+              !isAwaitingReview &&
+              !isFinalized && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={isStartingJob}
+                  onClick={handleStartGeneration}
+                  className="shrink-0 gap-1.5"
+                >
+                  <RefreshCw className="size-3.5" />
+                  {isStartingJob ? 'Starting...' : 'Regenerate'}
+                </Button>
+              )}
           </div>
         )}
       </div>
@@ -780,7 +1125,25 @@ export function ItineraryView({
                 onClick={handleRetry}
               >
                 <RotateCcw className="size-3.5" />
-                Retry
+                Refresh
+              </Button>
+            </AlertDescription>
+          </Alert>
+        )}
+
+        {saveNotice && (
+          <Alert className="mx-auto mb-4 w-full max-w-3xl">
+            <CheckCircle2 className="size-4" />
+            <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+              <span>{saveNotice}</span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setSaveNotice(null)}
+                className="h-6 px-2 text-xs"
+              >
+                Dismiss
               </Button>
             </AlertDescription>
           </Alert>
@@ -816,7 +1179,7 @@ export function ItineraryView({
         )}
 
         {isAwaitingReview && !itinerary && (
-          <div className="mx-auto w-full min-w-0 max-w-4xl pb-10">
+          <div className="mx-auto w-full max-w-4xl min-w-0 pb-10">
             <AttractionReviewCard
               shortlist={job!.shortlist}
               destination={destination}
@@ -866,29 +1229,113 @@ export function ItineraryView({
           </Card>
         )}
 
-        {itinerary && (
-          <div className="mx-auto flex w-full min-w-0 max-w-3xl flex-col gap-5 pb-12">
-            {isFinalized && (
-              <Alert>
-                <Lock className="size-4" />
-                <AlertTitle>This itinerary is finalized</AlertTitle>
+        {itinerary && workingItinerary && (
+          <div className="mx-auto flex w-full max-w-3xl min-w-0 flex-col gap-5 pb-12">
+            {hasUnsavedChanges && (
+              <Alert className="border-primary/40 bg-primary/5">
+                <BookmarkPlus className="size-4" />
+                <AlertTitle>Unsaved working-copy changes</AlertTitle>
                 <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
                   <span>
-                    Direct and AI edits are locked while finalized. Reopen anytime to
-                    continue editing without losing version history.
+                    {pendingOps.length} staged edit
+                    {pendingOps.length === 1 ? '' : 's'} on v
+                    {itinerary.versionNumber}. Save Checkpoint to create the
+                    next immutable Draft.
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isCheckpointing}
+                      onClick={handleDiscardDraft}
+                    >
+                      Discard
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={isCheckpointing}
+                      onClick={() => void handleSaveCheckpoint()}
+                    >
+                      {isCheckpointing ? 'Saving...' : 'Save Checkpoint'}
+                    </Button>
+                  </div>
+                </AlertDescription>
+              </Alert>
+            )}
+
+            {isFinalized && !isEditingWorkingCopy && (
+              <Alert>
+                <Lock className="size-4" />
+                <AlertTitle>
+                  Official Finalized Plan (v{itinerary.versionNumber})
+                </AlertTitle>
+                <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Finalized snapshots are immutable and ready to share/export.
+                    Edit a working copy to create a new Draft while keeping v
+                    {itinerary.versionNumber} preserved in history.
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setIsEditingWorkingCopy(true)}
+                    >
+                      Edit Working Copy
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isTogglingLifecycle}
+                      onClick={handleToggleFinalized}
+                    >
+                      Reopen Draft
+                    </Button>
+                  </div>
+                </AlertDescription>
+              </Alert>
+            )}
+
+            {isFinalized && isEditingWorkingCopy && !hasUnsavedChanges && (
+              <Alert>
+                <Edit2 className="size-4" />
+                <AlertTitle>
+                  Editing working copy of finalized v{itinerary.versionNumber}
+                </AlertTitle>
+                <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Changes stay in your working copy until you click Save
+                    Checkpoint, which creates a new Draft while keeping v
+                    {itinerary.versionNumber} untouched.
                   </span>
                   <Button
                     type="button"
                     size="sm"
-                    variant="outline"
-                    disabled={isTogglingLifecycle}
-                    onClick={handleToggleFinalized}
+                    variant="ghost"
+                    onClick={() => setIsEditingWorkingCopy(false)}
                   >
-                    Reopen Itinerary
+                    Exit Working Copy
                   </Button>
                 </AlertDescription>
               </Alert>
             )}
+
+            {publicationStatus?.has_unpublished_draft_changes &&
+              publicationStatus.official_version_number != null && (
+                <Alert>
+                  <Clock className="size-4" />
+                  <AlertDescription>
+                    Newer unpublished draft changes exist on v
+                    {itinerary.versionNumber}. Official finalized snapshot
+                    remains v{publicationStatus.official_version_number} until
+                    you finalize the updated version.
+                  </AlertDescription>
+                </Alert>
+              )}
 
             {displayedProposal && (
               <ItineraryProposalCard
@@ -909,43 +1356,45 @@ export function ItineraryView({
               />
             )}
 
-            {!isFinalized && (
-              <Card className="w-full">
-                <CardContent className="flex flex-col gap-2 py-3 sm:flex-row sm:items-center">
-                  <Input
-                    aria-label="Ask AI to edit itinerary"
-                    placeholder="Ask AI to adjust your itinerary (e.g. Swap Day 2 afternoon or add a food tour)"
-                    value={aiEditPrompt}
-                    onChange={(e) => setAiEditPrompt(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && aiEditPrompt.trim()) {
-                        e.preventDefault();
-                        void handleCreateProposal();
-                      }
-                    }}
-                    disabled={isCreatingProposal}
-                    className="flex-1"
-                  />
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={isCreatingProposal || !aiEditPrompt.trim()}
-                    onClick={() => void handleCreateProposal()}
-                    className="shrink-0 gap-1.5"
-                  >
-                    <Sparkles className="size-3.5" />
-                    {isCreatingProposal ? 'Drafting preview...' : 'Preview AI Edit'}
-                  </Button>
-                </CardContent>
-              </Card>
-            )}
+            <Card className="w-full">
+              <CardContent className="flex flex-col gap-2 py-3 sm:flex-row sm:items-center">
+                <Input
+                  aria-label="Ask AI to edit itinerary"
+                  placeholder="Ask AI to adjust your itinerary (e.g. Swap Day 2 afternoon or add a food tour)"
+                  value={aiEditPrompt}
+                  onChange={(e) => setAiEditPrompt(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && aiEditPrompt.trim()) {
+                      e.preventDefault();
+                      void handleCreateProposal();
+                    }
+                  }}
+                  disabled={isCreatingProposal}
+                  className="flex-1"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={isCreatingProposal || !aiEditPrompt.trim()}
+                  onClick={() => void handleCreateProposal()}
+                  className="shrink-0 gap-1.5"
+                >
+                  <Sparkles className="size-3.5" />
+                  {isCreatingProposal
+                    ? 'Drafting preview...'
+                    : 'Preview AI Edit'}
+                </Button>
+              </CardContent>
+            </Card>
 
             <Card className="w-full overflow-hidden">
               <CardHeader className="pb-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <CardTitle className="flex min-w-0 items-center gap-2 break-words text-xl">
+                  <CardTitle className="flex min-w-0 items-center gap-2 text-xl wrap-break-word">
                     <Sparkles className="text-accent size-5 shrink-0" />
-                    <span className="min-w-0 break-words">{itinerary.title}</span>
+                    <span className="min-w-0 wrap-break-word">
+                      {workingItinerary.title}
+                    </span>
                   </CardTitle>
                   <div className="flex max-w-full flex-wrap items-center gap-1.5">
                     {typeof feasibilityScore === 'number' && (
@@ -953,14 +1402,18 @@ export function ItineraryView({
                         Feasibility {feasibilityScore}/100
                       </Badge>
                     )}
+                    <Badge variant="default">Current</Badge>
                     <Badge variant="secondary">
                       v{itinerary.versionNumber}
                     </Badge>
-                    <Badge
-                      variant={itineraryStatusLabel(itinerary.status).variant}
-                    >
-                      {itineraryStatusLabel(itinerary.status).label}
-                    </Badge>
+                    {statusMeta && (
+                      <Badge
+                        variant={statusMeta.variant}
+                        className={statusMeta.className}
+                      >
+                        {statusMeta.label}
+                      </Badge>
+                    )}
                   </div>
                 </div>
                 {itinerary.versionSummary && (
@@ -968,9 +1421,9 @@ export function ItineraryView({
                     {itinerary.versionSummary}
                   </p>
                 )}
-                {itinerary.description && (
+                {workingItinerary.description && (
                   <p className="text-muted-foreground mt-1 text-sm">
-                    {itinerary.description}
+                    {workingItinerary.description}
                   </p>
                 )}
               </CardHeader>
@@ -978,23 +1431,23 @@ export function ItineraryView({
                 <div className="flex flex-wrap items-center gap-4">
                   <span className="text-muted-foreground flex items-center gap-1">
                     <CalendarDays className="size-3.5" />
-                    {itinerary.daysCount}{' '}
-                    {itinerary.daysCount === 1 ? 'day' : 'days'}
+                    {workingItinerary.daysCount}{' '}
+                    {workingItinerary.daysCount === 1 ? 'day' : 'days'}
                   </span>
                   <span className="text-muted-foreground flex items-center gap-1">
                     <Tag className="size-3.5" />
-                    {itinerary.activitiesCount}{' '}
-                    {itinerary.activitiesCount === 1
+                    {workingItinerary.activitiesCount}{' '}
+                    {workingItinerary.activitiesCount === 1
                       ? 'activity'
                       : 'activities'}
                   </span>
-                  {itinerary.totalCost !== null && (
+                  {workingItinerary.totalCost !== null && (
                     <span className="text-foreground flex items-center gap-1 font-medium">
                       <Wallet className="size-3.5" />
                       Est.{' '}
                       {formatResearchMoney(
-                        itinerary.totalCost,
-                        itinerary.currency
+                        workingItinerary.totalCost,
+                        workingItinerary.currency
                       )}
                     </span>
                   )}
@@ -1045,9 +1498,9 @@ export function ItineraryView({
               </CardContent>
             </Card>
 
-            {itinerary.days.length > 1 && (
+            {workingItinerary.days.length > 1 && (
               <div className="flex flex-wrap gap-2">
-                {itinerary.days.map((day) => {
+                {workingItinerary.days.map((day) => {
                   const isSelected = day.dayNumber === selectedDayNumber;
                   return (
                     <Button
@@ -1068,10 +1521,10 @@ export function ItineraryView({
             {selectedDay ? (
               <Card className="w-full overflow-hidden">
                 <CardHeader className="border-border border-b pb-4">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <CardTitle className="min-w-0 break-words text-lg">
+                        <CardTitle className="min-w-0 text-lg wrap-break-word">
                           Day {selectedDay.dayNumber}: {selectedDay.title}
                         </CardTitle>
                         {selectedDayMeta?.geographic_zone && (
@@ -1099,12 +1552,12 @@ export function ItineraryView({
                         </p>
                       )}
                     </div>
-                    <div className="flex shrink-0 flex-col items-end gap-1.5">
-                      <div className="flex flex-wrap items-center justify-end gap-1.5">
+                    <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 sm:flex-col sm:items-end sm:gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5 sm:justify-end">
                         <Badge variant="outline">
                           {selectedDay.activities.length} planned
                         </Badge>
-                        {!isFinalized && (
+                        {canEditWorkingCopy && (
                           <>
                             <Button
                               type="button"
@@ -1167,14 +1620,14 @@ export function ItineraryView({
                           index={idx + 1}
                           totalCount={selectedDay.activities.length}
                           destination={destination}
-                          disabled={Boolean(isFinalized)}
+                          disabled={!canEditWorkingCopy}
                           onEdit={() => {
                             setEditingActivity(activity);
                             setActivityDialogMode('edit');
                           }}
                           onDelete={() => handleDeleteActivity(activity.id)}
                           onMoveUp={() =>
-                            void handleMoveOrder(
+                            handleMoveOrder(
                               selectedDay.dayNumber,
                               selectedDay.activities,
                               idx,
@@ -1182,7 +1635,7 @@ export function ItineraryView({
                             )
                           }
                           onMoveDown={() =>
-                            void handleMoveOrder(
+                            handleMoveOrder(
                               selectedDay.dayNumber,
                               selectedDay.activities,
                               idx,
@@ -1200,7 +1653,7 @@ export function ItineraryView({
         )}
       </div>
 
-      {itinerary && (
+      {workingItinerary && (
         <>
           <ActivityEditorDialog
             open={activityDialogMode !== null}
@@ -1213,9 +1666,9 @@ export function ItineraryView({
             mode={activityDialogMode ?? 'create'}
             activity={editingActivity}
             currentDayNumber={selectedDay?.dayNumber ?? 1}
-            days={itinerary.days}
-            defaultCurrency={itinerary.currency}
-            isSaving={isSavingEdit}
+            days={workingItinerary.days}
+            defaultCurrency={workingItinerary.currency}
+            isSaving={false}
             onSave={handleSaveActivityDialog}
           />
 
@@ -1223,7 +1676,7 @@ export function ItineraryView({
             open={editingDayOpen}
             onOpenChange={setEditingDayOpen}
             day={selectedDay}
-            isSaving={isSavingEdit}
+            isSaving={false}
             onSave={handleSaveDayDialog}
           />
 
@@ -1234,7 +1687,8 @@ export function ItineraryView({
               tripId={tripId}
               guestSessionId={guestSessionId}
               versions={versions}
-              activeVersionId={itinerary.id}
+              activeVersionId={itinerary?.id ?? null}
+              activeVersionNumber={itinerary?.versionNumber ?? 1}
               onRestoreVersion={handleRestoreVersion}
             />
           )}
@@ -1293,8 +1747,7 @@ function ActivityItem({
     (activity.metadata?.travel_disclaimer as string) || null;
   const openingHours = (activity.metadata?.opening_hours as string) || null;
   const hoursVerified = activity.metadata?.opening_hours_verified as
-    | boolean
-    | undefined;
+    boolean | undefined;
 
   return (
     <div className="flex flex-col gap-1.5">

@@ -58,9 +58,11 @@ class TripRequirements(BaseModel):
 
     destination: str | None = Field(default=None, max_length=160)
     duration_days: int | None = Field(default=None, ge=1, le=365)
+    duration_nights: int | None = Field(default=None, ge=1, le=365)
     travel_dates: TravelDates | None = None
     departure_location: str | None = Field(default=None, max_length=160)
     travellers: int | None = Field(default=None, ge=1, le=100)
+    rooms: int | None = Field(default=None, ge=1, le=20)
     budget: Budget | None = None
     interests: list[str] | None = None
     travel_style: str | None = Field(default=None, max_length=120)
@@ -96,9 +98,11 @@ class RequirementUpdate(BaseModel):
 
     destination: str | None = None
     duration_days: int | None = None
+    duration_nights: int | None = None
     travel_dates: TravelDates | None = None
     departure_location: str | None = None
     travellers: int | None = None
+    rooms: int | None = None
     budget: Budget | None = None
     interests: list[str] | None = None
     travel_style: str | None = None
@@ -137,9 +141,11 @@ class RequirementsPatch(BaseModel):
 
     destination: str | None = None
     duration_days: int | str | None = None
+    duration_nights: int | str | None = None
     travel_dates: TravelDates | str | None = None
     departure_location: str | None = None
     travellers: int | str | None = None
+    rooms: int | str | None = None
     budget: Budget | str | None = None
     interests: list[str] | str | None = None
     travel_style: str | None = None

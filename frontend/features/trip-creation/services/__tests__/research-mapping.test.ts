@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type { ApiResearchContent, ApiResearchResponse } from '../../types/api';
 import {
   apiResearchToResult,
+  formatPriceSourceLabel,
+  formatPricingBasisLabel,
   formatResearchDate,
   formatResearchMoney,
   isResearchActive,
@@ -403,5 +405,39 @@ describe('research mapping', () => {
     expect(mapped?.destinationImage?.reuseStatus).toBe('licensed_reusable');
     expect(mapped?.destinationImage?.altText).toBe('Japan panoramic view');
     expect(mapped?.destinationImage?.candidates).toHaveLength(1);
+  });
+
+  it('maps Task 5.4.1 pricing basis, calculation formula, and price source metadata', () => {
+    const raw = content();
+    raw.budget.breakdown = [
+      {
+        category: 'Accommodation',
+        amount: 21000,
+        currency: 'INR',
+        scope: 'fixed_total',
+        pricing_basis: 'per_room_per_night',
+        unit_amount: 7000,
+        nights: 3,
+        rooms: 1,
+        travellers: 1,
+        price_source: 'research_estimate',
+        calculation_label: '₹7,000 / room / night × 3 nights × 1 room',
+        assumption_note: 'Assumed 1 room for 1 traveler',
+        note: 'Estimated stay',
+      },
+    ];
+    const mapped = apiResearchToResult(raw);
+    const acc = mapped?.budget.breakdown[0];
+    expect(acc?.amount).toBe(21000);
+    expect(acc?.scope).toBe('fixed_total');
+    expect(acc?.pricingBasis).toBe('per_room_per_night');
+    expect(acc?.unitAmount).toBe(7000);
+    expect(acc?.nights).toBe(3);
+    expect(acc?.rooms).toBe(1);
+    expect(acc?.calculationLabel).toBe('₹7,000 / room / night × 3 nights × 1 room');
+    expect(acc?.priceSource).toBe('research_estimate');
+    expect(formatPricingBasisLabel('per_room_per_night')).toBe('Per room / night');
+    expect(formatPricingBasisLabel('fixed_total')).toBe('Fixed total');
+    expect(formatPriceSourceLabel('user_entered')).toBe('User entered');
   });
 });

@@ -60,7 +60,7 @@ class ItineraryExecutor:
         result_res = await session.execute(
             select(ResearchResult)
             .where(ResearchResult.trip_id == trip_id)
-            .order_by(ResearchResult.created_at.desc())
+            .order_by(ResearchResult.is_active.desc(), ResearchResult.created_at.desc())
             .limit(1)
         )
         research_result = result_res.scalar_one_or_none()
@@ -96,10 +96,33 @@ class ItineraryExecutor:
                 trip.requirements or {}, research_data=research_data
             )
 
+            persisted_selections: dict[str, str] = {}
+            for att_id, raw in (getattr(trip, "attraction_selections", None) or {}).items():
+                if isinstance(raw, dict):
+                    st = str(raw.get("state") or "recommended")
+                    persisted_selections[att_id] = (
+                        "must_visit"
+                        if st == "selected"
+                        else (
+                            st if st in {"recommended", "must_visit", "excluded"} else "recommended"
+                        )
+                    )
+                elif isinstance(raw, str):
+                    persisted_selections[att_id] = (
+                        "must_visit"
+                        if raw == "selected"
+                        else (
+                            raw
+                            if raw in {"recommended", "must_visit", "excluded"}
+                            else "recommended"
+                        )
+                    )
+            merged_selections = {**persisted_selections, **(job.user_selections or {})}
+
             candidates = self.selector.extract_candidates_from_research(
                 research_data=research_data,
                 evidence_list=evidence_items,
-                user_selections=job.user_selections or {},
+                user_selections=merged_selections,
                 currency=constraints.budget_currency,
             )
 

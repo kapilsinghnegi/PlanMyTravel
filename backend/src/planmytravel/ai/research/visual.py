@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from planmytravel.planning.booking import BookingLinkBuilder
+from planmytravel.planning.image_validation import validate_remote_image_url
 from planmytravel.planning.images import EnrichedImage, ImageEnricher, gather_bounded
 from planmytravel.schemas.research import (
     ImageCandidateSchema,
@@ -79,6 +80,14 @@ def image_metadata_from_enriched(
     )
 
 
+def _has_valid_existing_image(meta: ImageMetadataSchema | None) -> bool:
+    return bool(
+        meta is not None
+        and meta.image_url
+        and validate_remote_image_url(meta.image_url) is not None
+    )
+
+
 async def enrich_research_images(
     content: ResearchContent,
     *,
@@ -88,8 +97,9 @@ async def enrich_research_images(
     """Best-effort async open-license visual discovery on assembled research.
 
     Strictly optional and non-blocking: exceptions or timeouts leave ``content``
-    unchanged with Google Images discovery URLs intact. Prevents duplicate
-    ``image_url`` assignments across entities in the same research result.
+    unchanged with Google Images discovery URLs intact. Preserves valid existing
+    image URLs without overwriting them and prevents duplicate ``image_url``
+    assignments across entities in the same research result.
     """
     if content.synthesis_status != SynthesisStatus.COMPLETE:
         return content
@@ -102,10 +112,24 @@ async def enrich_research_images(
     owns_client = client is None
     http = client or httpx.AsyncClient(timeout=3.5)
 
+    # Seed used_urls with all already-valid existing entity image URLs so retries
+    # never overwrite working photos or produce duplicates across entities.
+    used_urls: set[str] = set()
+    for existing_meta in (
+        content.destination_image,
+        *[a.image for a in content.attractions],
+        *[e.image for e in content.local_experiences],
+        *[r.image for r in content.restaurants],
+        *[d.image for d in content.day_trips],
+        *[h.image for h in content.accommodation.hotels],
+    ):
+        if _has_valid_existing_image(existing_meta) and existing_meta and existing_meta.image_url:
+            used_urls.add(existing_meta.image_url)
+
     try:
         tasks: list[tuple[str, int, Any]] = []
 
-        if content.destination_image is None or not content.destination_image.image_url:
+        if not _has_valid_existing_image(content.destination_image):
             tasks.append(
                 (
                     "destination",
@@ -121,8 +145,8 @@ async def enrich_research_images(
                 )
             )
 
-        for idx, att in enumerate(content.attractions[:6]):
-            if att.image is None or not att.image.image_url:
+        for idx, att in enumerate(content.attractions[:10]):
+            if not _has_valid_existing_image(att.image):
                 tasks.append(
                     (
                         "attraction",
@@ -138,8 +162,8 @@ async def enrich_research_images(
                     )
                 )
 
-        for idx, exp in enumerate(content.local_experiences[:3]):
-            if exp.image is None or not exp.image.image_url:
+        for idx, exp in enumerate(content.local_experiences[:4]):
+            if not _has_valid_existing_image(exp.image):
                 tasks.append(
                     (
                         "experience",
@@ -155,8 +179,8 @@ async def enrich_research_images(
                     )
                 )
 
-        for idx, rest in enumerate(content.restaurants[:3]):
-            if rest.image is None or not rest.image.image_url:
+        for idx, rest in enumerate(content.restaurants[:4]):
+            if not _has_valid_existing_image(rest.image):
                 tasks.append(
                     (
                         "restaurant",
@@ -172,8 +196,8 @@ async def enrich_research_images(
                     )
                 )
 
-        for idx, trip in enumerate(content.day_trips[:3]):
-            if trip.image is None or not trip.image.image_url:
+        for idx, trip in enumerate(content.day_trips[:4]):
+            if not _has_valid_existing_image(trip.image):
                 tasks.append(
                     (
                         "day_trip",
@@ -189,8 +213,8 @@ async def enrich_research_images(
                     )
                 )
 
-        for idx, hotel in enumerate(content.accommodation.hotels[:3]):
-            if hotel.image is None or not hotel.image.image_url:
+        for idx, hotel in enumerate(content.accommodation.hotels[:6]):
+            if not _has_valid_existing_image(hotel.image):
                 tasks.append(
                     (
                         "hotel",
@@ -214,10 +238,6 @@ async def enrich_research_images(
             concurrency=4,
             timeout_seconds=timeout_seconds,
         )
-
-        used_urls: set[str] = set()
-        if content.destination_image and content.destination_image.image_url:
-            used_urls.add(content.destination_image.image_url)
 
         def _pick_unique_schema(
             img: EnrichedImage, fallback_name: str

@@ -135,8 +135,12 @@ export type ApiDataConfidence =
 export type ApiPriceScope =
   | 'per_person'
   | 'per_room_per_night'
+  | 'per_room_per_booking'
+  | 'per_person_per_night'
+  | 'per_booking'
   | 'per_group'
   | 'one_time'
+  | 'fixed_total'
   | 'round_trip'
   | 'daily'
   | 'unknown';
@@ -153,12 +157,33 @@ export type ApiBookingCategoryState =
   | 'failed'
   | 'skipped';
 
+export type ApiResearchRunType = 'full' | 'category_retry';
+
+export type ApiResearchCompletenessStatus =
+  | 'pending'
+  | 'running'
+  | 'complete'
+  | 'partial'
+  | 'failed'
+  | 'not_applicable';
+
+export type ApiAttractionUserState =
+  | 'must_visit'
+  | 'selected'
+  | 'excluded'
+  | 'recommended';
+
 export interface ApiCategoryResearchStatus {
   category: string;
   status: ApiBookingCategoryState;
+  completeness?: ApiResearchCompletenessStatus | null;
   message?: string | null;
   option_count: number;
   last_researched_at?: string | null;
+  retryable?: boolean;
+  outdated?: boolean;
+  outdated_reason?: string | null;
+  last_error?: string | null;
 }
 
 export interface ApiExternalLink {
@@ -440,6 +465,14 @@ export interface ApiResearchBudgetItem {
   scope?: ApiPriceScope;
   is_missing?: boolean;
   note: string | null;
+  pricing_basis?: string | null;
+  unit_amount?: number | null;
+  nights?: number | null;
+  rooms?: number | null;
+  travellers?: number | null;
+  price_source?: string | null;
+  calculation_label?: string | null;
+  assumption_note?: string | null;
 }
 
 export interface ApiResearchStatedBudget {
@@ -480,6 +513,8 @@ export interface ApiResearchContent {
   category_statuses?: ApiCategoryResearchStatus[];
   booking_selection_note?: string | null;
   synthesis_status: ApiResearchSynthesisStatus;
+  completeness_status?: ApiResearchCompletenessStatus;
+  category_snapshots?: Record<string, Record<string, unknown>>;
   research_notes: string[];
   last_researched_at?: string | null;
   schema_version: string;
@@ -490,7 +525,15 @@ export interface ApiResearchJob {
   id: string;
   trip_id: string;
   status: ApiResearchJobStatus;
+  run_type?: ApiResearchRunType;
+  target_category?: string | null;
+  completeness_status?: ApiResearchCompletenessStatus;
   stages?: ApiResearchStage[];
+  started_at?: string | null;
+  completed_at?: string | null;
+  failure_reason?: string | null;
+  previous_result_id?: string | null;
+  idempotency_key?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -504,7 +547,33 @@ export interface ApiResearchStage {
   description: string | null;
 }
 
+export interface ApiAttractionSelectionStatus {
+  attraction_id: string;
+  name: string;
+  category?: string | null;
+  state: ApiAttractionUserState;
+  matched_in_research: boolean;
+  is_unconfirmed: boolean;
+  updated_at?: string | null;
+}
+
+export interface ApiResearchOperationOutcome {
+  status: 'completed' | 'partial' | 'failed' | 'running' | 'idle';
+  run_type?: ApiResearchRunType | null;
+  target_category?: string | null;
+  completeness_status?: ApiResearchCompletenessStatus | null;
+  preserved_previous_result: boolean;
+  reused_active_job: boolean;
+  message?: string | null;
+}
+
 export interface ApiResearchResponse {
   job: ApiResearchJob | null;
   result: ApiResearchContent | null;
+  active_jobs?: ApiResearchJob[];
+  active_result_id?: string | null;
+  previous_result_id?: string | null;
+  outdated_categories?: Record<string, string>;
+  attraction_selections?: ApiAttractionSelectionStatus[];
+  operation_outcome?: ApiResearchOperationOutcome | null;
 }

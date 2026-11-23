@@ -73,6 +73,13 @@ _COMPUTED_ONLY_SCHEMA_FIELDS = frozenset(
         "provider",
         "route",
         "is_approximate",
+        "pricing_basis",
+        "unit_amount",
+        "nights",
+        "travellers",
+        "price_source",
+        "calculation_label",
+        "assumption_note",
     }
 )
 
@@ -89,7 +96,7 @@ _SCHEMA_NOISE_KEYS = frozenset(
 )
 
 
-def _prune_schema_node(node: Any, *, root: bool = True) -> Any:
+def prune_schema_node(node: Any, *, root: bool = True) -> Any:
     """Strip computed fields and verbose validation constraints from LLM JSON schema."""
     if isinstance(node, dict):
         cleaned: dict[str, Any] = {}
@@ -98,7 +105,7 @@ def _prune_schema_node(node: Any, *, root: bool = True) -> Any:
                 continue
             if key == "properties" and isinstance(value, dict):
                 cleaned[key] = {
-                    prop_name: _prune_schema_node(prop_schema, root=False)
+                    prop_name: prune_schema_node(prop_schema, root=False)
                     for prop_name, prop_schema in value.items()
                     if root or prop_name not in _COMPUTED_ONLY_SCHEMA_FIELDS
                 }
@@ -107,11 +114,14 @@ def _prune_schema_node(node: Any, *, root: bool = True) -> Any:
                     item for item in value if root or item not in _COMPUTED_ONLY_SCHEMA_FIELDS
                 ]
             else:
-                cleaned[key] = _prune_schema_node(value, root=False)
+                cleaned[key] = prune_schema_node(value, root=False)
         return cleaned
     if isinstance(node, list):
-        return [_prune_schema_node(item, root=False) for item in node]
+        return [prune_schema_node(item, root=False) for item in node]
     return node
+
+
+_prune_schema_node = prune_schema_node
 
 
 class ResearchSynthesizer:
@@ -128,7 +138,7 @@ class ResearchSynthesizer:
         evidence: Iterable[object],
         sources: list[ResearchSource],
     ) -> tuple[ResearchDraft, LLMCompletion]:
-        findings_cap = min(self.settings.research_evidence_max_chars, 2600)
+        findings_cap = min(self.settings.research_evidence_max_chars, 4000)
         findings = format_findings(
             evidence,
             max_chars=findings_cap,
@@ -141,9 +151,9 @@ class ResearchSynthesizer:
             source
             for source in sources
             if not findings_source_ids or source.id in findings_source_ids
-        ][:18]
+        ][:28]
         if not relevant_sources:
-            relevant_sources = sources[:18]
+            relevant_sources = sources[:28]
 
         source_payload = [
             {

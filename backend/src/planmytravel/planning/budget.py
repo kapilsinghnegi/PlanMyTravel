@@ -7,6 +7,7 @@ completeness status never contradict each other.
 
 from __future__ import annotations
 
+import datetime as dt
 import enum
 from dataclasses import dataclass, field
 from typing import Any
@@ -46,6 +47,8 @@ def classify_budget_category(raw_category: str) -> CanonicalBudgetCategory:
         return CanonicalBudgetCategory.ACCOMMODATION
     if any(k in low for k in ("food", "meal", "dining", "restaurant", "drink", "cafe")):
         return CanonicalBudgetCategory.FOOD
+    if any(k in low for k in ("local transport", "local transit")):
+        return CanonicalBudgetCategory.LOCAL_TRANSPORT
     if any(k in low for k in ("airport", "intercity", "excursion", "day-trip", "day trip", "cab")):
         return CanonicalBudgetCategory.INTERCITY_TRANSPORT
     if any(k in low for k in ("transport", "taxi", "transit", "bus", "metro", "scooter")):
@@ -55,6 +58,169 @@ def classify_budget_category(raw_category: str) -> CanonicalBudgetCategory:
     if any(k in low for k in ("activit", "attraction", "entry", "ticket", "museum", "sightseeing")):
         return CanonicalBudgetCategory.ACTIVITIES
     return CanonicalBudgetCategory.OTHER
+
+
+_CURRENCY_SYMBOLS: dict[str, str] = {
+    "INR": "₹",
+    "USD": "$",
+    "EUR": "€",
+    "GBP": "£",
+    "JPY": "¥",
+}
+
+
+def format_currency_amount(amount: float, currency: str) -> str:
+    """Format an integer/decimal amount with currency symbol for calculation labels."""
+    curr = (currency or "USD").upper()
+    symbol = _CURRENCY_SYMBOLS.get(curr)
+    rounded = round(float(amount), 2)
+    num_str = f"{round(rounded):,}" if rounded.is_integer() else f"{rounded:,.2f}"
+    if symbol:
+        return f"{symbol}{num_str}"
+    return f"{curr} {num_str}"
+
+
+def _coerce_iso_date(value: dt.date | str | None) -> dt.date | None:
+    if isinstance(value, dt.datetime):
+        return value.date()
+    if isinstance(value, dt.date):
+        return value
+    if isinstance(value, str) and len(value.strip()) >= 10:
+        try:
+            return dt.date.fromisoformat(value.strip()[:10])
+        except ValueError:
+            return None
+    return None
+
+
+@dataclass(frozen=True)
+class StayParameters:
+    """Authoritative resolved days, nights, travellers, and room counts with assumptions."""
+
+    days: int
+    nights: int
+    nights_source: str  # "explicit_dates" | "explicit_nights" | "derived_from_days"
+    nights_assumption: str | None
+    travellers: int
+    rooms: int
+    rooms_source: str  # "explicit" | "default_assumption"
+    rooms_assumption: str | None
+
+    @property
+    def assumptions(self) -> list[str]:
+        return [a for a in (self.nights_assumption, self.rooms_assumption) if a]
+
+
+def resolve_stay_parameters(
+    *,
+    days: int | None = None,
+    start_date: dt.date | str | None = None,
+    end_date: dt.date | str | None = None,
+    explicit_nights: int | None = None,
+    travellers: int | None = None,
+    explicit_rooms: int | None = None,
+) -> StayParameters:
+    """Derive consistent days, nights, and rooms without silent arbitrary multipliers.
+
+    Precedence for nights:
+    1. Explicit check-in and check-out dates (``end_date > start_date``) -> exact calendar nights.
+    2. Explicitly supplied ``duration_nights``.
+    3. Documented fallback from ``duration_days``: ``max(1, days - 1)`` for multi-day trips,
+       ``1`` for 1-day stays.
+
+    Precedence for rooms:
+    1. Explicitly supplied ``rooms``.
+    2. Documented double-occupancy assumption: ``max(1, (travellers + 1) // 2)``.
+    """
+    parsed_start = _coerce_iso_date(start_date)
+    parsed_end = _coerce_iso_date(end_date)
+    travellers_count = max(1, int(travellers or 1))
+
+    if parsed_start and parsed_end and parsed_end > parsed_start:
+        resolved_nights = max(1, (parsed_end - parsed_start).days)
+        nights_source = "explicit_dates"
+        nights_assumption = None
+        resolved_days = max(1, int(days)) if days and days > 0 else resolved_nights + 1
+    elif explicit_nights is not None and int(explicit_nights) >= 1:
+        resolved_nights = int(explicit_nights)
+        nights_source = "explicit_nights"
+        nights_assumption = None
+        resolved_days = max(1, int(days)) if days and days > 0 else resolved_nights
+    else:
+        resolved_days = max(1, int(days or 3))
+        resolved_nights = max(1, resolved_days - 1) if resolved_days > 1 else 1
+        nights_source = "derived_from_days"
+        nights_assumption = (
+            f"Assumed {resolved_nights} night{'s' if resolved_nights != 1 else ''} "
+            f"from {resolved_days}-day duration (no travel dates supplied)."
+        )
+
+    if explicit_rooms is not None and int(explicit_rooms) >= 1:
+        resolved_rooms = int(explicit_rooms)
+        rooms_source = "explicit"
+        rooms_assumption = None
+    else:
+        resolved_rooms = max(1, (travellers_count + 1) // 2)
+        rooms_source = "default_assumption"
+        rooms_assumption = (
+            f"Assumed {resolved_rooms} room{'s' if resolved_rooms != 1 else ''} "
+            f"for {travellers_count} traveler{'s' if travellers_count != 1 else ''} "
+            "(double-occupancy default)."
+        )
+
+    return StayParameters(
+        days=resolved_days,
+        nights=resolved_nights,
+        nights_source=nights_source,
+        nights_assumption=nights_assumption,
+        travellers=travellers_count,
+        rooms=resolved_rooms,
+        rooms_source=rooms_source,
+        rooms_assumption=rooms_assumption,
+    )
+
+
+def format_calculation_label(
+    *,
+    unit_amount: float | None,
+    pricing_basis: str,
+    currency: str,
+    stay: StayParameters,
+    rooms_override: int | None = None,
+    nights_override: int | None = None,
+) -> str | None:
+    """Build a human-readable formula string explaining how a category total was computed."""
+    if unit_amount is None:
+        return None
+    basis = (pricing_basis or "fixed_total").lower().strip()
+    if basis in ("unknown", "unverified"):
+        return "Price unverified"
+    fmt_unit = format_currency_amount(unit_amount, currency)
+    n = max(1, nights_override or stay.nights)
+    r = max(1, rooms_override or stay.rooms)
+    t = stay.travellers
+    d = stay.days
+    night_word = "night" if n == 1 else "nights"
+    room_word = "room" if r == 1 else "rooms"
+    day_word = "day" if d == 1 else "days"
+    trav_word = "traveler" if t == 1 else "travelers"
+
+    mul = "\u00d7"
+    if basis == "per_room_per_night":
+        return f"{fmt_unit} / room / night {mul} {n} {night_word} {mul} {r} {room_word}"
+    if basis == "per_room_per_booking":
+        return f"{fmt_unit} / room / booking {mul} {r} {room_word}"
+    if basis == "per_person_per_night":
+        return f"{fmt_unit} / person / night {mul} {n} {night_word} {mul} {t} {trav_word}"
+    if basis in ("per_person", "round_trip"):
+        return f"{fmt_unit} / person {mul} {t} {trav_word}"
+    if basis == "daily":
+        return f"{fmt_unit} / day {mul} {d} {day_word}"
+    if basis == "per_booking":
+        return f"{fmt_unit} per booking"
+    if basis == "per_group":
+        return f"{fmt_unit} group total"
+    return f"{fmt_unit} fixed total"
 
 
 def normalize_line_item_amount(
@@ -68,24 +234,29 @@ def normalize_line_item_amount(
 ) -> float | None:
     """Normalize a scoped cost estimate into a total trip amount.
 
-    Unknown price scopes are excluded from definitive totals and return None.
+    Unknown or unverified scopes return None and are excluded from totals.
+    Per-room rates are NEVER multiplied by traveller count.
     """
     if amount is None:
         return None
     s = (scope or "one_time").lower().strip()
-    if s == "unknown":
+    if s in ("unknown", "unverified"):
         return None
     if s == "per_person":
-        return amount * max(1, travellers)
+        return round(amount * max(1, travellers), 2)
     if s == "per_room_per_night":
-        return amount * max(1, rooms) * max(1, nights)
+        return round(amount * max(1, rooms) * max(1, nights), 2)
+    if s == "per_room_per_booking":
+        return round(amount * max(1, rooms), 2)
+    if s == "per_person_per_night":
+        return round(amount * max(1, travellers) * max(1, nights), 2)
     if s == "daily":
-        return amount * max(1, days)
+        return round(amount * max(1, days), 2)
     if s == "round_trip":
-        # Per-traveller round-trip fare unless explicitly scoped per_group
-        return amount * max(1, travellers)
-    # "one_time", "per_group", "total" represent full-trip / vehicle amounts
-    return amount
+        # Per-traveller round-trip fare unless explicitly scoped per_booking / per_group
+        return round(amount * max(1, travellers), 2)
+    # "one_time", "per_group", "per_booking", "fixed_total", "total" represent full-trip totals
+    return round(amount, 2)
 
 
 @dataclass(frozen=True)
@@ -97,7 +268,16 @@ class BudgetLineItem:
     unit_amount: float | None
     total_amount: float | None
     currency: str
-    scope: str = "one_time"
+    scope: str = "fixed_total"
+    pricing_basis: str | None = None
+    nights: int | None = None
+    rooms: int | None = None
+    travellers: int | None = None
+    price_source: str = (
+        "research_estimate"  # verified|research_estimate|user_entered|unverified|missing
+    )
+    calculation_label: str | None = None
+    assumption_note: str | None = None
     is_missing: bool = False
     is_estimated: bool = True
     note: str | None = None
@@ -109,7 +289,15 @@ class BudgetCategoryTotal:
     amount: float
     percentage: float
     currency: str = "USD"
-    scope: str = "total"
+    scope: str = "fixed_total"
+    pricing_basis: str | None = None
+    unit_amount: float | None = None
+    nights: int | None = None
+    rooms: int | None = None
+    travellers: int | None = None
+    price_source: str | None = None
+    calculation_label: str | None = None
+    assumption_note: str | None = None
     is_missing: bool = False
     note: str | None = None
 
@@ -124,6 +312,11 @@ class BudgetAnalysis:
     is_within_budget: bool | None
     deviation_amount: float
     deviation_percentage: float
+    per_person_estimate: float | None = None
+    nights: int | None = None
+    rooms: int | None = None
+    travellers: int = 1
+    assumptions: list[str] = field(default_factory=list)
     completeness_status: str = "partial"  # "complete" | "partial" | "incomplete"
     missing_categories: list[str] = field(default_factory=list)
     remaining_budget: float | None = None
@@ -135,11 +328,18 @@ class BudgetAnalysis:
     def to_metadata(self) -> dict[str, Any]:
         return {
             "total_estimated_cost": round(self.total_cost, 2),
+            "per_person_estimate": (
+                round(self.per_person_estimate, 2) if self.per_person_estimate is not None else None
+            ),
             "budget_limit": self.budget_limit,
             "currency": self.currency,
             "is_within_budget": self.is_within_budget,
             "deviation_amount": round(self.deviation_amount, 2),
             "deviation_percentage": round(self.deviation_percentage, 1),
+            "nights": self.nights,
+            "rooms": self.rooms,
+            "travellers": self.travellers,
+            "assumptions": list(self.assumptions),
             "completeness_status": self.completeness_status,
             "missing_categories": self.missing_categories,
             "remaining_budget": (
@@ -155,6 +355,14 @@ class BudgetAnalysis:
                     "percentage": round(b.percentage, 1),
                     "currency": b.currency,
                     "scope": b.scope,
+                    "pricing_basis": b.pricing_basis,
+                    "unit_amount": (round(b.unit_amount, 2) if b.unit_amount is not None else None),
+                    "nights": b.nights,
+                    "rooms": b.rooms,
+                    "travellers": b.travellers,
+                    "price_source": b.price_source,
+                    "calculation_label": b.calculation_label,
+                    "assumption_note": b.assumption_note,
                     "is_missing": b.is_missing,
                     "note": b.note,
                 }
@@ -189,12 +397,14 @@ class BudgetAggregationService:
         totals_by_cat: dict[CanonicalBudgetCategory, float] = {}
         notes_by_cat: dict[CanonicalBudgetCategory, list[str]] = {}
         missing_by_cat: set[CanonicalBudgetCategory] = set()
+        meta_by_cat: dict[CanonicalBudgetCategory, BudgetLineItem] = {}
         unconverted: dict[str, float] = {}
 
         for item in line_items:
             item_curr = (item.currency or currency).upper()
             if item.is_missing or item.total_amount is None:
                 missing_by_cat.add(item.category)
+                meta_by_cat.setdefault(item.category, item)
                 if item.note:
                     notes_by_cat.setdefault(item.category, []).append(item.note)
                 continue
@@ -207,6 +417,8 @@ class BudgetAggregationService:
                 continue
 
             totals_by_cat[item.category] = totals_by_cat.get(item.category, 0.0) + item.total_amount
+            if item.category not in meta_by_cat:
+                meta_by_cat[item.category] = item
             if item.note:
                 notes_by_cat.setdefault(item.category, []).append(item.note)
 
@@ -247,6 +459,10 @@ class BudgetAggregationService:
 
         # Build breakdown ordered consistently
         breakdown: list[BudgetCategoryTotal] = []
+        sample_nights: int | None = None
+        sample_rooms: int | None = None
+        assumptions: list[str] = []
+
         for cat in CanonicalBudgetCategory:
             amt = totals_by_cat.get(cat)
             cat_missing = (
@@ -263,17 +479,41 @@ class BudgetAggregationService:
             val = amt or 0.0
             pct = (val / grand_total) * 100.0 if grand_total > 0 else 0.0
             cat_note = "; ".join(dict.fromkeys(notes_by_cat.get(cat, []))) or None
+            rep = meta_by_cat.get(cat)
+            if rep is not None:
+                if rep.nights is not None and sample_nights is None:
+                    sample_nights = rep.nights
+                if rep.rooms is not None and sample_rooms is None:
+                    sample_rooms = rep.rooms
+                if rep.assumption_note and rep.assumption_note not in assumptions:
+                    assumptions.append(rep.assumption_note)
             breakdown.append(
                 BudgetCategoryTotal(
                     category=CATEGORY_DISPLAY_NAMES[cat],
                     amount=round(val, 2),
                     percentage=round(pct, 1),
                     currency=currency,
-                    scope="total",
+                    scope="unknown" if cat_missing else "fixed_total",
+                    pricing_basis=rep.pricing_basis if rep else None,
+                    unit_amount=rep.unit_amount if rep else None,
+                    nights=rep.nights if rep else None,
+                    rooms=rep.rooms if rep else None,
+                    travellers=rep.travellers if rep else travellers_count,
+                    price_source=(
+                        "missing"
+                        if cat_missing and (rep is None or rep.price_source != "unverified")
+                        else (rep.price_source if rep else None)
+                    ),
+                    calculation_label=(
+                        None if cat_missing else (rep.calculation_label if rep else None)
+                    ),
+                    assumption_note=rep.assumption_note if rep else None,
                     is_missing=cat_missing,
                     note=cat_note,
                 )
             )
+
+        per_person_est = round(grand_total / travellers_count, 2) if grand_total > 0 else 0.0
 
         # Evaluate against stated budget
         effective_limit = budget_limit
@@ -295,11 +535,16 @@ class BudgetAggregationService:
                 )
             return BudgetAnalysis(
                 total_cost=grand_total,
+                per_person_estimate=per_person_est if grand_total > 0 else None,
                 budget_limit=budget_limit,
                 currency=currency,
                 is_within_budget=None,
                 deviation_amount=0.0,
                 deviation_percentage=0.0,
+                nights=sample_nights,
+                rooms=sample_rooms,
+                travellers=travellers_count,
+                assumptions=assumptions,
                 completeness_status=completeness,
                 missing_categories=missing_labels,
                 remaining_budget=None,
@@ -348,11 +593,16 @@ class BudgetAggregationService:
 
         return BudgetAnalysis(
             total_cost=grand_total,
+            per_person_estimate=per_person_est if grand_total > 0 else None,
             budget_limit=effective_limit,
             currency=currency,
             is_within_budget=is_within,
             deviation_amount=deviation,
             deviation_percentage=dev_pct,
+            nights=sample_nights,
+            rooms=sample_rooms,
+            travellers=travellers_count,
+            assumptions=assumptions,
             completeness_status=completeness,
             missing_categories=missing_labels,
             remaining_budget=remaining,
@@ -402,6 +652,411 @@ class BudgetAggregationService:
         return suggestions
 
 
+def _price_source_from_status(raw_status: str | None) -> str:
+    low = (raw_status or "").lower().strip()
+    if low == "verified_offer" or low == "verified":
+        return "verified"
+    if low == "user_entered":
+        return "user_entered"
+    if low in ("unavailable", "missing"):
+        return "missing"
+    if low in ("unverified", "unknown"):
+        return "unverified"
+    return "research_estimate"
+
+
+def resolve_hotel_line_item(
+    *,
+    hotels: list[dict[str, Any]],
+    stay: StayParameters,
+    primary_currency: str | None,
+) -> tuple[BudgetLineItem | None, str | None]:
+    """Select at most one hotel option and compute its stay total once using StayParameters."""
+    priced_hotels = [
+        h
+        for h in hotels
+        if h.get("price_per_night") is not None
+        and str(h.get("price_scope") or "per_room_per_night").lower()
+        not in ("unknown", "unverified")
+        and (
+            not primary_currency
+            or not h.get("currency")
+            or str(h.get("currency")).upper() == primary_currency.upper()
+        )
+    ]
+    if not priced_hotels:
+        return None, None
+
+    selected_hotel = next((h for h in priced_hotels if h.get("is_selected")), None)
+    is_selected = selected_hotel is not None
+    if selected_hotel is None:
+        budget_fit = [h for h in priced_hotels if h.get("matches_budget") is True]
+        pool = budget_fit or priced_hotels
+        selected_hotel = min(pool, key=lambda h: float(h["price_per_night"]))
+
+    hotel_currency = (str(selected_hotel.get("currency") or primary_currency or "USD")).upper()
+    nightly = float(selected_hotel["price_per_night"])
+    hotel_scope = str(selected_hotel.get("price_scope") or "per_room_per_night")
+
+    # Respect hotel-level explicit dates or rooms only when stay parameters used fallback defaults
+    hotel_nights = stay.nights
+    nights_assumption = stay.nights_assumption
+    if stay.nights_source != "explicit_dates":
+        h_in = _coerce_iso_date(selected_hotel.get("checkin_date"))
+        h_out = _coerce_iso_date(selected_hotel.get("checkout_date"))
+        if h_in and h_out and h_out > h_in:
+            hotel_nights = max(1, (h_out - h_in).days)
+            nights_assumption = None
+
+    hotel_rooms = stay.rooms
+    rooms_assumption = stay.rooms_assumption
+    if stay.rooms_source != "explicit" and selected_hotel.get("rooms"):
+        hotel_rooms = max(1, int(selected_hotel["rooms"]))
+        if hotel_rooms != stay.rooms:
+            rooms_assumption = f"Using {hotel_rooms} room(s) from selected stay."
+
+    hotel_total = normalize_line_item_amount(
+        amount=nightly,
+        scope=hotel_scope,
+        days=stay.days,
+        nights=hotel_nights,
+        travellers=stay.travellers,
+        rooms=hotel_rooms,
+    )
+    if hotel_total is None:
+        return None, None
+
+    assumptions = [a for a in (nights_assumption, rooms_assumption) if a]
+    assumption_note = "; ".join(assumptions) if assumptions else None
+    calc_label = format_calculation_label(
+        unit_amount=nightly,
+        pricing_basis=hotel_scope,
+        currency=hotel_currency,
+        stay=stay,
+        rooms_override=hotel_rooms,
+        nights_override=hotel_nights,
+    )
+    src = _price_source_from_status(selected_hotel.get("price_status"))
+    selection_kind = "Selected stay" if is_selected else "Baseline estimate"
+    room_word = "room" if hotel_rooms == 1 else "rooms"
+    night_word = "night" if hotel_nights == 1 else "nights"
+
+    if is_selected:
+        selection_note = (
+            f"Accommodation uses your selected stay: {selected_hotel.get('name')} "
+            f"({hotel_nights} {night_word} \u00d7 {hotel_rooms} {room_word})."
+        )
+    else:
+        selection_note = (
+            f"Accommodation estimate uses {selected_hotel.get('name')} "
+            f"({hotel_nights} {night_word} \u00d7 {hotel_rooms} {room_word}); "
+            "alternative hotels excluded."
+        )
+
+    return (
+        BudgetLineItem(
+            category=CanonicalBudgetCategory.ACCOMMODATION,
+            label="Accommodation",
+            unit_amount=nightly,
+            total_amount=hotel_total,
+            currency=hotel_currency,
+            scope="fixed_total",
+            pricing_basis=hotel_scope,
+            nights=hotel_nights,
+            rooms=hotel_rooms,
+            travellers=stay.travellers,
+            price_source=src,
+            calculation_label=calc_label,
+            assumption_note=assumption_note,
+            is_missing=False,
+            is_estimated=(src != "verified" and src != "user_entered"),
+            note=f"{selection_kind}: {selected_hotel.get('name')} ({calc_label or ''}).".replace(
+                " ()", ""
+            ),
+        ),
+        selection_note,
+    )
+
+
+def resolve_route_line_item(
+    *,
+    routes: list[dict[str, Any]],
+    stay: StayParameters,
+    primary_currency: str | None,
+) -> tuple[BudgetLineItem | None, str | None]:
+    """Select at most one intercity route option and normalize its fare once."""
+    priced_routes = [
+        r
+        for r in routes
+        if r.get("price_amount") is not None
+        and str(r.get("price_scope") or "round_trip").lower() not in ("unknown", "unverified")
+        and (
+            not primary_currency
+            or not r.get("price_currency")
+            or str(r.get("price_currency")).upper() == primary_currency.upper()
+        )
+    ]
+    if not priced_routes:
+        return None, None
+
+    selected_route = next((r for r in priced_routes if r.get("is_selected")), None)
+    is_selected = selected_route is not None
+    if selected_route is None:
+        selected_route = min(priced_routes, key=lambda r: float(r["price_amount"]))
+
+    route_curr = (str(selected_route.get("price_currency") or primary_currency or "USD")).upper()
+    fare = float(selected_route["price_amount"])
+    route_scope = str(selected_route.get("price_scope") or "round_trip")
+    route_total = normalize_line_item_amount(
+        amount=fare,
+        scope=route_scope,
+        days=stay.days,
+        nights=stay.nights,
+        travellers=stay.travellers,
+        rooms=stay.rooms,
+    )
+    if route_total is None:
+        return None, None
+
+    calc_label = format_calculation_label(
+        unit_amount=fare,
+        pricing_basis=route_scope,
+        currency=route_curr,
+        stay=stay,
+    )
+    src = _price_source_from_status(selected_route.get("price_status"))
+    mode = str(selected_route.get("mode") or "Travel")
+    dep_loc = str(selected_route.get("departure_location") or "")
+    arr_loc = str(selected_route.get("arrival_location") or "")
+    operator = selected_route.get("operator")
+
+    if is_selected:
+        selection_note = (
+            f"Travel estimate uses your selected {mode} option"
+            + (f" ({operator})" if operator else "")
+            + "."
+        )
+    else:
+        selection_note = (
+            f"Travel estimate uses baseline {mode} option; alternative routes excluded."
+        )
+
+    return (
+        BudgetLineItem(
+            category=CanonicalBudgetCategory.FLIGHTS,
+            label=CATEGORY_DISPLAY_NAMES[CanonicalBudgetCategory.FLIGHTS],
+            unit_amount=fare,
+            total_amount=route_total,
+            currency=route_curr,
+            scope="fixed_total",
+            pricing_basis=route_scope,
+            travellers=stay.travellers,
+            price_source=src,
+            calculation_label=calc_label,
+            is_missing=False,
+            is_estimated=(src != "verified" and src != "user_entered"),
+            note=f"{mode}: {dep_loc} -> {arr_loc}".strip(),
+        ),
+        selection_note,
+    )
+
+
+def reconcile_macro_budget_items(
+    *,
+    stay: StayParameters,
+    primary_currency: str | None,
+    raw_breakdown: list[dict[str, Any]],
+    hotels: list[dict[str, Any]],
+    routes: list[dict[str, Any]],
+    skip_activities: bool = False,
+    allow_routes_without_origin: bool = True,
+    departure_location: str | None = None,
+) -> tuple[list[BudgetLineItem], list[str], set[CanonicalBudgetCategory]]:
+    """Shared Research & Itinerary resolver eliminating double-counting and double-multiplication.
+
+    Guarantees:
+    - Each CanonicalBudgetCategory appears at most once.
+    - User-entered costs (``price_source == "user_entered"``) are never overwritten by estimates.
+    - Priced structured hotel/route selections take precedence over ambiguous raw breakdown rows.
+    - Normalized items always output ``scope == "fixed_total"`` (or ``"unknown"`` when missing)
+      alongside preserved ``pricing_basis``, ``unit_amount``, ``nights``, ``rooms``, and formula.
+    """
+    selection_notes: list[str] = []
+    chosen_hotel, hotel_sel_note = resolve_hotel_line_item(
+        hotels=hotels,
+        stay=stay,
+        primary_currency=primary_currency,
+    )
+    chosen_route: BudgetLineItem | None = None
+    route_sel_note: str | None = None
+    if allow_routes_without_origin or departure_location:
+        chosen_route, route_sel_note = resolve_route_line_item(
+            routes=routes,
+            stay=stay,
+            primary_currency=primary_currency,
+        )
+
+    has_explicit_hotel = any(h.get("is_selected") for h in hotels)
+    has_explicit_route = any(r.get("is_selected") for r in routes)
+    fixed_scopes = {"fixed_total", "one_time", "per_group", "per_booking", "total"}
+
+    items: list[BudgetLineItem] = []
+    seen_cats: set[CanonicalBudgetCategory] = set()
+    used_hotel_note = False
+    used_route_note = False
+
+    for raw in raw_breakdown:
+        cat_str = str(raw.get("category") or "")
+        cat = classify_budget_category(cat_str)
+        if skip_activities and cat in (
+            CanonicalBudgetCategory.ACTIVITIES,
+            CanonicalBudgetCategory.EXPERIENCES,
+        ):
+            continue
+        if cat in seen_cats:
+            continue
+
+        raw_price_source = str(raw.get("price_source") or "").lower().strip()
+        is_user_entered = raw_price_source == "user_entered"
+        raw_scope_low = str(raw.get("scope") or "fixed_total").lower().strip()
+        is_fixed_entry = (
+            raw_scope_low in fixed_scopes
+            and raw.get("amount") is not None
+            and not raw.get("is_missing")
+        )
+
+        if (
+            cat == CanonicalBudgetCategory.ACCOMMODATION
+            and not is_user_entered
+            and chosen_hotel
+            and (has_explicit_hotel or not is_fixed_entry)
+        ):
+            seen_cats.add(cat)
+            items.append(chosen_hotel)
+            used_hotel_note = True
+            continue
+
+        if (
+            cat == CanonicalBudgetCategory.FLIGHTS
+            and not is_user_entered
+            and chosen_route
+            and (has_explicit_route or not is_fixed_entry)
+        ):
+            seen_cats.add(cat)
+            items.append(chosen_route)
+            used_route_note = True
+            continue
+
+        seen_cats.add(cat)
+        raw_amt = raw.get("amount")
+        scope_val = str(raw.get("scope") or "fixed_total")
+        basis_val = str(raw.get("pricing_basis") or scope_val)
+        unit_val = (
+            float(raw["unit_amount"])
+            if raw.get("unit_amount") is not None
+            else (float(raw_amt) if raw_amt is not None else None)
+        )
+        item_curr = str(raw.get("currency") or primary_currency or "USD").upper()
+        norm_total = normalize_line_item_amount(
+            amount=float(raw_amt) if raw_amt is not None else None,
+            scope=scope_val,
+            days=stay.days,
+            nights=stay.nights,
+            travellers=stay.travellers,
+            rooms=stay.rooms,
+        )
+        is_missing = (
+            bool(raw.get("is_missing"))
+            or norm_total is None
+            or scope_val.lower() in ("unknown", "unverified")
+        )
+        src_val = raw_price_source or ("missing" if is_missing else "research_estimate")
+        item_nights = (
+            int(raw["nights"])
+            if raw.get("nights") is not None
+            else (
+                stay.nights
+                if basis_val in ("per_room_per_night", "per_person_per_night")
+                or cat == CanonicalBudgetCategory.ACCOMMODATION
+                else None
+            )
+        )
+        item_rooms = (
+            int(raw["rooms"])
+            if raw.get("rooms") is not None
+            else (
+                stay.rooms
+                if basis_val in ("per_room_per_night", "per_room_per_booking")
+                or (cat == CanonicalBudgetCategory.ACCOMMODATION and not is_missing)
+                else None
+            )
+        )
+        calc_label = raw.get("calculation_label") or (
+            None
+            if is_missing
+            else format_calculation_label(
+                unit_amount=unit_val,
+                pricing_basis=basis_val,
+                currency=item_curr,
+                stay=stay,
+                rooms_override=item_rooms,
+                nights_override=item_nights,
+            )
+        )
+        assumption = raw.get("assumption_note")
+        if assumption is None and cat == CanonicalBudgetCategory.ACCOMMODATION and not is_missing:
+            parts = []
+            if basis_val == "per_room_per_night" and stay.nights_assumption:
+                parts.append(stay.nights_assumption)
+            if (
+                basis_val in ("per_room_per_night", "per_room_per_booking")
+                and stay.rooms_assumption
+            ):
+                parts.append(stay.rooms_assumption)
+            assumption = "; ".join(parts) if parts else None
+
+        items.append(
+            BudgetLineItem(
+                category=cat,
+                label=cat_str or CATEGORY_DISPLAY_NAMES[cat],
+                unit_amount=unit_val,
+                total_amount=None if is_missing else norm_total,
+                currency=item_curr,
+                scope="unknown" if is_missing else "fixed_total",
+                pricing_basis=basis_val,
+                nights=item_nights,
+                rooms=item_rooms,
+                travellers=stay.travellers,
+                price_source=src_val,
+                calculation_label=calc_label,
+                assumption_note=assumption,
+                is_missing=is_missing,
+                is_estimated=src_val not in ("verified", "user_entered"),
+                note=raw.get("note"),
+            )
+        )
+
+    if chosen_hotel is not None and CanonicalBudgetCategory.ACCOMMODATION not in seen_cats:
+        seen_cats.add(CanonicalBudgetCategory.ACCOMMODATION)
+        items.append(chosen_hotel)
+        used_hotel_note = True
+
+    if chosen_route is not None and CanonicalBudgetCategory.FLIGHTS not in seen_cats:
+        seen_cats.add(CanonicalBudgetCategory.FLIGHTS)
+        items.append(chosen_route)
+        used_route_note = True
+
+    if used_hotel_note and hotel_sel_note:
+        selection_notes.append(hotel_sel_note)
+    if used_route_note and route_sel_note:
+        selection_notes.append(route_sel_note)
+
+    priced_cats = {
+        item.category for item in items if not item.is_missing and item.total_amount is not None
+    }
+    return items, selection_notes, priced_cats
+
+
 class SoftBudgetOptimizer:
     """Analyzes itinerary + research costs with unified scope-aware aggregation."""
 
@@ -422,158 +1077,39 @@ class SoftBudgetOptimizer:
     ) -> tuple[float, BudgetAnalysis]:
         """Reconcile scheduled itinerary items with researched travel/stay/food costs."""
         currency = (constraints.budget_currency or plan.currency or "USD").upper()
-        travellers = max(1, constraints.travellers)
-        num_days = max(1, len(plan.days))
-        nights = max(1, num_days - 1) if num_days > 1 else 1
-        rooms = max(1, (travellers + 1) // 2)
+        stay = resolve_stay_parameters(
+            days=max(1, len(plan.days)) if plan.days else constraints.days_count,
+            start_date=constraints.start_date,
+            end_date=constraints.end_date,
+            explicit_nights=constraints.duration_nights,
+            travellers=constraints.travellers,
+            explicit_rooms=constraints.rooms,
+        )
 
         line_items: list[BudgetLineItem] = []
+        priced_cats: set[CanonicalBudgetCategory] = set()
 
-        # 1. Extract non-activity macro expenses from Research (flights, hotels, transfers, food)
-        research_has_food = False
-        research_has_local_transport = False
-        research_has_accommodation = False
-        research_has_flights = False
-
+        # 1. Extract non-activity macro expenses through the exact same shared Research resolver
         if research_data:
             budget_block = research_data.get("budget") or {}
-            research_curr = (budget_block.get("currency") or currency).upper()
-            for raw_item in budget_block.get("breakdown") or []:
-                cat_str = str(raw_item.get("category") or "")
-                cat = classify_budget_category(cat_str)
-                # Activities are computed directly from the scheduled itinerary below
-                if cat in (
-                    CanonicalBudgetCategory.ACTIVITIES,
-                    CanonicalBudgetCategory.EXPERIENCES,
-                ):
-                    continue
-                raw_amt = raw_item.get("amount")
-                item_curr = (raw_item.get("currency") or research_curr).upper()
-                scope = str(raw_item.get("scope") or "one_time")
-                norm_amt = normalize_line_item_amount(
-                    amount=float(raw_amt) if raw_amt is not None else None,
-                    scope=scope,
-                    days=num_days,
-                    nights=nights,
-                    travellers=travellers,
-                    rooms=rooms,
-                )
-                is_missing = bool(raw_item.get("is_missing")) or norm_amt is None
-                if cat == CanonicalBudgetCategory.FOOD and not is_missing:
-                    research_has_food = True
-                elif cat == CanonicalBudgetCategory.LOCAL_TRANSPORT and not is_missing:
-                    research_has_local_transport = True
-                elif cat == CanonicalBudgetCategory.ACCOMMODATION and not is_missing:
-                    research_has_accommodation = True
-                elif cat == CanonicalBudgetCategory.FLIGHTS and not is_missing:
-                    research_has_flights = True
+            macro_currency = (budget_block.get("currency") or currency).upper()
+            hotels = list((research_data.get("accommodation") or {}).get("hotels") or [])
+            routes = list((research_data.get("transportation") or {}).get("routes") or [])
+            macro_items, _, priced_cats = reconcile_macro_budget_items(
+                stay=stay,
+                primary_currency=macro_currency,
+                raw_breakdown=list(budget_block.get("breakdown") or []),
+                hotels=hotels,
+                routes=routes,
+                skip_activities=True,
+                allow_routes_without_origin=False,
+                departure_location=constraints.departure_location,
+            )
+            line_items.extend(macro_items)
 
-                line_items.append(
-                    BudgetLineItem(
-                        category=cat,
-                        label=cat_str or CATEGORY_DISPLAY_NAMES[cat],
-                        unit_amount=float(raw_amt) if raw_amt is not None else None,
-                        total_amount=norm_amt,
-                        currency=item_curr,
-                        scope=scope,
-                        is_missing=is_missing,
-                        note=raw_item.get("note"),
-                    )
-                )
-
-            # Fallback to selected or lowest-cost hotel when breakdown lacks accommodation
-            if not research_has_accommodation:
-                hotels = (research_data.get("accommodation") or {}).get("hotels") or []
-                priced_hotels = [
-                    h
-                    for h in hotels
-                    if h.get("price_per_night") is not None
-                    and (h.get("currency") or currency).upper() == currency
-                    and str(h.get("price_scope") or "per_room_per_night").lower() != "unknown"
-                ]
-                if priced_hotels:
-                    chosen_hotel = next(
-                        (h for h in priced_hotels if h.get("is_selected")),
-                        None,
-                    ) or min(priced_hotels, key=lambda h: float(h["price_per_night"]))
-                    nightly = float(chosen_hotel["price_per_night"])
-                    hotel_scope = str(chosen_hotel.get("price_scope") or "per_room_per_night")
-                    hotel_total = normalize_line_item_amount(
-                        amount=nightly,
-                        scope=hotel_scope,
-                        days=num_days,
-                        nights=nights,
-                        travellers=travellers,
-                        rooms=rooms,
-                    )
-                    if hotel_total is not None:
-                        selection_kind = (
-                            "Selected" if chosen_hotel.get("is_selected") else "Baseline"
-                        )
-                        line_items.append(
-                            BudgetLineItem(
-                                category=CanonicalBudgetCategory.ACCOMMODATION,
-                                label=f"Hotel ({nights} nights)",
-                                unit_amount=nightly,
-                                total_amount=hotel_total,
-                                currency=currency,
-                                scope=hotel_scope,
-                                note=(
-                                    f"{selection_kind} stay: {chosen_hotel.get('name')} "
-                                    f"(~{nightly:.0f} {currency}/{hotel_scope.replace('_', ' ')})."
-                                ),
-                            )
-                        )
-                        research_has_accommodation = True
-
-            # Fallback to selected or baseline researched route when breakdown lacks flights/rail
-            if not research_has_flights and constraints.departure_location:
-                routes = (research_data.get("transportation") or {}).get("routes") or []
-                priced_routes = [
-                    r
-                    for r in routes
-                    if r.get("price_amount") is not None
-                    and (r.get("price_currency") or currency).upper() == currency
-                    and str(r.get("price_scope") or "round_trip").lower() != "unknown"
-                ]
-                if priced_routes:
-                    chosen_route = next(
-                        (r for r in priced_routes if r.get("is_selected")),
-                        None,
-                    ) or min(priced_routes, key=lambda r: float(r["price_amount"]))
-                    fare = float(chosen_route["price_amount"])
-                    route_scope = str(chosen_route.get("price_scope") or "round_trip")
-                    route_total = normalize_line_item_amount(
-                        amount=fare,
-                        scope=route_scope,
-                        days=num_days,
-                        nights=nights,
-                        travellers=travellers,
-                        rooms=rooms,
-                    )
-                    if route_total is not None:
-                        selection_kind = (
-                            "Selected" if chosen_route.get("is_selected") else "Baseline"
-                        )
-                        dep_loc = chosen_route.get("departure_location", "")
-                        arr_loc = chosen_route.get("arrival_location", "")
-                        line_items.append(
-                            BudgetLineItem(
-                                category=CanonicalBudgetCategory.FLIGHTS,
-                                label=(
-                                    f"{chosen_route.get('mode', 'Travel')} ({dep_loc} -> {arr_loc})"
-                                ),
-                                unit_amount=fare,
-                                total_amount=route_total,
-                                currency=currency,
-                                scope=route_scope,
-                                note=(
-                                    f"{selection_kind} transport option; "
-                                    "alternatives excluded from total."
-                                ),
-                            )
-                        )
-                        research_has_flights = True
+        research_has_food = CanonicalBudgetCategory.FOOD in priced_cats
+        research_has_local_transport = CanonicalBudgetCategory.LOCAL_TRANSPORT in priced_cats
+        research_has_flights = CanonicalBudgetCategory.FLIGHTS in priced_cats
 
         # 2. Aggregate scheduled itinerary activities, meals, and transfers
         unknown_activity_costs: list[str] = []
@@ -592,7 +1128,7 @@ class SoftBudgetOptimizer:
 
                 if is_meal:
                     if cost is not None and cost > 0 and act_curr == currency:
-                        scheduled_meals_sum += cost * travellers
+                        scheduled_meals_sum += cost * stay.travellers
                         scheduled_meals_has_price = True
                 elif is_transport:
                     if cost is not None and cost > 0 and act_curr == currency:
@@ -600,7 +1136,6 @@ class SoftBudgetOptimizer:
                         scheduled_transit_has_price = True
                 elif act.activity_type in ("activity", "attraction", "relaxation", "custom"):
                     if cost is None:
-                        # Do not silently count unknown paid entry fees as 0
                         if not act.metadata.get("is_free_assumption"):
                             unknown_activity_costs.append(act.title)
                     else:
@@ -614,9 +1149,18 @@ class SoftBudgetOptimizer:
                                 category=cat,
                                 label=act.title,
                                 unit_amount=cost,
-                                total_amount=cost * travellers,
+                                total_amount=round(cost * stay.travellers, 2),
                                 currency=act_curr,
-                                scope="per_person",
+                                scope="fixed_total",
+                                pricing_basis="per_person",
+                                travellers=stay.travellers,
+                                price_source="research_estimate",
+                                calculation_label=format_calculation_label(
+                                    unit_amount=cost,
+                                    pricing_basis="per_person",
+                                    currency=act_curr,
+                                    stay=stay,
+                                ),
                                 is_missing=False,
                             )
                         )
@@ -629,20 +1173,23 @@ class SoftBudgetOptimizer:
                         category=CanonicalBudgetCategory.FOOD,
                         label="Food & Dining",
                         unit_amount=scheduled_meals_sum,
-                        total_amount=scheduled_meals_sum,
+                        total_amount=round(scheduled_meals_sum, 2),
                         currency=currency,
-                        scope="one_time",
+                        scope="fixed_total",
+                        pricing_basis="fixed_total",
                     )
                 )
             elif self.daily_meal_estimate_usd is not None and currency == "USD":
+                meal_total = round(self.daily_meal_estimate_usd * stay.days * stay.travellers, 2)
                 line_items.append(
                     BudgetLineItem(
                         category=CanonicalBudgetCategory.FOOD,
                         label="Food & Dining (Estimated)",
                         unit_amount=self.daily_meal_estimate_usd,
-                        total_amount=self.daily_meal_estimate_usd * num_days * travellers,
+                        total_amount=meal_total,
                         currency="USD",
-                        scope="daily",
+                        scope="fixed_total",
+                        pricing_basis="daily",
                     )
                 )
             else:
@@ -653,6 +1200,8 @@ class SoftBudgetOptimizer:
                         unit_amount=None,
                         total_amount=None,
                         currency=currency,
+                        scope="unknown",
+                        price_source="missing",
                         is_missing=True,
                         note="Local dining cost estimate not yet verified.",
                     )
@@ -665,20 +1214,25 @@ class SoftBudgetOptimizer:
                         category=CanonicalBudgetCategory.LOCAL_TRANSPORT,
                         label="Local Transport",
                         unit_amount=scheduled_transit_sum,
-                        total_amount=scheduled_transit_sum,
+                        total_amount=round(scheduled_transit_sum, 2),
                         currency=currency,
-                        scope="one_time",
+                        scope="fixed_total",
+                        pricing_basis="fixed_total",
                     )
                 )
             elif self.daily_transit_estimate_usd is not None and currency == "USD":
+                transit_total = round(
+                    self.daily_transit_estimate_usd * stay.days * stay.travellers, 2
+                )
                 line_items.append(
                     BudgetLineItem(
                         category=CanonicalBudgetCategory.LOCAL_TRANSPORT,
                         label="Local Transport (Estimated)",
                         unit_amount=self.daily_transit_estimate_usd,
-                        total_amount=self.daily_transit_estimate_usd * num_days * travellers,
+                        total_amount=transit_total,
                         currency="USD",
-                        scope="daily",
+                        scope="fixed_total",
+                        pricing_basis="daily",
                     )
                 )
 
@@ -690,6 +1244,8 @@ class SoftBudgetOptimizer:
                     unit_amount=None,
                     total_amount=None,
                     currency=currency,
+                    scope="unknown",
+                    price_source="unverified",
                     is_missing=True,
                     note=(
                         "Entry/tour pricing unverified for: "
@@ -704,8 +1260,8 @@ class SoftBudgetOptimizer:
             primary_currency=currency,
             budget_limit=constraints.budget_amount,
             budget_basis=constraints.budget_basis,
-            days=num_days,
-            travellers=travellers,
+            days=stay.days,
+            travellers=stay.travellers,
             require_accommodation=True,
             require_arrival_transport=require_flights
             or bool(research_data and constraints.departure_location),
@@ -721,6 +1277,13 @@ __all__ = [
     "BudgetLineItem",
     "CanonicalBudgetCategory",
     "SoftBudgetOptimizer",
+    "StayParameters",
     "classify_budget_category",
+    "format_calculation_label",
+    "format_currency_amount",
     "normalize_line_item_amount",
+    "reconcile_macro_budget_items",
+    "resolve_hotel_line_item",
+    "resolve_route_line_item",
+    "resolve_stay_parameters",
 ]

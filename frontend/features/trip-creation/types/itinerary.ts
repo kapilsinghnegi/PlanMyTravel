@@ -70,19 +70,31 @@ export interface ItineraryDay {
   updatedAt: string;
 }
 
+export type CheckpointSourceType =
+  | 'initial_generation'
+  | 'manual_save'
+  | 'ai_approval'
+  | 'restoration'
+  | 'checkpoint';
+
 export interface Itinerary {
   id: string;
   tripId: string;
   versionNumber: number;
   isActive: boolean;
+  isHead: boolean;
+  isCurrentlyFinalized: boolean;
+  wasEverFinalized: boolean;
   status: ItineraryStatus;
   title: string;
   description: string | null;
   totalCost: number | null;
   currency: string;
   versionSummary: string | null;
+  sourceType: CheckpointSourceType;
   sourceVersionId: string | null;
   parentVersionNumber: number | null;
+  changeStats: Record<string, number>;
   finalizedAt: string | null;
   reopenedAt: string | null;
   daysCount: number;
@@ -98,11 +110,16 @@ export interface ItineraryVersionSummary {
   tripId: string;
   versionNumber: number;
   isActive: boolean;
+  isHead: boolean;
+  isCurrentlyFinalized: boolean;
+  wasEverFinalized: boolean;
   status: ItineraryStatus;
   title: string;
   versionSummary: string | null;
+  sourceType: CheckpointSourceType;
   sourceVersionId: string | null;
   parentVersionNumber: number | null;
+  changeStats: Record<string, number>;
   finalizedAt: string | null;
   reopenedAt: string | null;
   daysCount: number;
@@ -159,14 +176,20 @@ export interface ApiItineraryResponse {
   trip_id: string;
   version_number: number;
   is_active: boolean;
+  is_head?: boolean;
+  is_currently_finalized?: boolean;
+  was_ever_finalized?: boolean;
   status: ItineraryStatus;
   title: string;
   description: string | null;
   total_cost: number | null;
   currency: string;
   version_summary?: string | null;
+  source_type?: CheckpointSourceType;
   source_version_id?: string | null;
   parent_version_number?: number | null;
+  change_stats?: Record<string, number>;
+  idempotency_key?: string | null;
   finalized_at?: string | null;
   reopened_at?: string | null;
   days_count: number;
@@ -182,11 +205,16 @@ export interface ApiItineraryVersionSummary {
   trip_id: string;
   version_number: number;
   is_active: boolean;
+  is_head?: boolean;
+  is_currently_finalized?: boolean;
+  was_ever_finalized?: boolean;
   status: ItineraryStatus;
   title: string;
   version_summary?: string | null;
+  source_type?: CheckpointSourceType;
   source_version_id?: string | null;
   parent_version_number?: number | null;
+  change_stats?: Record<string, number>;
   finalized_at?: string | null;
   reopened_at?: string | null;
   days_count: number;
@@ -312,11 +340,20 @@ export interface ApiEditOperation {
   reason?: string | null;
 }
 
+export interface ApiFieldConflictDetail {
+  conflict_key: string;
+  field: string;
+  existing_value?: string | null;
+  proposed_value?: string | null;
+  resolution: ConflictResolutionDecision;
+}
+
 export interface ApiManualEditConflict {
   activity_id: string;
   activity_title: string;
   day_number: number;
   conflicting_fields: string[];
+  field_conflicts?: ApiFieldConflictDetail[];
   resolution: string;
   message: string;
 }
@@ -352,6 +389,8 @@ export interface ApiPreviewDiff {
   items: ApiPreviewDiffItem[];
   day_changes: ApiPreviewDayDiff[];
   metadata_changes: string[];
+  content_changed?: boolean;
+  has_metadata_only_changes?: boolean;
 }
 
 export interface ApiBudgetImpact {
@@ -402,9 +441,51 @@ export interface ApiItineraryEditProposal {
   updated_at: string;
 }
 
+export type ConflictResolutionDecision = 'preserve_manual' | 'allow_ai';
+
 export interface ApiApproveProposalResponse {
   itinerary: ApiItineraryResponse;
   proposal: ApiItineraryEditProposal;
+  checkpoint_created?: boolean;
+}
+
+export interface ApiSaveCheckpointRequest {
+  operations: ApiEditOperation[];
+  summary?: string | null;
+  expected_version_number?: number | null;
+  idempotency_key?: string | null;
+}
+
+export interface ApiSaveCheckpointResponse {
+  itinerary: ApiItineraryResponse;
+  checkpoint_created: boolean;
+  message: string;
+}
+
+export interface ApiPublicationStatus {
+  trip_id: string;
+  head_itinerary_id: string | null;
+  head_version_number: number | null;
+  head_status: ItineraryStatus | null;
+  is_head_finalized: boolean;
+  official_itinerary_id: string | null;
+  official_version_number: number | null;
+  official_finalized_at: string | null;
+  has_unpublished_draft_changes: boolean;
+}
+
+export interface ApiItineraryExport {
+  exported_at: string;
+  trip_id: string;
+  itinerary_id: string;
+  version_number: number;
+  source_type: CheckpointSourceType;
+  is_head: boolean;
+  is_currently_finalized: boolean;
+  was_ever_finalized: boolean;
+  parent_version_number: number | null;
+  version_summary: string | null;
+  itinerary: ApiItineraryResponse;
 }
 
 export interface ApiItineraryComparison {

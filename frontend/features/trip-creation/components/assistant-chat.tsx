@@ -36,7 +36,10 @@ import {
 import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
 import { Compass, Square } from 'lucide-react';
-import type { ItineraryEditProposal } from '../types/itinerary';
+import type {
+  ConflictResolutionDecision,
+  ItineraryEditProposal,
+} from '../types/itinerary';
 import { ItineraryProposalCard } from './itinerary-proposal-card';
 
 interface AssistantChatProps {
@@ -59,7 +62,11 @@ interface AssistantChatProps {
   isApplyingProposal?: boolean;
   isRejectingProposal?: boolean;
   isRevisingProposal?: boolean;
-  onApproveProposal?: (proposalId: string) => void | Promise<void>;
+  onApproveProposal?: (
+    proposalId: string,
+    conflictResolutions?: Record<string, ConflictResolutionDecision>,
+    idempotencyKey?: string
+  ) => void | Promise<void>;
   onRejectProposal?: (proposalId: string) => void | Promise<void>;
   onReviseProposal?: (proposalId: string, feedback: string) => void | Promise<void>;
   onOpenItinerary?: () => void;

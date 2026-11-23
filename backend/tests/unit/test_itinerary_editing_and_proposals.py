@@ -14,9 +14,12 @@ from planmytravel.core.exceptions import (
     ItineraryActivityNotFoundError,
     ScheduleValidationError,
     StaleProposalError,
+    VersionConflictError,
 )
 from planmytravel.models.itinerary import (
     ActivityType,
+    CheckpointSourceType,
+    EditOperationType,
     ItineraryStatus,
     ProposalStatus,
 )
@@ -27,7 +30,9 @@ from planmytravel.schemas.itinerary import (
     ActivityUpdateRequest,
     DayCreateRequest,
     DayUpdateRequest,
+    EditOperationSchema,
     ItineraryCreateRequest,
+    SaveCheckpointRequest,
 )
 from planmytravel.services.itinerary_service import ItineraryService
 from planmytravel.services.trip_service import TripService
@@ -243,9 +248,19 @@ async def test_ai_proposal_preview_reject_approve_and_duplicate_guard(
     assert versions[0].is_active is True
     assert versions[1].is_active is False
 
-    # 4. Duplicate approval is blocked cleanly.
+    # 4. Duplicate approval is idempotent and does NOT create a duplicate version.
+    dup_itin, dup_prop, dup_created = await service.approve_proposal_outcome(
+        trip.id, guest_id, proposal2.id
+    )
+    assert dup_created is False
+    assert dup_itin.id == v2.id
+    assert dup_itin.version_number == 2
+    assert dup_prop.status == ProposalStatus.APPROVED
+    assert len(await service.list_versions(trip.id, guest_id)) == 2
+
+    # Rejected proposals cannot later be approved.
     with pytest.raises(InvalidStateTransitionError):
-        await service.approve_proposal(trip.id, guest_id, proposal2.id)
+        await service.approve_proposal(trip.id, guest_id, proposal1.id)
 
 
 @pytest.mark.asyncio
@@ -491,11 +506,11 @@ async def test_restore_compare_and_reversible_finalization(
     )
     assert comparison.diff.day_changes[0].after_title == "Updated Day 1 Theme"
 
-    # Restoring v1 creates v3 without deleting v2!
+    # Restoring v1 creates v3 with v2 (current HEAD) as parent without deleting v2!
     v3 = await service.restore_version(trip.id, guest_id, v1.id)
     assert v3.version_number == 3
     assert v3.source_version_id == v1.id
-    assert v3.parent_version_number == 1
+    assert v3.parent_version_number == 2
     assert any(a.title == "Senso-ji Temple" for a in v3.days[0].activities)
 
     versions = await service.list_versions(trip.id, guest_id)
@@ -584,3 +599,274 @@ async def test_trip_chat_turn_creates_proposal_preview_for_itinerary_edit(
         client_message_id=uuid.uuid4(),
     )
     assert state2.messages[-1].role == "assistant"
+
+
+@pytest.mark.asyncio
+async def test_linear_checkpoints_noop_finalized_working_copy_and_restoration(
+    db_session: AsyncSession, settings: Settings
+) -> None:
+    trip, service, v1 = await _seed_trip_and_itinerary(db_session, settings)
+    guest_id = trip.guest_session_id
+    sensoji = v1.days[0].activities[0]
+
+    assert v1.is_head is True
+    assert v1.is_currently_finalized is False
+    assert v1.source_type == CheckpointSourceType.INITIAL_GENERATION
+
+    # 1. No-op save (empty OR identical normalized values) must NOT create a version.
+    noop1 = await service.save_checkpoint(
+        trip.id,
+        guest_id,
+        v1.id,
+        SaveCheckpointRequest(operations=[], expected_version_number=1),
+    )
+    assert noop1.checkpoint_created is False
+    assert noop1.itinerary.version_number == 1
+
+    noop2 = await service.save_checkpoint(
+        trip.id,
+        guest_id,
+        v1.id,
+        SaveCheckpointRequest(
+            operations=[
+                EditOperationSchema(
+                    operation_type=EditOperationType.UPDATE_ACTIVITY,
+                    activity_id=sensoji.id,
+                    title="Senso-ji Temple",
+                    start_time="09:00",
+                    end_time="11:00",
+                )
+            ],
+            expected_version_number=1,
+        ),
+    )
+    assert noop2.checkpoint_created is False
+    assert len(await service.list_versions(trip.id, guest_id)) == 1
+
+    # 2. Meaningful batch manual save creates v2, moves HEAD, preserves v1 immutable.
+    save2 = await service.save_checkpoint(
+        trip.id,
+        guest_id,
+        v1.id,
+        SaveCheckpointRequest(
+            operations=[
+                EditOperationSchema(
+                    operation_type=EditOperationType.ADD_ACTIVITY,
+                    day_number=1,
+                    title="Sumida River Boat",
+                    start_time="14:00",
+                    end_time="15:00",
+                    cost_amount=15.0,
+                )
+            ],
+            expected_version_number=1,
+            idempotency_key="save-v2-key",
+        ),
+    )
+    assert save2.checkpoint_created is True
+    v2 = save2.itinerary
+    assert v2.version_number == 2
+    assert v2.parent_version_number == 1
+    assert v2.source_type == CheckpointSourceType.MANUAL_SAVE
+    assert v2.change_stats.get("added") == 1
+
+    # Repeated idempotent save returns v2 without creating v3.
+    replay_save2 = await service.save_checkpoint(
+        trip.id,
+        guest_id,
+        v1.id,
+        SaveCheckpointRequest(
+            operations=[],
+            expected_version_number=1,
+            idempotency_key="save-v2-key",
+        ),
+    )
+    assert replay_save2.checkpoint_created is False
+    assert replay_save2.itinerary.id == v2.id
+
+    # 3. Finalize v2 (no new content version created).
+    v2_fin = await service.finalize_itinerary(trip.id, guest_id, v2.id, expected_version_number=2)
+    assert v2_fin.version_number == 2
+    assert v2_fin.is_currently_finalized is True
+    assert v2_fin.was_ever_finalized is True
+
+    # 4. Working-copy edit saved over finalized v2 creates Draft HEAD v3,
+    # while v2 remains immutable with was_ever_finalized=True!
+    save3 = await service.save_checkpoint(
+        trip.id,
+        guest_id,
+        v2_fin.id,
+        SaveCheckpointRequest(
+            operations=[
+                EditOperationSchema(
+                    operation_type=EditOperationType.ADD_ACTIVITY,
+                    day_number=2,
+                    title="Ueno Park Walk",
+                    start_time="14:00",
+                    end_time="15:30",
+                )
+            ],
+            expected_version_number=2,
+        ),
+    )
+    assert save3.checkpoint_created is True
+    v3 = save3.itinerary
+    assert v3.version_number == 3
+    assert v3.parent_version_number == 2
+    assert v3.status == ItineraryStatus.DRAFT
+    assert v3.is_head is True
+    assert v3.is_currently_finalized is False
+
+    v2_after = await service.get_itinerary(trip.id, guest_id, v2.id)
+    assert v2_after.is_head is False
+    assert v2_after.is_currently_finalized is False
+    assert v2_after.was_ever_finalized is True
+    assert v2_after.activities_count == 4
+
+    # 5. Checkpoint v4 and finalize v4 (supersedes v2 cleanly; only 1 finalized HEAD exists).
+    v4 = await service.create_checkpoint(trip.id, guest_id, v3.id, summary="Milestone v4")
+    assert v4.version_number == 4
+    v4_fin = await service.finalize_itinerary(trip.id, guest_id, v4.id)
+    assert v4_fin.is_currently_finalized is True
+
+    versions_mid = await service.list_versions(trip.id, guest_id)
+    assert sum(1 for ver in versions_mid if ver.is_head) == 1
+    assert sum(1 for ver in versions_mid if ver.is_currently_finalized) == 1
+
+    # 6. Restore v1 after v4 -> creates v5 (Draft HEAD, parent=4, content=v1!).
+    v5 = await service.restore_version(
+        trip.id, guest_id, v1.id, expected_active_version_number=4, idempotency_key="restore-v5"
+    )
+    assert v5.version_number == 5
+    assert v5.parent_version_number == 4
+    assert v5.source_version_id == v1.id
+    assert v5.source_type == CheckpointSourceType.RESTORATION
+    assert v5.is_head is True
+    assert v5.is_currently_finalized is False
+    assert v5.activities_count == v1.activities_count
+
+    pub_status = await service.get_publication_status(trip.id, guest_id)
+    assert pub_status.head_version_number == 5
+    assert pub_status.is_head_finalized is False
+    assert pub_status.official_version_number == 4
+    assert pub_status.has_unpublished_draft_changes is True
+
+    exported = await service.export_itinerary_version(trip.id, guest_id, v4.id)
+    assert exported.version_number == 4
+    assert exported.was_ever_finalized is True
+    assert exported.is_head is False
+
+
+@pytest.mark.asyncio
+async def test_manual_conflict_explicit_allow_ai_and_noop_proposal_and_concurrency(
+    db_session: AsyncSession, settings: Settings
+) -> None:
+    trip, service, v1 = await _seed_trip_and_itinerary(db_session, settings)
+    guest_id = trip.guest_session_id
+    lunch_id = v1.days[0].activities[1].id
+
+    # Edit title + start_time manually
+    await service.update_activity(
+        trip.id,
+        guest_id,
+        v1.id,
+        lunch_id,
+        ActivityUpdateRequest(title="Manual Ramen Spot", start_time="12:30", end_time="13:30"),
+    )
+
+    service.editor_agent = ItineraryEditorAgent(
+        ScriptedLLMProvider(
+            responses=[
+                {
+                    "explanation": "Update lunch title and start time.",
+                    "operations": [
+                        {
+                            "operation_type": "UPDATE_ACTIVITY",
+                            "activity_id": str(lunch_id),
+                            "title": "AI Suggested Sushi",
+                            "start_time": "11:45",
+                        }
+                    ],
+                },
+            ]
+        )
+    )
+
+    prop = await service.create_ai_proposal(trip.id, guest_id, prompt="Suggest sushi instead")
+    assert len(prop.manual_conflicts) == 1
+    field_conflicts = {fc.field: fc for fc in prop.manual_conflicts[0].field_conflicts}
+    assert field_conflicts["title"].existing_value == "Manual Ramen Spot"
+    assert field_conflicts["title"].proposed_value == "AI Suggested Sushi"
+    assert field_conflicts["start_time"].existing_value == "12:30"
+    assert field_conflicts["start_time"].proposed_value == "11:45"
+
+    # Allow AI change on 'title', preserve manual 'start_time'!
+    v2, _, created_v2 = await service.approve_proposal_outcome(
+        trip.id,
+        guest_id,
+        prop.id,
+        expected_version_number=1,
+        conflict_resolutions={
+            field_conflicts["title"].conflict_key: "allow_ai",
+            field_conflicts["start_time"].conflict_key: "preserve_manual",
+        },
+    )
+    assert created_v2 is True
+    v2_lunch = next(a for a in v2.days[0].activities if a.title == "AI Suggested Sushi")
+    assert v2_lunch.start_time == "12:30"
+
+    # Stale expected version triggers VersionConflictError with structured details
+    with pytest.raises(VersionConflictError) as conflict_exc:
+        await service.save_checkpoint(
+            trip.id,
+            guest_id,
+            v2.id,
+            SaveCheckpointRequest(operations=[], expected_version_number=1),
+        )
+    assert conflict_exc.value.details is not None
+    assert conflict_exc.value.details["current_head_version"] == 2
+
+    # Failing save_checkpoint rolls back / leaves HEAD untouched at v2
+    with pytest.raises(ItineraryActivityNotFoundError):
+        await service.save_checkpoint(
+            trip.id,
+            guest_id,
+            v2.id,
+            SaveCheckpointRequest(
+                operations=[
+                    EditOperationSchema(
+                        operation_type=EditOperationType.REMOVE_ACTIVITY,
+                        activity_id=uuid.uuid4(),
+                    )
+                ],
+                expected_version_number=2,
+            ),
+        )
+    active_after_err = await service.get_active_itinerary(trip.id, guest_id)
+    assert active_after_err is not None
+    assert active_after_err.version_number == 2
+
+    # Approving a no-op AI proposal does not create v3
+    service.editor_agent = ItineraryEditorAgent(
+        ScriptedLLMProvider(
+            responses=[
+                {
+                    "explanation": "No-op update keeping exact same lunch values.",
+                    "operations": [
+                        {
+                            "operation_type": "UPDATE_ACTIVITY",
+                            "activity_id": str(v2_lunch.id),
+                            "title": "AI Suggested Sushi",
+                        }
+                    ],
+                }
+            ]
+        )
+    )
+    prop_noop = await service.create_ai_proposal(trip.id, guest_id, prompt="Keep sushi")
+    v_still_2, approved_noop, created_noop = await service.approve_proposal_outcome(
+        trip.id, guest_id, prop_noop.id
+    )
+    assert created_noop is False
+    assert approved_noop.status == ProposalStatus.APPROVED
+    assert v_still_2.version_number == 2

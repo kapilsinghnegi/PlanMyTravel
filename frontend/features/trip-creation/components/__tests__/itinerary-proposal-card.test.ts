@@ -83,6 +83,15 @@ function makeProposal(
         activity_title: 'Sushi Lunch',
         day_number: 1,
         conflicting_fields: ['start_time'],
+        field_conflicts: [
+          {
+            conflict_key: 'act-1:start_time',
+            field: 'start_time',
+            existing_value: '12:00',
+            proposed_value: '11:30',
+            resolution: 'preserve_manual',
+          },
+        ],
         resolution: 'preserved_manual_edit',
         message: 'Preserved manually edited start time (12:00 - 13:00).',
       },
@@ -107,8 +116,14 @@ describe('ItineraryProposalCard', () => {
 
     expect(html).toContain('Proposed Itinerary Changes');
     expect(html).toContain('TeamLab Planets TOKYO');
-    expect(html).toContain('Manual edits protected');
-    expect(html).toContain('Preserved manually edited start time');
+    expect(html).toContain('Manual edit conflicts');
+    expect(html).toContain('Partial application');
+    expect(html).toContain('Your manual value');
+    expect(html).toContain('12:00');
+    expect(html).toContain('AI proposed value');
+    expect(html).toContain('11:30');
+    expect(html).toContain('Keep manual');
+    expect(html).toContain('Allow AI change');
     expect(html).toContain('Preserved manual edits: start_time');
     expect(html).toContain('+$32');
     expect(html).toContain('+15 min');
@@ -130,8 +145,10 @@ describe('ItineraryProposalCard', () => {
     );
 
     expect(html).toContain('Outdated');
-    expect(html).toContain('Itinerary updated since preview was created');
+    expect(html).toContain(
+      'This proposal was generated against v1, but the current itinerary is now v2'
+    );
     expect(html).not.toContain('Approve &amp; Apply');
-    expect(html).toContain('Ask AI to Revise');
+    expect(html).toContain('Regenerate against Latest Version');
   });
 });

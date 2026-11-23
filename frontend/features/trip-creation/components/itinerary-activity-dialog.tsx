@@ -138,7 +138,7 @@ function ActivityEditorForm({
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div className="flex flex-col gap-1">
+          <div className="flex min-w-0 flex-col gap-1">
             <label htmlFor="activity-type" className="text-xs font-medium">
               Type
             </label>
@@ -146,7 +146,7 @@ function ActivityEditorForm({
               id="activity-type"
               value={activityType}
               onChange={(e) => setActivityType(e.target.value as ActivityType)}
-              className="border-input bg-background text-foreground h-9 rounded-md border px-2.5 text-sm"
+              className="border-input bg-background text-foreground h-9 w-full min-w-0 truncate rounded-md border px-2.5 text-sm"
             >
               {ACTIVITY_TYPES.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -157,7 +157,7 @@ function ActivityEditorForm({
           </div>
 
           {days.length > 1 && (
-            <div className="flex flex-col gap-1">
+            <div className="flex min-w-0 flex-col gap-1">
               <label htmlFor="activity-day" className="text-xs font-medium">
                 Day
               </label>
@@ -167,7 +167,7 @@ function ActivityEditorForm({
                 onChange={(e) =>
                   setTargetDayNumber(Number.parseInt(e.target.value, 10))
                 }
-                className="border-input bg-background text-foreground h-9 rounded-md border px-2.5 text-sm"
+                className="border-input bg-background text-foreground h-9 w-full min-w-0 truncate rounded-md border px-2.5 text-sm"
               >
                 {days.map((d) => (
                   <option key={d.id} value={d.dayNumber}>
