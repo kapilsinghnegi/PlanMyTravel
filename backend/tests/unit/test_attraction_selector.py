@@ -58,7 +58,9 @@ def test_extract_candidates_from_research() -> None:
     assert sensoji.estimated_duration_minutes == 120
     assert sensoji.cost_estimate == 0.0
     assert sensoji.selection_state == "recommended"
-    assert sensoji.image_url is not None  # Matched known landmark
+    assert sensoji.image_url is None  # Never substitutes hardcoded stock defaults
+    assert sensoji.image_search_url is not None
+    assert sensoji.image_search_url.startswith("https://www.google.com/search?tbm=isch&q=")
 
     market = candidates[1]
     assert market.name == "Tsukiji Outer Market Food Tour"

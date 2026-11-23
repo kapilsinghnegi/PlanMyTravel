@@ -240,8 +240,12 @@ export interface AttractionCandidate {
   imageSearchUrl?: string | null;
   imageSourceName?: string | null;
   imageSourceUrl?: string | null;
+  imageSourceDomain?: string | null;
+  imageAltText?: string | null;
   imageAttribution?: string | null;
   imageLicense?: string | null;
+  imageLicenseUrl?: string | null;
+  imageReuseStatus?: string | null;
   bookingLinks?: Array<{
     label: string;
     url: string;
@@ -298,8 +302,12 @@ export interface ApiAttractionCandidateResponse {
   image_search_url?: string | null;
   image_source_name?: string | null;
   image_source_url?: string | null;
+  image_source_domain?: string | null;
+  image_alt_text?: string | null;
   image_attribution?: string | null;
   image_license?: string | null;
+  image_license_url?: string | null;
+  image_reuse_status?: string | null;
   booking_links?: Array<{
     label: string;
     url: string;

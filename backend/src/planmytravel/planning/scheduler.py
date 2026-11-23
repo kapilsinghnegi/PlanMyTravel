@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+from dataclasses import replace
 from typing import Any
 
 from planmytravel.planning.booking import BookingLinkBuilder
@@ -58,6 +59,38 @@ def _parse_opening_window(opening_hours: str | None) -> tuple[int, int] | None:
     if close_m <= open_m:
         return None
     return open_m, close_m
+
+
+def _deduplicate_activity_images(days: list[PlannedDay]) -> list[PlannedDay]:
+    """Ensure identical ``image_url`` thumbnails do not repeat across itinerary activities."""
+    seen_urls: set[str] = set()
+    updated_days: list[PlannedDay] = []
+    strip_keys = {
+        "image_url",
+        "image_source_name",
+        "image_source_url",
+        "image_source_domain",
+        "image_alt_text",
+        "image_attribution",
+        "image_license",
+        "image_license_url",
+        "image_reuse_status",
+    }
+    for day in days:
+        updated_acts: list[ScheduledActivity] = []
+        changed = False
+        for act in day.activities:
+            img_url = act.metadata.get("image_url")
+            if isinstance(img_url, str) and img_url:
+                if img_url in seen_urls:
+                    cleaned_meta = {k: v for k, v in act.metadata.items() if k not in strip_keys}
+                    updated_acts.append(replace(act, metadata=cleaned_meta))
+                    changed = True
+                    continue
+                seen_urls.add(img_url)
+            updated_acts.append(act)
+        updated_days.append(replace(day, activities=updated_acts) if changed else day)
+    return updated_days
 
 
 def _pace_capacity(pace: str) -> int:
@@ -354,6 +387,7 @@ class BalancedScheduleBuilder(ScheduleBuilder):
         )
 
         score = compute_day_feasibility_score(activities=activities, is_excursion_day=True)
+        rep_img_att = next((a for a in attractions if a.image_url), primary)
         return PlannedDay(
             day_number=day_number,
             date=day_date,
@@ -367,8 +401,15 @@ class BalancedScheduleBuilder(ScheduleBuilder):
             geographic_zone=region,
             theme=f"Excursion to {region}",
             feasibility_score=score,
-            image_url=primary.image_url,
-            image_search_url=primary.image_search_url,
+            image_url=rep_img_att.image_url,
+            image_search_url=rep_img_att.image_search_url
+            or BookingLinkBuilder.google_images_search_url(primary.name, destination=destination),
+            image_source_name=rep_img_att.image_source_name,
+            image_source_url=rep_img_att.image_source_url,
+            image_attribution=rep_img_att.image_attribution,
+            image_license=rep_img_att.image_license,
+            image_license_url=rep_img_att.image_license_url,
+            image_alt_text=rep_img_att.image_alt_text,
         )
 
     def _build_city_day(
@@ -657,7 +698,9 @@ class BalancedScheduleBuilder(ScheduleBuilder):
             is_departure_day=is_departure_day,
             interests=constraints.interests,
         )
-        rep_att = attractions[0] if attractions else None
+        rep_att = next((a for a in attractions if a.image_url), None) or (
+            attractions[0] if attractions else None
+        )
         score = compute_day_feasibility_score(activities=normalized_acts, is_excursion_day=False)
         return PlannedDay(
             day_number=day_number,
@@ -683,6 +726,12 @@ class BalancedScheduleBuilder(ScheduleBuilder):
                 if rep_att
                 else BookingLinkBuilder.google_images_search_url(area, destination=destination)
             ),
+            image_source_name=rep_att.image_source_name if rep_att else None,
+            image_source_url=rep_att.image_source_url if rep_att else None,
+            image_attribution=rep_att.image_attribution if rep_att else None,
+            image_license=rep_att.image_license if rep_att else None,
+            image_license_url=rep_att.image_license_url if rep_att else None,
+            image_alt_text=rep_att.image_alt_text if rep_att else None,
         )
 
     def _populate_themed_leisure_blocks(
@@ -914,6 +963,8 @@ class BalancedScheduleBuilder(ScheduleBuilder):
                 )
             )
 
+        planned_days = _deduplicate_activity_images(planned_days)
+
         title = f"{constraints.destination} {num_days}-Day Itinerary"
         desc = (
             f"Practical {num_days}-day travel plan for {constraints.destination} organized by "
@@ -993,8 +1044,12 @@ class BalancedScheduleBuilder(ScheduleBuilder):
             meta["image_url"] = cand.image_url
             meta["image_source_name"] = cand.image_source_name
             meta["image_source_url"] = cand.image_source_url
+            meta["image_source_domain"] = cand.image_source_domain
+            meta["image_alt_text"] = cand.image_alt_text
             meta["image_attribution"] = cand.image_attribution
             meta["image_license"] = cand.image_license
+            meta["image_license_url"] = cand.image_license_url
+            meta["image_reuse_status"] = cand.image_reuse_status
         if cand.rating is not None:
             meta["rating"] = cand.rating
         if cand.review_count is not None:
@@ -1108,6 +1163,14 @@ class BalancedScheduleBuilder(ScheduleBuilder):
                 "image_url": img_meta.get("image_url"),
                 "image_search_url": img_meta.get("image_search_url")
                 or BookingLinkBuilder.google_images_search_url(title, destination=destination),
+                "image_source_name": img_meta.get("source_name"),
+                "image_source_url": img_meta.get("source_url"),
+                "image_source_domain": img_meta.get("source_domain"),
+                "image_alt_text": img_meta.get("alt_text"),
+                "image_attribution": img_meta.get("attribution"),
+                "image_license": img_meta.get("license"),
+                "image_license_url": img_meta.get("license_url"),
+                "image_reuse_status": img_meta.get("reuse_status"),
             },
         )
 

@@ -35,8 +35,14 @@ class AttractionCandidate:
     image_search_url: str | None = None
     image_source_name: str | None = None
     image_source_url: str | None = None
+    image_source_domain: str | None = None
+    image_alt_text: str | None = None
     image_attribution: str | None = None
     image_license: str | None = None
+    image_license_url: str | None = None
+    image_reuse_status: str | None = None
+    image_width: int | None = None
+    image_height: int | None = None
     booking_links: list[dict[str, Any]] = field(default_factory=list)
     rating: float | None = None
     review_count: int | None = None
@@ -83,6 +89,12 @@ class PlannedDay:
     feasibility_score: int | None = None
     image_url: str | None = None
     image_search_url: str | None = None
+    image_source_name: str | None = None
+    image_source_url: str | None = None
+    image_attribution: str | None = None
+    image_license: str | None = None
+    image_license_url: str | None = None
+    image_alt_text: str | None = None
 
 
 @dataclass(frozen=True)

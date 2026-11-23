@@ -7,6 +7,7 @@ import re
 from datetime import UTC, datetime
 from typing import Any
 
+from planmytravel.ai.research.visual import image_metadata_from_enriched
 from planmytravel.planning.booking import BookingLink, BookingLinkBuilder
 from planmytravel.planning.images import ImageEnricher
 from planmytravel.planning.zones import (
@@ -133,21 +134,18 @@ def _build_image_schema(
     category: str | None,
     evidence: list[dict[str, Any]] | None,
     enricher: ImageEnricher,
+    entity_type: str | None = None,
+    entity_id: str | None = None,
 ) -> ImageMetadataSchema:
     img = enricher.enrich(
         name=name,
         destination=destination,
         category=category,
         evidence=evidence,
+        entity_type=entity_type,
+        entity_id=entity_id,
     )
-    return ImageMetadataSchema(
-        image_url=img.image_url,
-        image_search_url=img.image_search_url,
-        source_name=img.image_source_name,
-        source_url=img.image_source_url,
-        attribution=img.image_attribution,
-        license=img.image_license,
-    )
+    return image_metadata_from_enriched(img)
 
 
 def normalize_attractions(
@@ -197,19 +195,22 @@ def normalize_attractions(
                 category=att.category,
             )
         )
+        attr_id = att.id or _stable_id("attr", norm)
         image = att.image or _build_image_schema(
             name=att.name,
             destination=destination,
             category=att.category,
             evidence=evidence,
             enricher=enricher,
+            entity_type="attraction",
+            entity_id=attr_id,
         )
         confidence = _confidence_from_sources(att.source_ids, source_map, now=now)
 
         deduped.append(
             att.model_copy(
                 update={
-                    "id": att.id or _stable_id("attr", norm),
+                    "id": attr_id,
                     "geographic_zone": zone.zone_name,
                     "is_day_trip": zone.is_excursion,
                     "estimated_duration_minutes": dur_mins,
@@ -269,19 +270,22 @@ def normalize_experiences(
                 category=exp.category,
             )
         )
+        exp_id = exp.id or _stable_id("exp", norm)
         image = exp.image or _build_image_schema(
             name=exp.name,
             destination=destination,
             category=exp.category,
             evidence=evidence,
             enricher=enricher,
+            entity_type="experience",
+            entity_id=exp_id,
         )
         confidence = _confidence_from_sources(exp.source_ids, source_map, now=now)
 
         deduped.append(
             exp.model_copy(
                 update={
-                    "id": exp.id or _stable_id("exp", norm),
+                    "id": exp_id,
                     "geographic_zone": zone.zone_name,
                     "is_day_trip": zone.is_excursion,
                     "price_amount": price_amt,
@@ -328,17 +332,20 @@ def normalize_restaurants(
                 category="restaurant",
             )
         )
+        rest_id = rest.id or _stable_id("rest", norm)
         image = rest.image or _build_image_schema(
             name=rest.name,
             destination=destination,
             category="restaurant",
             evidence=evidence,
             enricher=enricher,
+            entity_type="restaurant",
+            entity_id=rest_id,
         )
         out.append(
             rest.model_copy(
                 update={
-                    "id": rest.id or _stable_id("rest", norm),
+                    "id": rest_id,
                     "geographic_zone": zone_name,
                     "booking_links": links,
                     "image": image,
@@ -377,17 +384,20 @@ def normalize_day_trips(
                 category="day trip",
             )
         )
+        trip_id = trip.id or _stable_id("trip", norm)
         image = trip.image or _build_image_schema(
             name=trip.name,
             destination=destination,
             category="day trip",
             evidence=evidence,
             enricher=enricher,
+            entity_type="day_trip",
+            entity_id=trip_id,
         )
         out.append(
             trip.model_copy(
                 update={
-                    "id": trip.id or _stable_id("trip", norm),
+                    "id": trip_id,
                     "booking_links": links,
                     "image": image,
                     "confidence_status": _confidence_from_sources(

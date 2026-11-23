@@ -42,15 +42,15 @@ export function AttractionReviewCard({
   isSubmitting = false,
   onSubmit,
 }: AttractionReviewCardProps) {
-  const [selections, setSelections] = useState<Record<string, AttractionSelectionState>>(
-    () => {
-      const initial: Record<string, AttractionSelectionState> = {};
-      for (const item of shortlist) {
-        initial[item.id] = item.selectionState || 'recommended';
-      }
-      return initial;
+  const [selections, setSelections] = useState<
+    Record<string, AttractionSelectionState>
+  >(() => {
+    const initial: Record<string, AttractionSelectionState> = {};
+    for (const item of shortlist) {
+      initial[item.id] = item.selectionState || 'recommended';
     }
-  );
+    return initial;
+  });
 
   const setItemState = (id: string, state: AttractionSelectionState) => {
     setSelections((prev) => ({
@@ -72,27 +72,33 @@ export function AttractionReviewCard({
     await onSubmit(selections);
   };
 
-  const mustVisitCount = Object.values(selections).filter((s) => s === 'must_visit').length;
-  const excludedCount = Object.values(selections).filter((s) => s === 'excluded').length;
+  const mustVisitCount = Object.values(selections).filter(
+    (s) => s === 'must_visit'
+  ).length;
+  const excludedCount = Object.values(selections).filter(
+    (s) => s === 'excluded'
+  ).length;
   const includedCount = shortlist.length - excludedCount;
 
   return (
-    <div className="flex flex-col gap-6">
-      <Card className="border-primary/20 bg-card/60 backdrop-blur">
+    <div className="@container flex min-w-0 flex-col gap-6">
+      <Card className="border-primary/20 bg-card/60 w-full overflow-hidden backdrop-blur">
         <CardHeader>
-          <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
-            <div>
+          <div className="flex flex-col gap-3 @xl:flex-row @xl:items-start @xl:justify-between">
+            <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
-                <Compass className="text-primary size-5" />
-                <CardTitle className="text-xl">
+                <Compass className="text-primary size-5 shrink-0" />
+                <CardTitle className="min-w-0 break-words text-xl">
                   Curated Highlights for {destination}
                 </CardTitle>
               </div>
               <CardDescription className="mt-1">
-                Review shortlisted attractions and excursions. Mark must-visits to guarantee them in your schedule, or skip any spots you prefer not to visit.
+                Review shortlisted attractions and excursions. Mark must-visits
+                to guarantee them in your schedule, or skip any spots you prefer
+                not to visit.
               </CardDescription>
             </div>
-            <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="flex shrink-0 flex-wrap items-center gap-2 text-xs">
               <Badge variant="outline" className="gap-1">
                 <Sparkles className="text-primary size-3" />
                 {shortlist.length} Shortlisted
@@ -112,58 +118,73 @@ export function AttractionReviewCard({
         </CardHeader>
 
         <CardContent>
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid grid-cols-1 gap-4 @md:grid-cols-2 @3xl:grid-cols-3">
             {shortlist.map((candidate) => {
               const state = selections[candidate.id] || 'recommended';
               const isExcluded = state === 'excluded';
               const isMustVisit = state === 'must_visit';
               const searchUrl =
                 candidate.imageSearchUrl ||
-                googleImagesSearchUrl(candidate.name, destination, candidate.category);
+                googleImagesSearchUrl(
+                  candidate.name,
+                  destination,
+                  candidate.category
+                );
 
               return (
                 <div
                   key={candidate.id}
                   className={cn(
-                    'flex flex-col justify-between rounded-lg border transition-all',
+                    'flex min-w-0 flex-col justify-between overflow-hidden rounded-lg border transition-all',
                     isExcluded
-                      ? 'border-dashed bg-muted/30 opacity-60'
+                      ? 'bg-muted/30 border-dashed opacity-60'
                       : isMustVisit
                         ? 'border-primary/50 bg-primary/5 shadow-sm'
                         : 'border-border bg-card/40'
                   )}
                 >
-                  <div>
+                  <div className="min-w-0">
                     <EntityImage
                       imageUrl={candidate.imageUrl}
                       sourceName={candidate.imageSourceName}
+                      sourceUrl={candidate.imageSourceUrl}
                       attribution={candidate.imageAttribution}
+                      license={candidate.imageLicense}
+                      licenseUrl={candidate.imageLicenseUrl}
+                      altText={candidate.imageAltText}
                       alt={candidate.name}
                       className="aspect-video w-full rounded-b-none"
                     />
 
-                    <div className="flex flex-col gap-2 p-3.5">
-                      <div className="flex items-start justify-between gap-1.5">
-                        <div className="min-w-0">
+                    <div className="flex min-w-0 flex-col gap-2 p-3.5">
+                      <div className="flex flex-wrap items-start justify-between gap-1.5">
+                        <div className="min-w-0 flex-1">
                           <h4
                             className={cn(
-                              'text-sm font-medium leading-tight',
-                              isExcluded ? 'text-muted-foreground line-through' : 'text-foreground'
+                              'break-words text-sm leading-tight font-medium',
+                              isExcluded
+                                ? 'text-muted-foreground line-through'
+                                : 'text-foreground'
                             )}
                           >
                             {candidate.name}
                           </h4>
-                          {(candidate.geographicZone || candidate.locationName) && (
-                            <p className="text-muted-foreground mt-0.5 flex items-center gap-1 text-[11px]">
+                          {(candidate.geographicZone ||
+                            candidate.locationName) && (
+                            <p className="text-muted-foreground mt-0.5 flex min-w-0 items-center gap-1 text-[11px]">
                               <MapPin className="size-3 shrink-0" />
-                              <span className="truncate">
-                                {candidate.geographicZone ?? candidate.locationName}
+                              <span className="truncate capitalize">
+                                {candidate.geographicZone ??
+                                  candidate.locationName}
                               </span>
                             </p>
                           )}
                         </div>
-                        <div className="flex shrink-0 flex-col items-end gap-1">
-                          <Badge variant="outline" className="text-[10px] font-normal">
+                        <div className="flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1">
+                          <Badge
+                            variant="outline"
+                            className="max-w-full whitespace-normal text-[10px] font-normal capitalize"
+                          >
                             {candidate.category}
                           </Badge>
                           {candidate.isDayTrip && (
@@ -194,7 +215,9 @@ export function AttractionReviewCard({
                                 : `~${candidate.costEstimate} ${candidate.currency || 'USD'}`}
                             </span>
                           )}
-                        <ConfidenceBadge confidence={candidate.confidenceStatus} />
+                        <ConfidenceBadge
+                          confidence={candidate.confidenceStatus}
+                        />
                       </div>
 
                       {candidate.openingHours && (
@@ -208,22 +231,26 @@ export function AttractionReviewCard({
                         imageSearchUrl={searchUrl}
                       />
 
-                      {candidate.matchReasons && candidate.matchReasons.length > 0 && (
-                        <div className="pt-0.5">
-                          <Badge variant="secondary" className="text-[10px] font-normal">
-                            {candidate.matchReasons[0]}
-                          </Badge>
-                        </div>
-                      )}
+                      {candidate.matchReasons &&
+                        candidate.matchReasons.length > 0 && (
+                          <div className="pt-0.5">
+                            <Badge
+                              variant="secondary"
+                              className="h-auto max-w-full whitespace-normal text-left text-[10px] font-normal leading-snug"
+                            >
+                              {candidate.matchReasons[0]}
+                            </Badge>
+                          </div>
+                        )}
                     </div>
                   </div>
 
-                  <div className="border-border/50 bg-muted/10 flex items-center justify-between gap-1 rounded-b-lg border-t p-2 text-xs">
+                  <div className="border-border/50 bg-muted/10 flex flex-wrap items-center justify-between gap-1 rounded-b-lg border-t p-2 text-xs">
                     <Button
                       type="button"
                       variant={isMustVisit ? 'default' : 'ghost'}
                       size="sm"
-                      className="h-7 gap-1 px-2 text-[11px]"
+                      className="h-7 flex-1 gap-1 px-2 text-[11px]"
                       onClick={() =>
                         setItemState(
                           candidate.id,
@@ -231,18 +258,20 @@ export function AttractionReviewCard({
                         )
                       }
                     >
-                      <Star className="size-3" />
+                      <Star className="size-3 shrink-0" />
                       Must Visit
                     </Button>
 
                     <Button
                       type="button"
-                      variant={!isMustVisit && !isExcluded ? 'secondary' : 'ghost'}
+                      variant={
+                        !isMustVisit && !isExcluded ? 'secondary' : 'ghost'
+                      }
                       size="sm"
-                      className="h-7 gap-1 px-2 text-[11px]"
+                      className="h-7 flex-1 gap-1 px-2 text-[11px]"
                       onClick={() => setItemState(candidate.id, 'recommended')}
                     >
-                      <Check className="size-3" />
+                      <Check className="size-3 shrink-0" />
                       Include
                     </Button>
 
@@ -250,7 +279,7 @@ export function AttractionReviewCard({
                       type="button"
                       variant={isExcluded ? 'destructive' : 'ghost'}
                       size="sm"
-                      className="h-7 gap-1 px-2 text-[11px]"
+                      className="h-7 flex-1 gap-1 px-2 text-[11px]"
                       onClick={() =>
                         setItemState(
                           candidate.id,
@@ -258,7 +287,7 @@ export function AttractionReviewCard({
                         )
                       }
                     >
-                      <X className="size-3" />
+                      <X className="size-3 shrink-0" />
                       Skip
                     </Button>
                   </div>
@@ -268,17 +297,18 @@ export function AttractionReviewCard({
           </div>
         </CardContent>
 
-        <CardFooter className="bg-muted/20 flex flex-col-reverse gap-3 border-t px-6 py-4 sm:flex-row sm:items-center sm:justify-between">
-          <p className="text-muted-foreground text-xs">
-            {includedCount} attractions selected ({mustVisitCount} marked must-visit)
+        <CardFooter className="bg-muted/20 flex flex-col-reverse gap-3 border-t px-4 py-4 @md:flex-row @md:items-center @md:justify-between sm:px-6">
+          <p className="text-muted-foreground min-w-0 text-xs">
+            {includedCount} attractions selected ({mustVisitCount} marked
+            must-visit)
           </p>
-          <div className="flex w-full items-center gap-2 sm:w-auto">
+          <div className="flex w-full flex-wrap items-center gap-2 @md:w-auto">
             <Button
               type="button"
               variant="outline"
               disabled={isSubmitting}
               onClick={handleAcceptAll}
-              className="flex-1 text-xs sm:flex-initial"
+              className="flex-1 text-xs @md:flex-initial"
             >
               Accept All &amp; Build
             </Button>
@@ -286,9 +316,9 @@ export function AttractionReviewCard({
               type="button"
               disabled={isSubmitting || includedCount === 0}
               onClick={handleSubmit}
-              className="flex-1 gap-1.5 text-xs sm:flex-initial"
+              className="flex-1 gap-1.5 text-xs @md:flex-initial"
             >
-              <Sparkles className="size-3.5" />
+              <Sparkles className="size-3.5 shrink-0" />
               {isSubmitting ? 'Building Schedule...' : 'Build My Plan'}
             </Button>
           </div>

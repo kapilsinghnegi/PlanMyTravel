@@ -113,12 +113,26 @@ export interface ExternalLink {
 }
 
 export interface ImageMetadata {
+  id?: string | null;
+  entityType?: string | null;
+  entityId?: string | null;
   imageUrl: string | null;
   imageSearchUrl: string | null;
   sourceName: string | null;
   sourceUrl: string | null;
+  sourceDomain?: string | null;
+  altText?: string | null;
   attribution: string | null;
   license: string | null;
+  licenseUrl?: string | null;
+  reuseStatus?: string | null;
+  width?: number | null;
+  height?: number | null;
+  discoveredAt?: string | null;
+  validatedAt?: string | null;
+  imageStatus?: string | null;
+  isPrimary?: boolean;
+  candidates?: ImageMetadata[];
 }
 
 export type ResearchVerification = 'verified' | 'estimated' | 'unverified';

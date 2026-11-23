@@ -1,0 +1,325 @@
+"""Shared image schema adapters and non-blocking visual discovery for research."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+import httpx
+
+from planmytravel.planning.booking import BookingLinkBuilder
+from planmytravel.planning.images import EnrichedImage, ImageEnricher, gather_bounded
+from planmytravel.schemas.research import (
+    ImageCandidateSchema,
+    ImageMetadataSchema,
+    ResearchContent,
+    SynthesisStatus,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _clip(value: str | None, max_len: int) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned[:max_len] if cleaned else None
+
+
+def image_metadata_from_enriched(
+    img: EnrichedImage,
+    *,
+    fallback_search_url: str | None = None,
+) -> ImageMetadataSchema:
+    """Convert an ``EnrichedImage`` domain object into an API ``ImageMetadataSchema``."""
+    return ImageMetadataSchema(
+        id=_clip(img.id, 80),
+        entity_type=_clip(img.entity_type, 40),
+        entity_id=_clip(img.entity_id, 120),
+        image_url=_clip(img.image_url, 2000),
+        image_search_url=_clip(img.image_search_url or fallback_search_url, 2000),
+        source_name=_clip(img.image_source_name, 120),
+        source_url=_clip(img.image_source_url, 2000),
+        source_domain=_clip(img.source_domain, 120),
+        alt_text=_clip(img.alt_text, 300),
+        attribution=_clip(img.image_attribution, 300),
+        license=_clip(img.image_license, 120),
+        license_url=_clip(img.license_url, 2000),
+        reuse_status=_clip(img.reuse_status, 40) or "discovery_only",
+        width=img.width if img.width and img.width >= 1 else None,
+        height=img.height if img.height and img.height >= 1 else None,
+        discovered_at=img.discovered_at,
+        validated_at=img.validated_at,
+        image_status=_clip(img.image_status, 40) or "discovery_only",
+        is_primary=img.is_primary,
+        candidates=[
+            ImageCandidateSchema(
+                id=_clip(cand.id, 80) or "img-candidate",
+                entity_type=_clip(cand.entity_type, 40),
+                entity_id=_clip(cand.entity_id, 120),
+                image_url=_clip(cand.image_url, 2000),
+                image_search_url=_clip(cand.image_search_url, 2000),
+                source_name=_clip(cand.source_name, 120),
+                source_url=_clip(cand.source_url, 2000),
+                source_domain=_clip(cand.source_domain, 120),
+                alt_text=_clip(cand.alt_text, 300),
+                attribution=_clip(cand.attribution, 300),
+                license=_clip(cand.license, 120),
+                license_url=_clip(cand.license_url, 2000),
+                reuse_status=_clip(cand.reuse_status, 40) or "discovery_only",
+                width=cand.width if cand.width and cand.width >= 1 else None,
+                height=cand.height if cand.height and cand.height >= 1 else None,
+                discovered_at=cand.discovered_at,
+                validated_at=cand.validated_at,
+                image_status=_clip(cand.image_status, 40) or "discovery_only",
+                is_primary=cand.is_primary,
+            )
+            for cand in img.candidates[:5]
+        ],
+    )
+
+
+async def enrich_research_images(
+    content: ResearchContent,
+    *,
+    client: httpx.AsyncClient | None = None,
+    timeout_seconds: float = 8.0,
+) -> ResearchContent:
+    """Best-effort async open-license visual discovery on assembled research.
+
+    Strictly optional and non-blocking: exceptions or timeouts leave ``content``
+    unchanged with Google Images discovery URLs intact. Prevents duplicate
+    ``image_url`` assignments across entities in the same research result.
+    """
+    if content.synthesis_status != SynthesisStatus.COMPLETE:
+        return content
+
+    destination = content.destination or ""
+    if not destination.strip():
+        return content
+
+    enricher = ImageEnricher(allow_category_fallback=False)
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=3.5)
+
+    try:
+        tasks: list[tuple[str, int, Any]] = []
+
+        if content.destination_image is None or not content.destination_image.image_url:
+            tasks.append(
+                (
+                    "destination",
+                    0,
+                    enricher.discover_and_enrich(
+                        destination,
+                        destination=destination,
+                        category="destination",
+                        entity_type="destination",
+                        entity_id="destination",
+                        client=http,
+                    ),
+                )
+            )
+
+        for idx, att in enumerate(content.attractions[:6]):
+            if att.image is None or not att.image.image_url:
+                tasks.append(
+                    (
+                        "attraction",
+                        idx,
+                        enricher.discover_and_enrich(
+                            att.name,
+                            destination=att.location or destination,
+                            category=att.category,
+                            entity_type="attraction",
+                            entity_id=att.id,
+                            client=http,
+                        ),
+                    )
+                )
+
+        for idx, exp in enumerate(content.local_experiences[:3]):
+            if exp.image is None or not exp.image.image_url:
+                tasks.append(
+                    (
+                        "experience",
+                        idx,
+                        enricher.discover_and_enrich(
+                            exp.name,
+                            destination=exp.location or destination,
+                            category=exp.category,
+                            entity_type="experience",
+                            entity_id=exp.id,
+                            client=http,
+                        ),
+                    )
+                )
+
+        for idx, rest in enumerate(content.restaurants[:3]):
+            if rest.image is None or not rest.image.image_url:
+                tasks.append(
+                    (
+                        "restaurant",
+                        idx,
+                        enricher.discover_and_enrich(
+                            rest.name,
+                            destination=rest.area or destination,
+                            category="restaurant",
+                            entity_type="restaurant",
+                            entity_id=rest.id,
+                            client=http,
+                        ),
+                    )
+                )
+
+        for idx, trip in enumerate(content.day_trips[:3]):
+            if trip.image is None or not trip.image.image_url:
+                tasks.append(
+                    (
+                        "day_trip",
+                        idx,
+                        enricher.discover_and_enrich(
+                            trip.name,
+                            destination=trip.region or destination,
+                            category="day trip",
+                            entity_type="day_trip",
+                            entity_id=trip.id,
+                            client=http,
+                        ),
+                    )
+                )
+
+        for idx, hotel in enumerate(content.accommodation.hotels[:3]):
+            if hotel.image is None or not hotel.image.image_url:
+                tasks.append(
+                    (
+                        "hotel",
+                        idx,
+                        enricher.discover_and_enrich(
+                            hotel.name,
+                            destination=hotel.area or destination,
+                            category=hotel.accommodation_type,
+                            entity_type="hotel",
+                            entity_id=hotel.id,
+                            client=http,
+                        ),
+                    )
+                )
+
+        if not tasks:
+            return content
+
+        results = await gather_bounded(
+            [coro for _, _, coro in tasks],
+            concurrency=4,
+            timeout_seconds=timeout_seconds,
+        )
+
+        used_urls: set[str] = set()
+        if content.destination_image and content.destination_image.image_url:
+            used_urls.add(content.destination_image.image_url)
+
+        def _pick_unique_schema(
+            img: EnrichedImage, fallback_name: str
+        ) -> ImageMetadataSchema | None:
+            if not img.image_url:
+                return None
+            if img.image_url not in used_urls:
+                used_urls.add(img.image_url)
+                return image_metadata_from_enriched(
+                    img,
+                    fallback_search_url=BookingLinkBuilder.google_images_search_url(
+                        fallback_name, destination=destination
+                    ),
+                )
+            for cand in img.candidates[1:]:
+                if cand.image_url and cand.image_url not in used_urls:
+                    used_urls.add(cand.image_url)
+                    alt_img = EnrichedImage(
+                        id=cand.id,
+                        entity_type=cand.entity_type,
+                        entity_id=cand.entity_id,
+                        image_url=cand.image_url,
+                        image_search_url=cand.image_search_url,
+                        image_source_name=cand.source_name,
+                        image_source_url=cand.source_url,
+                        source_domain=cand.source_domain,
+                        alt_text=cand.alt_text,
+                        image_attribution=cand.attribution,
+                        image_license=cand.license,
+                        license_url=cand.license_url,
+                        reuse_status=cand.reuse_status,
+                        width=cand.width,
+                        height=cand.height,
+                        discovered_at=cand.discovered_at,
+                        validated_at=cand.validated_at,
+                        image_status=cand.image_status,
+                        is_primary=True,
+                        candidates=img.candidates,
+                    )
+                    return image_metadata_from_enriched(
+                        alt_img,
+                        fallback_search_url=BookingLinkBuilder.google_images_search_url(
+                            fallback_name, destination=destination
+                        ),
+                    )
+            return None
+
+        dest_image = content.destination_image
+        attractions = list(content.attractions)
+        experiences = list(content.local_experiences)
+        restaurants = list(content.restaurants)
+        day_trips = list(content.day_trips)
+        hotels = list(content.accommodation.hotels)
+
+        for (kind, idx, _), outcome in zip(tasks, results, strict=False):
+            if isinstance(outcome, BaseException) or not isinstance(outcome, EnrichedImage):
+                continue
+            try:
+                if kind == "destination":
+                    schema = _pick_unique_schema(outcome, destination)
+                    if schema is not None:
+                        dest_image = schema
+                elif kind == "attraction":
+                    schema = _pick_unique_schema(outcome, attractions[idx].name)
+                    if schema is not None:
+                        attractions[idx] = attractions[idx].model_copy(update={"image": schema})
+                elif kind == "experience":
+                    schema = _pick_unique_schema(outcome, experiences[idx].name)
+                    if schema is not None:
+                        experiences[idx] = experiences[idx].model_copy(update={"image": schema})
+                elif kind == "restaurant":
+                    schema = _pick_unique_schema(outcome, restaurants[idx].name)
+                    if schema is not None:
+                        restaurants[idx] = restaurants[idx].model_copy(update={"image": schema})
+                elif kind == "day_trip":
+                    schema = _pick_unique_schema(outcome, day_trips[idx].name)
+                    if schema is not None:
+                        day_trips[idx] = day_trips[idx].model_copy(update={"image": schema})
+                elif kind == "hotel":
+                    schema = _pick_unique_schema(outcome, hotels[idx].name)
+                    if schema is not None:
+                        hotels[idx] = hotels[idx].model_copy(update={"image": schema})
+            except Exception as exc:
+                logger.debug("Skipping image metadata for %s[%s]: %s", kind, idx, exc)
+
+        updated_acc = content.accommodation.model_copy(update={"hotels": hotels})
+        return content.model_copy(
+            update={
+                "destination_image": dest_image,
+                "attractions": attractions,
+                "local_experiences": experiences,
+                "restaurants": restaurants,
+                "day_trips": day_trips,
+                "accommodation": updated_acc,
+            }
+        )
+    except Exception as exc:
+        logger.debug("Optional visual research enrichment skipped: %s", exc)
+        return content
+    finally:
+        if owns_client:
+            await http.aclose()
+
+
+__all__ = ["enrich_research_images", "image_metadata_from_enriched"]

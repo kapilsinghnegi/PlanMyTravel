@@ -94,15 +94,53 @@ class ExternalLinkSchema(BaseModel):
     is_external: bool = True
 
 
-class ImageMetadataSchema(BaseModel):
+class ImageCandidateSchema(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    id: str = Field(max_length=80)
+    entity_type: str | None = Field(default=None, max_length=40)
+    entity_id: str | None = Field(default=None, max_length=120)
     image_url: str | None = Field(default=None, max_length=2000)
     image_search_url: str | None = Field(default=None, max_length=2000)
     source_name: str | None = Field(default=None, max_length=120)
     source_url: str | None = Field(default=None, max_length=2000)
+    source_domain: str | None = Field(default=None, max_length=120)
+    alt_text: str | None = Field(default=None, max_length=300)
     attribution: str | None = Field(default=None, max_length=300)
     license: str | None = Field(default=None, max_length=120)
+    license_url: str | None = Field(default=None, max_length=2000)
+    reuse_status: str = Field(default="discovery_only", max_length=40)
+    width: int | None = Field(default=None, ge=1)
+    height: int | None = Field(default=None, ge=1)
+    discovered_at: datetime | None = None
+    validated_at: datetime | None = None
+    image_status: str = Field(default="discovery_only", max_length=40)
+    is_primary: bool = True
+
+
+class ImageMetadataSchema(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str | None = Field(default=None, max_length=80)
+    entity_type: str | None = Field(default=None, max_length=40)
+    entity_id: str | None = Field(default=None, max_length=120)
+    image_url: str | None = Field(default=None, max_length=2000)
+    image_search_url: str | None = Field(default=None, max_length=2000)
+    source_name: str | None = Field(default=None, max_length=120)
+    source_url: str | None = Field(default=None, max_length=2000)
+    source_domain: str | None = Field(default=None, max_length=120)
+    alt_text: str | None = Field(default=None, max_length=300)
+    attribution: str | None = Field(default=None, max_length=300)
+    license: str | None = Field(default=None, max_length=120)
+    license_url: str | None = Field(default=None, max_length=2000)
+    reuse_status: str = Field(default="discovery_only", max_length=40)
+    width: int | None = Field(default=None, ge=1)
+    height: int | None = Field(default=None, ge=1)
+    discovered_at: datetime | None = None
+    validated_at: datetime | None = None
+    image_status: str = Field(default="discovery_only", max_length=40)
+    is_primary: bool = True
+    candidates: list[ImageCandidateSchema] = Field(default_factory=list, max_length=5)
 
 
 class ResearchSource(BaseModel):

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from dataclasses import replace
 from typing import Any
 
 from planmytravel.planning.booking import BookingLinkBuilder
@@ -152,6 +153,12 @@ class HybridAttractionSelector(AttractionSelector):
                 destination=destination,
                 category=category,
                 evidence=evidence_list,
+                entity_type=(
+                    "excursion"
+                    if zone.is_excursion
+                    else ("experience" if is_experience else "attraction")
+                ),
+                entity_id=candidate_id,
             )
             image_url = existing_img.get("image_url") or enriched_img.image_url
             image_search_url = existing_img.get("image_search_url") or enriched_img.image_search_url
@@ -207,9 +214,17 @@ class HybridAttractionSelector(AttractionSelector):
                     or enriched_img.image_source_name,
                     image_source_url=existing_img.get("source_url")
                     or enriched_img.image_source_url,
+                    image_source_domain=existing_img.get("source_domain")
+                    or enriched_img.source_domain,
+                    image_alt_text=existing_img.get("alt_text") or enriched_img.alt_text,
                     image_attribution=existing_img.get("attribution")
                     or enriched_img.image_attribution,
                     image_license=existing_img.get("license") or enriched_img.image_license,
+                    image_license_url=existing_img.get("license_url") or enriched_img.license_url,
+                    image_reuse_status=existing_img.get("reuse_status")
+                    or enriched_img.reuse_status,
+                    image_width=existing_img.get("width") or enriched_img.width,
+                    image_height=existing_img.get("height") or enriched_img.height,
                     booking_links=booking_links,
                     rating=item.get("rating"),
                     review_count=item.get("review_count"),
@@ -280,36 +295,7 @@ class HybridAttractionSelector(AttractionSelector):
                         reasons.append(reason_msg)
 
             if len(reasons) != len(cand.match_reasons):
-                cand = AttractionCandidate(
-                    id=cand.id,
-                    name=cand.name,
-                    category=cand.category,
-                    description=cand.description,
-                    latitude=cand.latitude,
-                    longitude=cand.longitude,
-                    estimated_duration_minutes=cand.estimated_duration_minutes,
-                    cost_estimate=cand.cost_estimate,
-                    currency=cand.currency,
-                    source_ids=cand.source_ids,
-                    tags=cand.tags,
-                    location_name=cand.location_name,
-                    geographic_zone=cand.geographic_zone,
-                    opening_hours=cand.opening_hours,
-                    best_time_of_day=cand.best_time_of_day,
-                    is_day_trip=cand.is_day_trip,
-                    image_url=cand.image_url,
-                    image_search_url=cand.image_search_url,
-                    image_source_name=cand.image_source_name,
-                    image_source_url=cand.image_source_url,
-                    image_attribution=cand.image_attribution,
-                    image_license=cand.image_license,
-                    booking_links=cand.booking_links,
-                    rating=cand.rating,
-                    review_count=cand.review_count,
-                    confidence_status=cand.confidence_status,
-                    selection_state=cand.selection_state,
-                    match_reasons=reasons,
-                )
+                cand = replace(cand, match_reasons=reasons)
 
             regular_candidates.append((score, cand))
 

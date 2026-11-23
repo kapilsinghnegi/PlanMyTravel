@@ -78,7 +78,7 @@ function mapExternalLinks(links?: ApiExternalLink[]): ExternalLink[] {
   }));
 }
 
-function mapImageMetadata(
+export function mapImageMetadata(
   img?: ApiImageMetadata | null,
   fallbackName?: string,
   destination?: string
@@ -87,14 +87,30 @@ function mapImageMetadata(
     return null;
   }
   return {
+    id: img?.id ?? null,
+    entityType: img?.entity_type ?? null,
+    entityId: img?.entity_id ?? null,
     imageUrl: img?.image_url ?? null,
     imageSearchUrl:
       img?.image_search_url ??
       (fallbackName ? googleImagesSearchUrl(fallbackName, destination) : null),
     sourceName: img?.source_name ?? null,
     sourceUrl: img?.source_url ?? null,
+    sourceDomain: img?.source_domain ?? null,
+    altText: img?.alt_text ?? null,
     attribution: img?.attribution ?? null,
     license: img?.license ?? null,
+    licenseUrl: img?.license_url ?? null,
+    reuseStatus: img?.reuse_status ?? null,
+    width: img?.width ?? null,
+    height: img?.height ?? null,
+    discoveredAt: img?.discovered_at ?? null,
+    validatedAt: img?.validated_at ?? null,
+    imageStatus: img?.image_status ?? null,
+    isPrimary: img?.is_primary ?? true,
+    candidates: img?.candidates
+      ?.map((c) => mapImageMetadata(c))
+      .filter((c): c is ImageMetadata => c !== null),
   };
 }
 

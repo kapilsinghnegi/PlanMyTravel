@@ -167,12 +167,26 @@ export interface ApiExternalLink {
 }
 
 export interface ApiImageMetadata {
+  id?: string | null;
+  entity_type?: string | null;
+  entity_id?: string | null;
   image_url?: string | null;
   image_search_url?: string | null;
   source_name?: string | null;
   source_url?: string | null;
+  source_domain?: string | null;
+  alt_text?: string | null;
   attribution?: string | null;
   license?: string | null;
+  license_url?: string | null;
+  reuse_status?: string | null;
+  width?: number | null;
+  height?: number | null;
+  discovered_at?: string | null;
+  validated_at?: string | null;
+  image_status?: string | null;
+  is_primary?: boolean;
+  candidates?: ApiImageMetadata[];
 }
 
 export type ApiResearchVerification = 'verified' | 'estimated' | 'unverified';

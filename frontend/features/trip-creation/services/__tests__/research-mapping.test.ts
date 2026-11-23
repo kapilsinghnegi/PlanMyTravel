@@ -359,4 +359,49 @@ describe('research mapping', () => {
     expect(priceStatusLabel('verified_offer')).toBe('Verified offer');
     expect(priceStatusLabel('unavailable')).toBe('Price unavailable');
   });
+
+  it('maps Task 5.3C extended image metadata, attribution, license, and candidates', () => {
+    const raw = content();
+    raw.destination_image = {
+      id: 'img-jp',
+      entity_type: 'destination',
+      entity_id: 'destination',
+      image_url: 'https://upload.wikimedia.org/wikipedia/commons/a/a1/Japan.jpg',
+      image_search_url: 'https://www.google.com/search?tbm=isch&q=Japan+travel',
+      source_name: 'Wikimedia Commons',
+      source_url: 'https://commons.wikimedia.org/wiki/File:Japan.jpg',
+      source_domain: 'upload.wikimedia.org',
+      alt_text: 'Japan panoramic view',
+      attribution: 'Traveler (via Wikimedia Commons)',
+      license: 'CC BY-SA 4.0',
+      license_url: 'https://creativecommons.org/licenses/by-sa/4.0',
+      reuse_status: 'licensed_reusable',
+      width: 1200,
+      height: 800,
+      image_status: 'verified',
+      is_primary: true,
+      candidates: [
+        {
+          id: 'cand-1',
+          image_url: 'https://upload.wikimedia.org/wikipedia/commons/a/a1/Japan.jpg',
+          image_search_url: 'https://www.google.com/search?tbm=isch&q=Japan+travel',
+          license: 'CC BY-SA 4.0',
+          reuse_status: 'licensed_reusable',
+          image_status: 'verified',
+        },
+      ],
+    };
+
+    const mapped = apiResearchToResult(raw);
+    expect(mapped?.destinationImage?.imageUrl).toBe(
+      'https://upload.wikimedia.org/wikipedia/commons/a/a1/Japan.jpg'
+    );
+    expect(mapped?.destinationImage?.license).toBe('CC BY-SA 4.0');
+    expect(mapped?.destinationImage?.licenseUrl).toBe(
+      'https://creativecommons.org/licenses/by-sa/4.0'
+    );
+    expect(mapped?.destinationImage?.reuseStatus).toBe('licensed_reusable');
+    expect(mapped?.destinationImage?.altText).toBe('Japan panoramic view');
+    expect(mapped?.destinationImage?.candidates).toHaveLength(1);
+  });
 });

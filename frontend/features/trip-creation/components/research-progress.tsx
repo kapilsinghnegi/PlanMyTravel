@@ -22,7 +22,10 @@ import {
   TraceTitle,
 } from '@/components/ui/trace';
 import { isResearchActive } from '@/features/trip-creation/services/research-mapping';
-import type { ResearchJobStatus, ResearchStage } from '@/features/trip-creation/types';
+import type {
+  ResearchJobStatus,
+  ResearchStage,
+} from '@/features/trip-creation/types';
 
 interface ResearchProgressProps {
   status: ResearchJobStatus | null;
@@ -31,14 +34,46 @@ interface ResearchProgressProps {
   defaultOpen?: boolean;
 }
 
-const DEFAULT_STAGES: Array<{ key: string; label: string; description: string }> = [
-  { key: 'preferences', label: 'Understanding preferences', description: 'Trip details and constraints confirmed' },
-  { key: 'destination', label: 'Researching destination', description: 'Overview, practical info, and destination vibe' },
-  { key: 'attractions', label: 'Finding attractions', description: 'Top sights, cultural spots, and local experiences' },
-  { key: 'transportation', label: 'Comparing travel options', description: 'Flights, trains, and local transfers' },
-  { key: 'accommodation', label: 'Finding suitable accommodation', description: 'Hotels, stay areas, and booking links' },
-  { key: 'budget', label: 'Estimating budget', description: 'Analysing scoped costs and category totals' },
-  { key: 'synthesis', label: 'Organizing booking links', description: 'Compiling structured recommendations and provider links' },
+const DEFAULT_STAGES: Array<{
+  key: string;
+  label: string;
+  description: string;
+}> = [
+  {
+    key: 'preferences',
+    label: 'Understanding preferences',
+    description: 'Trip details and constraints confirmed',
+  },
+  {
+    key: 'destination',
+    label: 'Researching destination',
+    description: 'Overview, practical info, and destination vibe',
+  },
+  {
+    key: 'attractions',
+    label: 'Finding attractions',
+    description: 'Top sights, cultural spots, and local experiences',
+  },
+  {
+    key: 'transportation',
+    label: 'Comparing travel options',
+    description: 'Flights, trains, and local transfers',
+  },
+  {
+    key: 'accommodation',
+    label: 'Finding suitable accommodation',
+    description: 'Hotels, stay areas, and booking links',
+  },
+  {
+    key: 'budget',
+    label: 'Estimating budget',
+    description: 'Analysing scoped costs and category totals',
+  },
+  {
+    key: 'synthesis',
+    label: 'Organizing booking links',
+    description: 'Compiling structured recommendations and provider links',
+  },
 ];
 
 export function ResearchProgress({
@@ -79,12 +114,7 @@ export function ResearchProgress({
       : DEFAULT_STAGES.map((s, idx) => ({
           key: s.key,
           label: s.label,
-          status:
-            idx === 0
-              ? 'completed'
-              : idx === 1
-                ? 'running'
-                : 'pending',
+          status: idx === 0 ? 'completed' : idx === 1 ? 'running' : 'pending',
           description: s.description,
         }));
 
@@ -93,19 +123,21 @@ export function ResearchProgress({
     effectiveStages.find((s) => s.status === 'error') ??
     effectiveStages[effectiveStages.length - 1];
 
-  const completedCount = effectiveStages.filter((s) => s.status === 'completed').length;
+  const completedCount = effectiveStages.filter(
+    (s) => s.status === 'completed'
+  ).length;
   const totalCount = effectiveStages.length;
 
   return (
-    <div className="w-full max-w-xl rounded-xl border border-dashed border-border/80 bg-muted/30 p-3 shadow-none">
+    <div className="border-border/80 bg-muted/30 w-full max-w-xl rounded-xl border border-dashed p-3 shadow-none">
       <Trace className="w-full">
         <TraceCollapsible open={open} onOpenChange={setOpen}>
           <TraceCollapsibleTrigger className="w-full justify-between pr-1">
             <TraceLine status="running">
               <TraceIcon>
-                <Spinner className="size-3.5 text-accent" />
+                <Spinner className="text-accent size-3.5" />
               </TraceIcon>
-              <TraceTitle className="font-medium text-foreground">
+              <TraceTitle className="text-foreground font-medium">
                 {activeStage?.label ?? 'Researching destination…'}
               </TraceTitle>
               <TraceDescription>
@@ -114,7 +146,7 @@ export function ResearchProgress({
             </TraceLine>
           </TraceCollapsibleTrigger>
 
-          <TraceCollapsibleContent className="mt-3 space-y-1.5 border-l-2 border-border/60 pl-3">
+          <TraceCollapsibleContent className="border-border/60 mt-3 space-y-1.5 border-l-2 pl-3">
             {effectiveStages.map((stage) => {
               const traceStatus =
                 stage.status === 'running'
@@ -133,20 +165,20 @@ export function ResearchProgress({
                         <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
                       )}
                       {stage.status === 'running' && (
-                        <Spinner className="size-3.5 text-accent" />
+                        <Spinner className="text-accent size-3.5" />
                       )}
                       {stage.status === 'error' && (
-                        <AlertCircle className="size-3.5 text-destructive" />
+                        <AlertCircle className="text-destructive size-3.5" />
                       )}
                       {stage.status === 'pending' && (
-                        <Circle className="size-3.5 text-muted-foreground/40" />
+                        <Circle className="text-muted-foreground/40 size-3.5" />
                       )}
                     </TraceIcon>
                     <div className="flex flex-col">
                       <TraceTitle
                         className={
                           stage.status === 'running'
-                            ? 'font-medium text-foreground'
+                            ? 'text-foreground font-medium'
                             : stage.status === 'completed'
                               ? 'text-foreground/90'
                               : 'text-muted-foreground'
@@ -155,7 +187,7 @@ export function ResearchProgress({
                         {stage.label}
                       </TraceTitle>
                       {stage.description && (
-                        <span className="text-[11px] text-muted-foreground/80">
+                        <span className="text-muted-foreground/80 text-[11px]">
                           {stage.description}
                         </span>
                       )}

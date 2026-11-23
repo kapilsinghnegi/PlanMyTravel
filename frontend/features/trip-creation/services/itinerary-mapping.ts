@@ -173,8 +173,12 @@ export function mapAttractionCandidateResponse(
     imageSearchUrl: api.image_search_url ?? null,
     imageSourceName: api.image_source_name,
     imageSourceUrl: api.image_source_url,
+    imageSourceDomain: api.image_source_domain ?? null,
+    imageAltText: api.image_alt_text ?? null,
     imageAttribution: api.image_attribution,
     imageLicense: api.image_license,
+    imageLicenseUrl: api.image_license_url ?? null,
+    imageReuseStatus: api.image_reuse_status ?? null,
     bookingLinks: (api.booking_links ?? []).map((l) => ({
       label: l.label,
       url: l.url,

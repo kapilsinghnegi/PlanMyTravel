@@ -11,6 +11,7 @@ from planmytravel.ai.research.normalization import (
     normalize_experiences,
     normalize_restaurants,
 )
+from planmytravel.ai.research.visual import image_metadata_from_enriched
 from planmytravel.planning.booking import BookingLinkBuilder
 from planmytravel.planning.budget import (
     BudgetAggregationService,
@@ -169,15 +170,14 @@ def assemble_research(
         destination=destination,
         category="destination",
         evidence=evidence,
+        entity_type="destination",
+        entity_id="destination",
     )
-    destination_image = ImageMetadataSchema(
-        image_url=dest_img_meta.image_url,
-        image_search_url=dest_img_meta.image_search_url
-        or BookingLinkBuilder.google_images_search_url(destination, category="travel"),
-        source_name=dest_img_meta.image_source_name,
-        source_url=dest_img_meta.image_source_url,
-        attribution=dest_img_meta.image_attribution,
-        license=dest_img_meta.image_license,
+    destination_image = image_metadata_from_enriched(
+        dest_img_meta,
+        fallback_search_url=BookingLinkBuilder.google_images_search_url(
+            destination, category="travel"
+        ),
     )
 
     payload = draft.model_dump(

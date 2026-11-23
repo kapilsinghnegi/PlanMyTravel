@@ -128,7 +128,7 @@ export function AssistantChat({
             </Alert>
           )}
           {aiNotice && (
-            <Alert className="w-full max-w-xl">
+            <Alert className="w-full max-w-2xl">
               <AlertTitle>Assistant notice</AlertTitle>
               <AlertDescription>{aiNotice.message}</AlertDescription>
             </Alert>
@@ -189,7 +189,9 @@ export function AssistantChat({
                           <BubbleContent className="text-sm leading-6">
                             {streamingContent ? (
                               <div className="flex flex-col gap-2">
-                                <span className="whitespace-pre-line">{streamingContent}</span>
+                                <span className="whitespace-pre-line">
+                                  {streamingContent}
+                                </span>
                                 {onStopStreaming && (
                                   <div className="flex justify-start pt-1">
                                     <Button
@@ -197,7 +199,7 @@ export function AssistantChat({
                                       variant="ghost"
                                       size="xs"
                                       onClick={onStopStreaming}
-                                      className="text-muted-foreground hover:text-foreground h-6 text-xs gap-1"
+                                      className="text-muted-foreground hover:text-foreground h-6 gap-1 text-xs"
                                     >
                                       <Square className="size-2.5 fill-current" />
                                       Stop response
@@ -239,7 +241,7 @@ export function AssistantChat({
 
                 {researchOutdated && hasResearchResult && (
                   <MessageScrollerItem>
-                    <Alert className="w-full max-w-xl">
+                    <Alert className="w-full max-w-full">
                       <AlertTitle className="flex items-center gap-2">
                         <Badge variant="outline">May be outdated</Badge>
                       </AlertTitle>

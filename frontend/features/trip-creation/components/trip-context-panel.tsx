@@ -20,7 +20,7 @@ import {
   Sparkles,
   Wallet,
   Users,
-  Edit2,
+  Check,
   X,
   CalendarClock,
   CalendarDays,
@@ -140,6 +140,15 @@ export function TripContextPanel({
     setEditValues({});
   }
 
+  function handleCancel(name: TripProfileFieldName) {
+    setEditValues((prev) => {
+      const next = { ...prev };
+      delete next[name];
+      return next;
+    });
+    setEditField(null);
+  }
+
   return (
     <section className="flex h-full flex-col">
       <div className="mt-16 flex shrink-0 items-center justify-between gap-2 px-4 py-4 sm:mt-1">
@@ -197,7 +206,7 @@ export function TripContextPanel({
                       </Badge>
                     </div>
                     {editing ? (
-                      <div className="flex items-center gap-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
                         {name === 'interests' ||
                         name === 'specialRequirements' ? (
                           <Textarea
@@ -208,11 +217,17 @@ export function TripContextPanel({
                                 [name]: e.target.value,
                               })
                             }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape') {
+                                e.preventDefault();
+                                handleCancel(name);
+                              }
+                            }}
                             rows={2}
-                            className="min-h-[60px] flex-1 text-sm"
+                            className="min-h-[60px] min-w-0 flex-1 text-sm"
                             autoFocus
                           />
-                        ) : name === 'budget' || name === 'travellers' ? (
+                        ) : (
                           <Input
                             type="text"
                             value={currentValue}
@@ -222,34 +237,46 @@ export function TripContextPanel({
                                 [name]: e.target.value,
                               })
                             }
-                            className="w-32 text-sm"
-                            autoFocus
-                          />
-                        ) : (
-                          <Input
-                            value={currentValue}
-                            onChange={(e) =>
-                              setEditValues({
-                                ...editValues,
-                                [name]: e.target.value,
-                              })
-                            }
-                            className="flex-1 text-sm"
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                handleSave(name);
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                handleCancel(name);
+                              }
+                            }}
+                            className="min-w-0 flex-1 text-sm"
                             autoFocus
                           />
                         )}
-                        <Button
-                          type="button"
-                          size="icon-sm"
-                          onClick={() => handleSave(name)}
-                          className="ml-1"
-                        >
-                          <Edit2 size={14} />
-                        </Button>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <Button
+                            type="button"
+                            size="icon-sm"
+                            aria-label={`Save ${name}`}
+                            title="Save"
+                            onClick={() => handleSave(name)}
+                          >
+                            <Check size={14} />
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="icon-sm"
+                            aria-label={`Cancel editing ${name}`}
+                            title="Cancel"
+                            onClick={() => handleCancel(name)}
+                          >
+                            <X size={14} />
+                          </Button>
+                        </div>
                       </div>
                     ) : (
-                      <div className="flex items-center justify-between">
-                        <p className="truncate text-sm">{currentValue}</p>
+                      <div className="flex min-w-0 items-center justify-between gap-2">
+                        <p className="min-w-0 flex-1 truncate text-sm">
+                          {currentValue}
+                        </p>
                         <button
                           type="button"
                           aria-label={`Edit ${name}`}
@@ -263,7 +290,7 @@ export function TripContextPanel({
                             });
                             setEditField(name);
                           }}
-                          className="text-muted-foreground hover:text-accent text-xs underline-offset-4 hover:underline"
+                          className="text-muted-foreground hover:text-accent shrink-0 text-xs underline-offset-4 hover:underline"
                         >
                           Edit
                         </button>

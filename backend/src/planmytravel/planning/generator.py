@@ -198,6 +198,12 @@ class DefaultItineraryGenerator(ItineraryGenerator):
                 "feasibility_score": day.feasibility_score,
                 "image_url": day.image_url,
                 "image_search_url": day.image_search_url,
+                "image_source_name": day.image_source_name,
+                "image_source_url": day.image_source_url,
+                "image_attribution": day.image_attribution,
+                "image_license": day.image_license,
+                "image_license_url": day.image_license_url,
+                "image_alt_text": day.image_alt_text,
             }
             for day in plan.days
         }

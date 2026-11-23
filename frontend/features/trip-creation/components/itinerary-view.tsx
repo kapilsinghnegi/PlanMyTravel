@@ -329,6 +329,12 @@ export function ItineraryView({
       feasibility_score?: number;
       image_url?: string | null;
       image_search_url?: string | null;
+      image_source_name?: string | null;
+      image_source_url?: string | null;
+      image_attribution?: string | null;
+      image_license?: string | null;
+      image_license_url?: string | null;
+      image_alt_text?: string | null;
     }
   >;
   const selectedDayMeta = selectedDay
@@ -346,9 +352,9 @@ export function ItineraryView({
     number | undefined;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="bg-background border-border flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
-        <div>
+        <div className="min-w-0">
           <h2 className="text-lg font-bold">Itinerary</h2>
           <p className="text-muted-foreground text-sm">
             A practical day-by-day plan organized by area and realistic pacing
@@ -361,7 +367,7 @@ export function ItineraryView({
             size="sm"
             disabled={isStartingJob}
             onClick={handleStartGeneration}
-            className="gap-1.5"
+            className="shrink-0 gap-1.5"
           >
             <RefreshCw className="size-3.5" />
             {isStartingJob ? 'Starting...' : 'Regenerate itinerary'}
@@ -369,7 +375,7 @@ export function ItineraryView({
         )}
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-4">
+      <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
         {error && (
           <Alert
             variant="destructive"
@@ -421,7 +427,7 @@ export function ItineraryView({
         )}
 
         {isAwaitingReview && !itinerary && (
-          <div className="mx-auto max-w-4xl pb-10">
+          <div className="mx-auto w-full min-w-0 max-w-4xl pb-10">
             <AttractionReviewCard
               shortlist={job!.shortlist}
               destination={destination}
@@ -472,15 +478,15 @@ export function ItineraryView({
         )}
 
         {itinerary && (
-          <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 pb-12">
-            <Card className="w-full">
+          <div className="mx-auto flex w-full min-w-0 max-w-3xl flex-col gap-6 pb-12">
+            <Card className="w-full overflow-hidden">
               <CardHeader className="pb-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <CardTitle className="flex items-center gap-2 text-xl">
-                    <Sparkles className="text-accent size-5" />
-                    {itinerary.title}
+                  <CardTitle className="flex min-w-0 items-center gap-2 break-words text-xl">
+                    <Sparkles className="text-accent size-5 shrink-0" />
+                    <span className="min-w-0 break-words">{itinerary.title}</span>
                   </CardTitle>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex max-w-full flex-wrap items-center gap-1.5">
                     {typeof feasibilityScore === 'number' && (
                       <Badge variant="outline">
                         Feasibility {feasibilityScore}/100
@@ -592,16 +598,19 @@ export function ItineraryView({
             )}
 
             {selectedDay ? (
-              <Card className="w-full">
+              <Card className="w-full overflow-hidden">
                 <CardHeader className="border-border border-b pb-4">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <CardTitle className="text-lg">
+                        <CardTitle className="min-w-0 break-words text-lg">
                           Day {selectedDay.dayNumber}: {selectedDay.title}
                         </CardTitle>
                         {selectedDayMeta?.geographic_zone && (
-                          <Badge variant="secondary">
+                          <Badge
+                            variant="secondary"
+                            className="max-w-full whitespace-normal capitalize"
+                          >
                             {selectedDayMeta.geographic_zone}
                           </Badge>
                         )}
@@ -628,7 +637,14 @@ export function ItineraryView({
                       </Badge>
                       <EntityImage
                         imageUrl={selectedDayMeta?.image_url}
+                        sourceName={selectedDayMeta?.image_source_name}
+                        sourceUrl={selectedDayMeta?.image_source_url}
+                        attribution={selectedDayMeta?.image_attribution}
+                        license={selectedDayMeta?.image_license}
+                        licenseUrl={selectedDayMeta?.image_license_url}
+                        altText={selectedDayMeta?.image_alt_text}
                         alt={selectedDay.title}
+                        compact
                         className="h-14 w-24"
                       />
                     </div>
@@ -802,7 +818,11 @@ function ActivityItem({
         </div>
       )}
 
-      <Item variant="outline" size="sm" className="items-start gap-3 py-3">
+      <Item
+        variant="outline"
+        size="sm"
+        className="min-w-0 items-start gap-3 overflow-hidden py-3"
+      >
         <div className="bg-muted text-muted-foreground flex size-6 shrink-0 items-center justify-center rounded-full text-xs font-semibold">
           {index}
         </div>
@@ -810,8 +830,13 @@ function ActivityItem({
         <EntityImage
           imageUrl={imageUrl}
           sourceName={(activity.metadata?.image_source_name as string) || null}
+          sourceUrl={(activity.metadata?.image_source_url as string) || null}
           attribution={(activity.metadata?.image_attribution as string) || null}
+          license={(activity.metadata?.image_license as string) || null}
+          licenseUrl={(activity.metadata?.image_license_url as string) || null}
+          altText={(activity.metadata?.image_alt_text as string) || null}
           alt={activity.title}
+          compact
           className="size-14 shrink-0"
         />
 
@@ -872,7 +897,7 @@ function ActivityItem({
             )}
             {durationFormatted && <span>({durationFormatted})</span>}
             {activity.locationName && (
-              <span className="flex items-center gap-1">
+              <span className="flex items-center gap-1 capitalize">
                 <MapPin className="size-3" />
                 {activity.locationName}
               </span>

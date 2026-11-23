@@ -96,6 +96,7 @@ function Attractions({
             <EntityImage
               image={attraction.image}
               alt={attraction.name}
+              compact
               className="size-16 shrink-0"
             />
             <ItemContent className="min-w-0 flex-1">
@@ -188,6 +189,7 @@ function LocalExperiences({
             <EntityImage
               image={experience.image}
               alt={experience.name}
+              compact
               className="size-16 shrink-0"
             />
             <ItemContent className="min-w-0 flex-1">
@@ -258,6 +260,7 @@ function DayTrips({
             <EntityImage
               image={trip.image}
               alt={trip.name}
+              compact
               className="size-16 shrink-0"
             />
             <ItemContent className="min-w-0 flex-1">
@@ -802,6 +805,7 @@ function Accommodation({
                 <EntityImage
                   image={hotel.image}
                   alt={hotel.name}
+                  compact
                   className="size-16 shrink-0"
                 />
                 <ItemContent className="min-w-0 flex-1">
@@ -1057,6 +1061,7 @@ export function ResearchResults({
           <EntityImage
             image={result.destinationImage}
             alt={result.destination}
+            compact
             className="h-20 w-32 shrink-0"
           />
         </div>

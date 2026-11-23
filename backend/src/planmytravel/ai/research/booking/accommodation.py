@@ -10,6 +10,7 @@ from typing import Any
 
 from planmytravel.ai.research.brief import ResearchBrief
 from planmytravel.ai.research.sources import normalize_url
+from planmytravel.ai.research.visual import image_metadata_from_enriched
 from planmytravel.core.config import Settings
 from planmytravel.planning.booking import BookingLinkBuilder, sanitize_external_url
 from planmytravel.planning.images import ImageEnricher
@@ -23,7 +24,6 @@ from planmytravel.schemas.research import (
     DataConfidence,
     ExternalLinkSchema,
     HotelOption,
-    ImageMetadataSchema,
     PriceScope,
     ResearchSource,
     SourceCategory,
@@ -342,15 +342,10 @@ def rank_and_enrich_hotels(
                 destination=criteria.destination,
                 category=hotel.accommodation_type,
                 evidence=evidence,
+                entity_type="hotel",
+                entity_id=hotel.id or f"hotel-{norm[:24]}",
             )
-            img_meta = ImageMetadataSchema(
-                image_url=img.image_url,
-                image_search_url=img.image_search_url,
-                source_name=img.image_source_name,
-                source_url=img.image_source_url,
-                attribution=img.image_attribution,
-                license=img.image_license,
-            )
+            img_meta = image_metadata_from_enriched(img)
 
         matches_budget: bool | None = None
         if (

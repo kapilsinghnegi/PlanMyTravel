@@ -27,6 +27,7 @@ from planmytravel.ai.research.evidence import classify_evidence
 from planmytravel.ai.research.queries import ResearchQuery, build_queries
 from planmytravel.ai.research.sources import normalize_url, sources_from_evidence
 from planmytravel.ai.research.synthesis import ResearchSynthesizer
+from planmytravel.ai.research.visual import enrich_research_images
 from planmytravel.ai.research.web.provider import WebResearchProvider
 from planmytravel.ai.research.web.types import WebResearchFailure, WebSearchResponse
 from planmytravel.core.config import Settings
@@ -151,13 +152,14 @@ class ResearchExecutor:
             }
             for item in evidence
         ]
-        return assemble_research(
+        assembled = assemble_research(
             draft,
             sources,
             requirements,
             cost_evidence=cost_evidence,
             evidence=evidence_dicts,
         )
+        return await enrich_research_images(assembled)
 
     async def _collect(
         self,
