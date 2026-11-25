@@ -115,16 +115,37 @@ class ResearchWorker:
         )
         pending: set[asyncio.Task[None]] = set()
         stop_task = asyncio.create_task(self._stop.wait())
+        consecutive_poll_errors = 0
         try:
             while not self._stop.is_set():
-                await self._reap_exhausted()
-                while len(pending) < self.settings.research_max_concurrent_jobs:
-                    job = await self._claim()
-                    if job is None:
-                        break
-                    task = asyncio.create_task(self._process(job))
-                    pending.add(task)
-                    task.add_done_callback(pending.discard)
+                try:
+                    await self._reap_exhausted()
+                    while len(pending) < self.settings.research_max_concurrent_jobs:
+                        job = await self._claim()
+                        if job is None:
+                            break
+                        task = asyncio.create_task(self._process(job))
+                        pending.add(task)
+                        task.add_done_callback(pending.discard)
+                    consecutive_poll_errors = 0
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    consecutive_poll_errors += 1
+                    retry_delay = min(
+                        30.0,
+                        self.settings.research_poll_interval
+                        * (2 ** min(consecutive_poll_errors - 1, 4)),
+                    )
+                    logger.warning(
+                        "Research worker %s poll failed (%s: %s); retrying in %.1fs",
+                        self.worker_id,
+                        type(exc).__name__,
+                        exc,
+                        retry_delay,
+                    )
+                    await asyncio.wait({stop_task}, timeout=retry_delay)
+                    continue
 
                 if not pending:
                     await asyncio.wait({stop_task}, timeout=self.settings.research_poll_interval)
@@ -545,10 +566,32 @@ class ItineraryWorker:
 
         logger.info("Itinerary worker %s started", self.worker_id)
         stop_task = asyncio.create_task(self._stop.wait())
+        consecutive_poll_errors = 0
         try:
             while not self._stop.is_set():
-                await self._reap_exhausted()
-                job = await self._claim()
+                try:
+                    await self._reap_exhausted()
+                    job = await self._claim()
+                    consecutive_poll_errors = 0
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    consecutive_poll_errors += 1
+                    retry_delay = min(
+                        30.0,
+                        self.settings.research_poll_interval
+                        * (2 ** min(consecutive_poll_errors - 1, 4)),
+                    )
+                    logger.warning(
+                        "Itinerary worker %s poll failed (%s: %s); retrying in %.1fs",
+                        self.worker_id,
+                        type(exc).__name__,
+                        exc,
+                        retry_delay,
+                    )
+                    await asyncio.wait({stop_task}, timeout=retry_delay)
+                    continue
+
                 if job is not None:
                     await self._process(job)
                 else:

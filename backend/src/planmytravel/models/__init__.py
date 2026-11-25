@@ -25,6 +25,7 @@ from planmytravel.models.research import (
 )
 from planmytravel.models.trip import Trip, TripStatus
 from planmytravel.models.usage import AIUsageLog
+from planmytravel.models.user import User
 
 __all__ = [
     "ACTIVE_ITINERARY_JOB_STATUSES",
@@ -52,4 +53,5 @@ __all__ = [
     "ResearchResult",
     "Trip",
     "TripStatus",
+    "User",
 ]

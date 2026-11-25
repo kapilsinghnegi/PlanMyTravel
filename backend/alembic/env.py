@@ -17,12 +17,19 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
+def include_name(name, type_, _parent_names):
+    if type_ == "schema":
+        return name in (None, "public")
+    return True
+
+
 def run_migrations_offline() -> None:
     settings = get_settings()
     url, _ = prepare_async_database_url(settings.direct_database_url)
     context.configure(
         url=url.render_as_string(hide_password=False),
         target_metadata=target_metadata,
+        include_name=include_name,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
@@ -35,6 +42,7 @@ def do_run_migrations(connection) -> None:
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
+        include_name=include_name,
         compare_type=True,
     )
     with context.begin_transaction():

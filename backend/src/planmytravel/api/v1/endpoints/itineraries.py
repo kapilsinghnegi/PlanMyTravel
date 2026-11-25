@@ -2,7 +2,7 @@ import uuid
 
 from fastapi import APIRouter, Query, status
 
-from planmytravel.api.deps import GuestSessionId, ItineraryServiceDep
+from planmytravel.api.deps import CurrentIdentity, ItineraryServiceDep
 from planmytravel.schemas.itinerary import (
     ActivityCreateRequest,
     ActivityMoveRequest,
@@ -39,7 +39,7 @@ jobs_router = APIRouter(prefix="/trips/{trip_id}/itinerary-jobs", tags=["itinera
 @jobs_router.post("", response_model=ItineraryJobResponse, status_code=status.HTTP_202_ACCEPTED)
 async def start_itinerary_job(
     trip_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> ItineraryJobResponse:
     """Start or retrieve an active background itinerary generation job."""
@@ -49,7 +49,7 @@ async def start_itinerary_job(
 @jobs_router.get("/latest", response_model=ItineraryJobResponse | None)
 async def get_latest_itinerary_job(
     trip_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> ItineraryJobResponse | None:
     """Get the latest background itinerary generation job for a trip."""
@@ -61,7 +61,7 @@ async def submit_attraction_review(
     trip_id: uuid.UUID,
     job_id: uuid.UUID,
     payload: AttractionReviewRequest,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> ItineraryJobResponse:
     """Submit human review choices for attraction shortlist and resume scheduling."""
@@ -73,7 +73,7 @@ async def submit_attraction_review(
 @router.post("/jobs", response_model=ItineraryJobResponse, status_code=status.HTTP_202_ACCEPTED)
 async def start_itinerary_job_alias(
     trip_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> ItineraryJobResponse:
     return await service.start_generation_job(trip_id, guest_session_id)
@@ -82,7 +82,7 @@ async def start_itinerary_job_alias(
 @router.get("/jobs/latest", response_model=ItineraryJobResponse | None)
 async def get_latest_itinerary_job_alias(
     trip_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> ItineraryJobResponse | None:
     return await service.get_latest_job(trip_id, guest_session_id)
@@ -91,7 +91,7 @@ async def get_latest_itinerary_job_alias(
 @router.post("", response_model=ItineraryResponse, status_code=status.HTTP_201_CREATED)
 async def create_itinerary(
     trip_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     payload: ItineraryCreateRequest,
     service: ItineraryServiceDep,
 ) -> ItineraryResponse:
@@ -102,7 +102,7 @@ async def create_itinerary(
 @router.get("/active", response_model=ItineraryResponse | None)
 async def get_active_itinerary(
     trip_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> ItineraryResponse | None:
     """Retrieve the current active itinerary version for a trip."""
@@ -112,7 +112,7 @@ async def get_active_itinerary(
 @router.get("", response_model=list[ItineraryVersionSummaryResponse])
 async def list_itinerary_versions(
     trip_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> list[ItineraryVersionSummaryResponse]:
     """List all itinerary versions created for a trip."""
@@ -127,7 +127,7 @@ async def compare_itinerary_versions(
     trip_id: uuid.UUID,
     base_id: uuid.UUID,
     target_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> ItineraryComparisonResponse:
     """Compare two itinerary versions belonging to the trip."""
@@ -139,7 +139,7 @@ async def compare_itinerary_versions(
 @router.get("/publication-status", response_model=PublicationStatusResponse)
 async def get_itinerary_publication_status(
     trip_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> PublicationStatusResponse:
     """Report HEAD, current finalized official snapshot, and unpublished draft indicator."""
@@ -149,7 +149,7 @@ async def get_itinerary_publication_status(
 @router.get("/proposals", response_model=list[ItineraryEditProposalResponse])
 async def list_edit_proposals(
     trip_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> list[ItineraryEditProposalResponse]:
     """List AI itinerary edit proposals for a trip."""
@@ -159,7 +159,7 @@ async def list_edit_proposals(
 @router.get("/proposals/latest", response_model=ItineraryEditProposalResponse | None)
 async def get_latest_pending_proposal(
     trip_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> ItineraryEditProposalResponse | None:
     """Retrieve the latest pending AI edit proposal for preview."""
@@ -174,7 +174,7 @@ async def get_latest_pending_proposal(
 async def create_edit_proposal(
     trip_id: uuid.UUID,
     payload: CreateProposalRequest,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> ItineraryEditProposalResponse:
     """Generate a validated AI itinerary change proposal preview without mutating active data."""
@@ -193,7 +193,7 @@ async def create_edit_proposal(
 async def approve_edit_proposal(
     trip_id: uuid.UUID,
     proposal_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
     payload: ApproveProposalRequest | None = None,
 ) -> ApproveProposalResponse:
@@ -220,7 +220,7 @@ async def approve_edit_proposal(
 async def reject_edit_proposal(
     trip_id: uuid.UUID,
     proposal_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> ItineraryEditProposalResponse:
     """Reject a pending AI proposal without changing the active itinerary."""
@@ -236,7 +236,7 @@ async def revise_edit_proposal(
     trip_id: uuid.UUID,
     proposal_id: uuid.UUID,
     payload: ReviseProposalRequest,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> ItineraryEditProposalResponse:
     """Ask the AI assistant to revise a proposal against the latest active itinerary."""
@@ -255,7 +255,7 @@ async def revise_edit_proposal(
 async def get_itinerary(
     trip_id: uuid.UUID,
     itinerary_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> ItineraryResponse:
     """Retrieve a specific itinerary version by ID."""
@@ -267,7 +267,7 @@ async def update_itinerary(
     trip_id: uuid.UUID,
     itinerary_id: uuid.UUID,
     payload: ItineraryUpdateRequest,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> ItineraryResponse:
     """Update title, description, or active status of an itinerary."""
@@ -279,7 +279,7 @@ async def save_itinerary_checkpoint(
     trip_id: uuid.UUID,
     itinerary_id: uuid.UUID,
     payload: SaveCheckpointRequest,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> SaveCheckpointResponse:
     """Validate and save accumulated manual edits as one new Draft HEAD checkpoint."""
@@ -290,7 +290,7 @@ async def save_itinerary_checkpoint(
 async def export_itinerary_version(
     trip_id: uuid.UUID,
     itinerary_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> ItineraryExportResponse:
     """Export an exact version-stamped itinerary snapshot."""
@@ -301,7 +301,7 @@ async def export_itinerary_version(
 async def create_itinerary_checkpoint(
     trip_id: uuid.UUID,
     itinerary_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
     payload: CheckpointRequest | None = None,
 ) -> ItineraryResponse:
@@ -324,7 +324,7 @@ async def create_itinerary_checkpoint(
 async def restore_itinerary_version(
     trip_id: uuid.UUID,
     itinerary_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
     payload: RestoreVersionRequest | None = None,
 ) -> ItineraryResponse:
@@ -344,7 +344,7 @@ async def restore_itinerary_version(
 async def finalize_itinerary(
     trip_id: uuid.UUID,
     itinerary_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
     payload: FinalizeRequest | None = None,
 ) -> ItineraryResponse:
@@ -361,7 +361,7 @@ async def finalize_itinerary(
 async def reopen_itinerary(
     trip_id: uuid.UUID,
     itinerary_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
     payload: FinalizeRequest | None = None,
 ) -> ItineraryResponse:
@@ -379,7 +379,7 @@ async def get_itinerary_day(
     trip_id: uuid.UUID,
     itinerary_id: uuid.UUID,
     day_number: int,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> ItineraryDayDetailResponse:
     """Retrieve full details and activities for a single day."""
@@ -392,7 +392,7 @@ async def update_itinerary_day(
     itinerary_id: uuid.UUID,
     day_number: int,
     payload: DayUpdateRequest,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> ItineraryDayDetailResponse:
     """Update a day's title, date, description, or notes."""
@@ -409,7 +409,7 @@ async def add_activity(
     itinerary_id: uuid.UUID,
     day_number: int,
     payload: ActivityCreateRequest,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> ItineraryActivityResponse:
     """Add a new custom or scheduled activity to a day."""
@@ -425,7 +425,7 @@ async def update_activity(
     itinerary_id: uuid.UUID,
     activity_id: uuid.UUID,
     payload: ActivityUpdateRequest,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> ItineraryActivityResponse:
     """Edit details of an existing activity."""
@@ -443,7 +443,7 @@ async def move_activity(
     itinerary_id: uuid.UUID,
     activity_id: uuid.UUID,
     payload: ActivityMoveRequest,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> ItineraryResponse:
     """Move an activity to another day (or order position)."""
@@ -460,7 +460,7 @@ async def delete_activity(
     trip_id: uuid.UUID,
     itinerary_id: uuid.UUID,
     activity_id: uuid.UUID,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
     expected_version_number: int | None = Query(default=None, ge=1),
 ) -> None:
@@ -483,7 +483,7 @@ async def reorder_activities(
     itinerary_id: uuid.UUID,
     day_number: int,
     payload: ActivityReorderRequest,
-    guest_session_id: GuestSessionId,
+    guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
 ) -> list[ItineraryActivityResponse]:
     """Reorder activities within an itinerary day."""

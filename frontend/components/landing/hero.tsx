@@ -19,7 +19,7 @@ export function HeroSection() {
 
     const trimmedPrompt = prompt.trim();
     sessionStorage.setItem('planmytravel:initial-prompt', trimmedPrompt);
-    router.push('/trip/new');
+    router.push('/trips/new');
   }
 
   return (

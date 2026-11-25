@@ -740,7 +740,7 @@ async def test_send_message_stream_yields_events_and_persists_message(
     events: list[dict[str, Any]] = []
     async for event in service.send_message_stream(
         trip_id=created.trip.id,
-        guest_session_id=created.trip.guest_session_id,
+        identity=created.trip.guest_session_id,
         content="I want to go to Tokyo",
         client_message_id=None,
     ):
@@ -783,7 +783,7 @@ async def test_send_message_stream_idempotency_with_client_message_id(
     events1: list[dict[str, Any]] = []
     async for event in service.send_message_stream(
         trip_id=created.trip.id,
-        guest_session_id=created.trip.guest_session_id,
+        identity=created.trip.guest_session_id,
         content="Hello!",
         client_message_id=client_id,
     ):
@@ -793,7 +793,7 @@ async def test_send_message_stream_idempotency_with_client_message_id(
     events2: list[dict[str, Any]] = []
     async for event in service.send_message_stream(
         trip_id=created.trip.id,
-        guest_session_id=created.trip.guest_session_id,
+        identity=created.trip.guest_session_id,
         content="Hello!",
         client_message_id=client_id,
     ):

@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from planmytravel.ai.agents.itinerary_editor import ItineraryEditorAgent
+from planmytravel.core.auth import RequestIdentity
 from planmytravel.core.config import Settings
 from planmytravel.core.exceptions import (
     AppError,
@@ -101,11 +102,11 @@ class ItineraryService:
     async def _ensure_trip_access(
         self,
         trip_id: uuid.UUID,
-        guest_session_id: uuid.UUID,
+        identity: RequestIdentity | uuid.UUID,
         *,
         for_update: bool = False,
     ) -> Trip:
-        trip = await self.trip_repo.get_for_guest(trip_id, guest_session_id, for_update=for_update)
+        trip = await self.trip_repo.get_for_identity(trip_id, identity, for_update=for_update)
         if trip is None:
             raise TripNotFoundError(f"Trip {trip_id} not found")
         ensure_guest_session_active(trip, self.settings)
@@ -115,7 +116,7 @@ class ItineraryService:
         res = await self.session.execute(
             select(ResearchResult)
             .where(ResearchResult.trip_id == trip_id)
-            .order_by(ResearchResult.created_at.desc())
+            .order_by(ResearchResult.is_active.desc(), ResearchResult.created_at.desc())
             .limit(1)
         )
         row = res.scalar_one_or_none()

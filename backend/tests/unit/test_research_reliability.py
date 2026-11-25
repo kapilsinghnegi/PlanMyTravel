@@ -530,9 +530,7 @@ async def test_category_retry_attractions_pricing_and_image_preservation(
     acc_line = next(
         b
         for b in pricing_retried.budget.breakdown
-        if any(
-            k in b.category.lower() for k in ("accommodation", "lodging", "hotel", "stay")
-        )
+        if any(k in b.category.lower() for k in ("accommodation", "lodging", "hotel", "stay"))
     )
     assert acc_line.amount == 15000.0
 

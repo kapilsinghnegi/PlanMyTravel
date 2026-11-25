@@ -3,7 +3,9 @@ import type {
   ApiMessage,
   ApiNextQuestion,
   ApiRequirements,
+  ApiTripListResponse,
   ApiTripStatus,
+  ApiTripSummary,
   ApiTravelDates,
   RequirementsPatchPayload,
 } from '../types/api';
@@ -11,10 +13,12 @@ import type {
   BudgetValue,
   ChatMessage,
   CollectionStatus,
+  TripListResult,
   TripProfile,
   TripProfileField,
   TripProfileFieldName,
   TripQuestion,
+  TripSummary,
 } from '../types';
 
 const MONTH_NAMES = [
@@ -450,4 +454,60 @@ export function profileUpdateToPatch(
     return { patch: { [apiField]: value.trim() || null } };
   }
   return { patch: { [apiField]: null } };
+}
+
+export function formatTripDisplayName(
+  departureLocation?: string | null,
+  destination?: string | null
+): string {
+  const dep = departureLocation?.trim() || null;
+  const dest = destination?.trim() || null;
+  if (dep && dest) {
+    return `${dep} to ${dest}`;
+  }
+  if (dest) {
+    return dest;
+  }
+  if (dep) {
+    return `${dep} trip`;
+  }
+  return 'Untitled draft trip';
+}
+
+export function mapTripSummaryResponse(summary: ApiTripSummary): TripSummary {
+  const budget = toBudgetValue(summary.budget);
+  const displayName =
+    summary.display_name?.trim() ||
+    formatTripDisplayName(summary.departure_location, summary.destination);
+
+  return {
+    id: summary.id,
+    ownerUserId: summary.owner_user_id ?? null,
+    guestSessionId: summary.guest_session_id,
+    ownershipMode: summary.ownership_mode ?? (summary.owner_user_id ? 'user' : 'guest'),
+    displayName,
+    status: summary.status,
+    lifecycleStatus: summary.lifecycle_status,
+    departureLocation: summary.departure_location,
+    destination: summary.destination,
+    travelDatesLabel: travelDatesValue(summary.travel_dates),
+    durationDays: summary.duration_days,
+    travellers: summary.travellers,
+    budgetLabel: budget ? formatBudget(budget) : null,
+    destinationImageUrl: summary.destination_image_url,
+    hasResearch: summary.has_research,
+    hasItinerary: summary.has_itinerary,
+    finalizedVersionNumber: summary.finalized_version_number,
+    createdAt: summary.created_at,
+    updatedAt: summary.updated_at,
+  };
+}
+
+export function mapTripListResponse(response: ApiTripListResponse): TripListResult {
+  return {
+    trips: response.trips.map(mapTripSummaryResponse),
+    total: response.total,
+    activeCount: response.active_count,
+    olderCount: response.older_count,
+  };
 }

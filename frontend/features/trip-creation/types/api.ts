@@ -46,16 +46,79 @@ export interface ApiRequirements {
   special_requirements: string[] | null;
 }
 
+export type ApiTripLifecycleStatus = 'active' | 'completed' | 'archived';
+
 export interface ApiTrip {
   id: string;
-  guest_session_id: string;
+  owner_user_id?: string | null;
+  guest_session_id: string | null;
+  ownership_mode?: 'user' | 'guest';
   status: ApiTripStatus;
+  lifecycle_status?: ApiTripLifecycleStatus;
+  display_name?: string;
   requirements: ApiRequirements;
   missing_required_fields: string[];
   created_at: string;
   updated_at: string;
   confirmed_at: string | null;
-  guest_session_expires_at: string;
+  guest_session_expires_at: string | null;
+}
+
+export interface ApiTripSummary {
+  id: string;
+  owner_user_id?: string | null;
+  guest_session_id: string | null;
+  ownership_mode?: 'user' | 'guest';
+  display_name: string;
+  status: ApiTripStatus;
+  lifecycle_status: ApiTripLifecycleStatus;
+  departure_location: string | null;
+  destination: string | null;
+  travel_dates: ApiTravelDates | null;
+  duration_days: number | null;
+  travellers: number | null;
+  budget: ApiBudget | null;
+  destination_image_url: string | null;
+  has_research: boolean;
+  has_itinerary: boolean;
+  finalized_version_number: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ApiUserProfile {
+  id: string;
+  auth_subject: string;
+  email: string | null;
+  name: string | null;
+  avatar_url: string | null;
+  created_at: string;
+}
+
+export interface ApiGuestTripsPreviewResponse {
+  claimable_count: number;
+  already_claimed_count: number;
+  trips: ApiTripSummary[];
+}
+
+export interface ApiClaimGuestTripsResponse {
+  claimed_count: number;
+  already_claimed_or_unavailable: number;
+  remaining_guest_trips: number;
+  claimed_trip_ids: string[];
+  message: string;
+}
+
+export interface ApiTripListResponse {
+  trips: ApiTripSummary[];
+  total: number;
+  active_count: number;
+  older_count: number;
+}
+
+export interface ApiDeleteTripResponse {
+  deleted: boolean;
+  trip_id: string;
 }
 
 export interface ApiMessage {

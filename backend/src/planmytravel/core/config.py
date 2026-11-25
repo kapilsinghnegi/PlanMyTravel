@@ -1,4 +1,5 @@
 from functools import lru_cache
+from urllib.parse import urlparse
 
 from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -88,6 +89,12 @@ class Settings(BaseSettings):
     secret_key: SecretStr = SecretStr("")
     guest_session_expire_days: int = Field(default=30, ge=1, le=365)
 
+    # Neon Managed Better Auth JWT / JWKS verification
+    jwks_url: str = ""
+    jwt_issuer: str = ""
+    jwt_audience: str = ""
+    jwks_cache_ttl_seconds: int = Field(default=3600, ge=30)
+
     log_level: str = "INFO"
 
     @field_validator(
@@ -108,6 +115,44 @@ class Settings(BaseSettings):
     def cors_origin_list(self) -> list[str]:
         origins = [origin.strip() for origin in self.cors_origins.split(",")]
         return [origin for origin in origins if origin]
+
+    @property
+    def resolved_jwt_issuers(self) -> list[str]:
+        explicit = [
+            item.strip().rstrip("/")
+            for item in self.jwt_issuer.split(",")
+            if item.strip()
+        ]
+        if explicit:
+            return explicit
+        candidates: list[str] = []
+        audience = self.resolved_jwt_audience.rstrip("/")
+        if audience:
+            candidates.append(audience)
+        jwks = self.jwks_url.strip()
+        if jwks.endswith("/.well-known/jwks.json"):
+            base_path = jwks.removesuffix("/.well-known/jwks.json").rstrip("/")
+            if base_path and base_path not in candidates:
+                candidates.append(base_path)
+        return candidates
+
+    @property
+    def resolved_jwt_issuer(self) -> str:
+        issuers = self.resolved_jwt_issuers
+        return issuers[0] if issuers else ""
+
+    @property
+    def resolved_jwt_audience(self) -> str:
+        explicit = self.jwt_audience.strip()
+        if explicit:
+            return explicit
+        jwks = self.jwks_url.strip()
+        if not jwks:
+            return ""
+        parsed = urlparse(jwks)
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}"
+        return ""
 
     @property
     def is_production(self) -> bool:

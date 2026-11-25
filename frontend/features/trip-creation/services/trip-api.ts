@@ -1,9 +1,20 @@
+import {
+  clearAuthTokenCache,
+  getAuthenticatedBearerToken,
+} from '@/lib/auth/client';
 import type {
+  ApiClaimGuestTripsResponse,
   ApiCreateTripResponse,
+  ApiDeleteTripResponse,
+  ApiGuestTripsPreviewResponse,
   ApiMessage,
   ApiResearchJob,
   ApiResearchResponse,
+  ApiTripLifecycleStatus,
+  ApiTripListResponse,
   ApiTripState,
+  ApiTripSummary,
+  ApiUserProfile,
   RequirementsPatchPayload,
 } from '../types/api';
 import type {
@@ -72,6 +83,28 @@ export function storeGuestSessionId(guestSessionId: string): void {
   window.localStorage.setItem(GUEST_SESSION_STORAGE_KEY, guestSessionId);
 }
 
+export function clearGuestSessionId(): void {
+  if (typeof window === 'undefined') {
+    return;
+  }
+  window.localStorage.removeItem(GUEST_SESSION_STORAGE_KEY);
+}
+
+export function ensureGuestSessionId(): string {
+  const existing = getStoredGuestSessionId();
+  if (existing) {
+    return existing;
+  }
+  const generated =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : '00000000-0000-4000-8000-000000000000'.replace(/[0]/g, () =>
+          Math.floor(Math.random() * 16).toString(16)
+        );
+  storeGuestSessionId(generated);
+  return generated;
+}
+
 export function getStoredTripId(): string | null {
   if (typeof window === 'undefined') {
     return null;
@@ -126,37 +159,110 @@ async function parseError(response: Response): Promise<TripApiError> {
     typeof payload === 'object' && payload !== null && 'code' in payload
       ? String((payload as { code?: unknown }).code)
       : null;
-  return new TripApiError(errorMessageFromPayload(payload), response.status, code);
+  return new TripApiError(
+    errorMessageFromPayload(payload),
+    response.status,
+    code
+  );
 }
 
 interface RequestOptions {
   method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
   body?: unknown;
   guestSessionId?: string | null;
+  authMode?: 'auto' | 'user' | 'guest';
+  bearerToken?: string | null;
   retries?: number;
+  signal?: AbortSignal;
 }
 
-async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+async function resolveAuthHeaders(options: {
+  guestSessionId?: string | null;
+  authMode?: 'auto' | 'user' | 'guest';
+  bearerToken?: string | null;
+  forceRefresh?: boolean;
+}): Promise<{ headers: Record<string, string>; usedBearer: boolean }> {
+  const mode = options.authMode ?? 'auto';
+  if (mode !== 'guest') {
+    const token =
+      options.bearerToken !== undefined && !options.forceRefresh
+        ? options.bearerToken
+        : await getAuthenticatedBearerToken(Boolean(options.forceRefresh));
+    if (token) {
+      return {
+        headers: { Authorization: `Bearer ${token}` },
+        usedBearer: true,
+      };
+    }
+    if (mode === 'user') {
+      throw new TripApiError(
+        'Please sign in to continue.',
+        401,
+        'authentication_required'
+      );
+    }
+  }
+
+  const guestId =
+    options.guestSessionId !== undefined
+      ? options.guestSessionId
+      : getStoredGuestSessionId();
+  if (guestId) {
+    return {
+      headers: { 'X-Guest-Session-Id': guestId },
+      usedBearer: false,
+    };
+  }
+  return { headers: {}, usedBearer: false };
+}
+
+async function request<T>(
+  path: string,
+  options: RequestOptions = {}
+): Promise<T> {
   const retries = options.retries ?? 0;
   let lastError: TripApiError | null = null;
+  let refreshedJwt = false;
+  let overrideBearerToken: string | null = null;
 
   for (let attempt = 0; attempt <= retries; attempt += 1) {
+    if (options.signal?.aborted) {
+      throw new TripApiError('Request aborted.', 0, 'aborted');
+    }
+
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, REQUEST_TIMEOUT_MS);
+    const onExternalAbort = () => controller.abort();
+    options.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
     try {
-      const headers: Record<string, string> = { Accept: 'application/json' };
+      const { headers: authHeaders, usedBearer } = await resolveAuthHeaders({
+        guestSessionId: options.guestSessionId,
+        authMode: options.authMode,
+        bearerToken:
+          overrideBearerToken !== null
+            ? overrideBearerToken
+            : options.bearerToken,
+        forceRefresh: false,
+      });
+
+      const headers: Record<string, string> = {
+        Accept: 'application/json',
+        ...authHeaders,
+      };
       if (options.body !== undefined) {
         headers['Content-Type'] = 'application/json';
-      }
-      if (options.guestSessionId) {
-        headers['X-Guest-Session-Id'] = options.guestSessionId;
       }
 
       const response = await fetch(`${API_BASE_URL}${path}`, {
         method: options.method ?? 'GET',
         headers,
-        body: options.body === undefined ? undefined : JSON.stringify(options.body),
+        body:
+          options.body === undefined ? undefined : JSON.stringify(options.body),
         signal: controller.signal,
         cache: 'no-store',
       });
@@ -164,6 +270,16 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       if (!response.ok) {
         const error = await parseError(response);
         lastError = error;
+        if (error.status === 401 && usedBearer && !refreshedJwt) {
+          refreshedJwt = true;
+          const nextToken = await getAuthenticatedBearerToken(true);
+          if (nextToken) {
+            overrideBearerToken = nextToken;
+            attempt -= 1;
+            continue;
+          }
+          clearAuthTokenCache();
+        }
         if (attempt < retries && isRetryableStatus(error.status)) {
           continue;
         }
@@ -176,6 +292,9 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 
       return (await response.json()) as T;
     } catch (error) {
+      if (options.signal?.aborted && !timedOut) {
+        throw new TripApiError('Request aborted.', 0, 'aborted');
+      }
       const normalized =
         error instanceof TripApiError
           ? error
@@ -193,10 +312,94 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       throw normalized;
     } finally {
       clearTimeout(timeout);
+      options.signal?.removeEventListener('abort', onExternalAbort);
     }
   }
 
-  throw lastError ?? new TripApiError('The travel assistant is unavailable.', 0);
+  throw (
+    lastError ?? new TripApiError('The travel assistant is unavailable.', 0)
+  );
+}
+
+export async function getAuthenticatedUserProfile(
+  bearerToken?: string | null
+): Promise<ApiUserProfile> {
+  return request<ApiUserProfile>('/auth/me', {
+    authMode: 'user',
+    bearerToken,
+  });
+}
+
+export async function previewGuestTripsForClaim(
+  guestSessionId?: string | null,
+  bearerToken?: string | null
+): Promise<ApiGuestTripsPreviewResponse> {
+  return request<ApiGuestTripsPreviewResponse>('/auth/guest-trips/preview', {
+    method: 'POST',
+    authMode: 'user',
+    bearerToken,
+    body: { guest_session_id: guestSessionId },
+  });
+}
+
+export async function claimGuestTrips(
+  guestSessionId?: string | null,
+  bearerToken?: string | null
+): Promise<ApiClaimGuestTripsResponse> {
+  return request<ApiClaimGuestTripsResponse>('/auth/claim-guest-trips', {
+    method: 'POST',
+    authMode: 'user',
+    bearerToken,
+    body: { guest_session_id: guestSessionId },
+  });
+}
+
+export interface ListTripsOptions {
+  lifecycle?: 'all' | 'active' | 'older' | 'completed' | 'archived';
+  search?: string;
+  sort?: 'updated_desc' | 'created_desc' | 'created_asc' | 'name_asc';
+  limit?: number;
+  offset?: number;
+  signal?: AbortSignal;
+}
+
+export async function listTrips(
+  guestSessionId?: string | null,
+  options: ListTripsOptions = {}
+): Promise<ApiTripListResponse> {
+  const params = new URLSearchParams();
+  if (options.lifecycle) params.set('lifecycle', options.lifecycle);
+  if (options.search?.trim()) params.set('search', options.search.trim());
+  if (options.sort) params.set('sort', options.sort);
+  if (options.limit != null) params.set('limit', String(options.limit));
+  if (options.offset != null) params.set('offset', String(options.offset));
+  const query = params.toString();
+  return request<ApiTripListResponse>(query ? `/trips?${query}` : '/trips', {
+    guestSessionId,
+    signal: options.signal,
+  });
+}
+
+export async function updateTripLifecycle(
+  tripId: string,
+  guestSessionId: string | null | undefined,
+  lifecycleStatus: ApiTripLifecycleStatus
+): Promise<ApiTripSummary> {
+  return request<ApiTripSummary>(`/trips/${tripId}/lifecycle`, {
+    method: 'PATCH',
+    guestSessionId,
+    body: { lifecycle_status: lifecycleStatus },
+  });
+}
+
+export async function deleteTrip(
+  tripId: string,
+  guestSessionId?: string | null
+): Promise<ApiDeleteTripResponse> {
+  return request<ApiDeleteTripResponse>(`/trips/${tripId}`, {
+    method: 'DELETE',
+    guestSessionId,
+  });
 }
 
 export async function createTrip(
@@ -210,18 +413,20 @@ export async function createTrip(
 
 export async function getTrip(
   tripId: string,
-  guestSessionId: string,
-  retries = 0
+  guestSessionId?: string | null,
+  retries = 0,
+  signal?: AbortSignal
 ): Promise<ApiTripState> {
   return request<ApiTripState>(`/trips/${tripId}`, {
     guestSessionId,
     retries,
+    signal,
   });
 }
 
 export async function getMessages(
   tripId: string,
-  guestSessionId: string
+  guestSessionId?: string | null
 ): Promise<ApiMessage[]> {
   const response = await request<{ messages: ApiMessage[] }>(
     `/trips/${tripId}/messages`,
@@ -232,7 +437,7 @@ export async function getMessages(
 
 export async function sendTripMessage(
   tripId: string,
-  guestSessionId: string,
+  guestSessionId: string | null | undefined,
   content: string,
   clientMessageId: string
 ): Promise<ApiTripState> {
@@ -250,23 +455,32 @@ export async function sendTripMessage(
 export interface StreamMessageOptions {
   onStart?: (data: { id: string; role: string }) => void;
   onDelta?: (delta: string) => void;
-  onCompleted?: (data: { id: string; content: string; trip_state: ApiTripState }) => void;
+  onCompleted?: (data: {
+    id: string;
+    content: string;
+    trip_state: ApiTripState;
+  }) => void;
   signal?: AbortSignal;
 }
 
 export async function sendTripMessageStream(
   tripId: string,
-  guestSessionId: string,
+  guestSessionId: string | null | undefined,
   content: string,
   clientMessageId: string,
   options: StreamMessageOptions = {}
 ): Promise<ApiTripState> {
   const url = `${API_BASE_URL}/trips/${tripId}/messages/stream`;
-  const response = await fetch(url, {
+  const { headers: initialAuthHeaders, usedBearer } = await resolveAuthHeaders({
+    guestSessionId,
+  });
+  let authHeaders = initialAuthHeaders;
+
+  let response = await fetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'X-Guest-Session': guestSessionId,
+      ...authHeaders,
     },
     body: JSON.stringify({
       content,
@@ -274,6 +488,27 @@ export async function sendTripMessageStream(
     }),
     signal: options.signal,
   });
+
+  if (response.status === 401 && usedBearer) {
+    const refreshed = await getAuthenticatedBearerToken(true);
+    if (refreshed) {
+      authHeaders = { Authorization: `Bearer ${refreshed}` };
+      response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify({
+          content,
+          client_message_id: clientMessageId,
+        }),
+        signal: options.signal,
+      });
+    } else {
+      clearAuthTokenCache();
+    }
+  }
 
   if (!response.ok) {
     const error = await parseError(response);
@@ -345,7 +580,7 @@ export async function sendTripMessageStream(
 
 export async function patchTripRequirements(
   tripId: string,
-  guestSessionId: string,
+  guestSessionId: string | null | undefined,
   patch: RequirementsPatchPayload
 ): Promise<ApiTripState> {
   return request<ApiTripState>(`/trips/${tripId}/requirements`, {
@@ -357,7 +592,7 @@ export async function patchTripRequirements(
 
 export async function startResearch(
   tripId: string,
-  guestSessionId: string,
+  guestSessionId?: string | null,
   idempotencyKey?: string
 ): Promise<ApiResearchJob> {
   return request<ApiResearchJob>(`/trips/${tripId}/research`, {
@@ -370,7 +605,7 @@ export async function startResearch(
 
 export async function refreshResearch(
   tripId: string,
-  guestSessionId: string,
+  guestSessionId?: string | null,
   idempotencyKey?: string
 ): Promise<ApiResearchJob> {
   return request<ApiResearchJob>(`/trips/${tripId}/research/refresh`, {
@@ -383,7 +618,7 @@ export async function refreshResearch(
 
 export async function retryResearchCategory(
   tripId: string,
-  guestSessionId: string,
+  guestSessionId: string | null | undefined,
   category: string,
   idempotencyKey?: string
 ): Promise<ApiResearchJob> {
@@ -400,7 +635,7 @@ export async function retryResearchCategory(
 
 export async function updateAttractionSelection(
   tripId: string,
-  guestSessionId: string,
+  guestSessionId: string | null | undefined,
   payload: {
     attraction_id: string;
     name: string;
@@ -420,17 +655,19 @@ export async function updateAttractionSelection(
 
 export async function getLatestResearch(
   tripId: string,
-  guestSessionId: string
+  guestSessionId?: string | null,
+  signal?: AbortSignal
 ): Promise<ApiResearchResponse> {
   return request<ApiResearchResponse>(`/trips/${tripId}/research`, {
     guestSessionId,
+    signal,
   });
 }
 
 export async function getResearch(
   tripId: string,
   researchId: string,
-  guestSessionId: string
+  guestSessionId?: string | null
 ): Promise<ApiResearchResponse> {
   return request<ApiResearchResponse>(
     `/trips/${tripId}/research/${researchId}`,
@@ -440,7 +677,7 @@ export async function getResearch(
 
 export async function selectResearchBookingOption(
   tripId: string,
-  guestSessionId: string,
+  guestSessionId: string | null | undefined,
   payload: { hotel_id?: string | null; route_id?: string | null }
 ): Promise<ApiResearchResponse> {
   return request<ApiResearchResponse>(`/trips/${tripId}/research/selection`, {
@@ -452,28 +689,30 @@ export async function selectResearchBookingOption(
 
 export async function getActiveItinerary(
   tripId: string,
-  guestSessionId: string
+  guestSessionId?: string | null,
+  signal?: AbortSignal
 ): Promise<ApiItineraryResponse | null> {
   return request<ApiItineraryResponse | null>(
     `/trips/${tripId}/itineraries/active`,
-    { guestSessionId }
+    { guestSessionId, signal }
   );
 }
 
 export async function listItineraryVersions(
   tripId: string,
-  guestSessionId: string
+  guestSessionId?: string | null,
+  signal?: AbortSignal
 ): Promise<ApiItineraryVersionSummary[]> {
-  return request<ApiItineraryVersionSummary[]>(
-    `/trips/${tripId}/itineraries`,
-    { guestSessionId }
-  );
+  return request<ApiItineraryVersionSummary[]>(`/trips/${tripId}/itineraries`, {
+    guestSessionId,
+    signal,
+  });
 }
 
 export async function getItinerary(
   tripId: string,
   itineraryId: string,
-  guestSessionId: string
+  guestSessionId?: string | null
 ): Promise<ApiItineraryResponse> {
   return request<ApiItineraryResponse>(
     `/trips/${tripId}/itineraries/${itineraryId}`,
@@ -483,7 +722,7 @@ export async function getItinerary(
 
 export async function createItinerary(
   tripId: string,
-  guestSessionId: string,
+  guestSessionId: string | null | undefined,
   payload: ApiItineraryCreateRequest
 ): Promise<ApiItineraryResponse> {
   return request<ApiItineraryResponse>(`/trips/${tripId}/itineraries`, {
@@ -496,7 +735,7 @@ export async function createItinerary(
 export async function updateItinerary(
   tripId: string,
   itineraryId: string,
-  guestSessionId: string,
+  guestSessionId: string | null | undefined,
   payload: ApiItineraryUpdateRequest
 ): Promise<ApiItineraryResponse> {
   return request<ApiItineraryResponse>(
@@ -513,7 +752,7 @@ export async function addItineraryActivity(
   tripId: string,
   itineraryId: string,
   dayNumber: number,
-  guestSessionId: string,
+  guestSessionId: string | null | undefined,
   payload: ApiActivityCreateRequest
 ): Promise<ApiActivityResponse> {
   return request<ApiActivityResponse>(
@@ -530,7 +769,7 @@ export async function updateItineraryActivity(
   tripId: string,
   itineraryId: string,
   activityId: string,
-  guestSessionId: string,
+  guestSessionId: string | null | undefined,
   payload: ApiActivityUpdateRequest
 ): Promise<ApiActivityResponse> {
   return request<ApiActivityResponse>(
@@ -547,7 +786,7 @@ export async function deleteItineraryActivity(
   tripId: string,
   itineraryId: string,
   activityId: string,
-  guestSessionId: string
+  guestSessionId?: string | null
 ): Promise<void> {
   return request<void>(
     `/trips/${tripId}/itineraries/${itineraryId}/activities/${activityId}`,
@@ -562,7 +801,7 @@ export async function reorderItineraryActivities(
   tripId: string,
   itineraryId: string,
   dayNumber: number,
-  guestSessionId: string,
+  guestSessionId: string | null | undefined,
   activityIds: string[],
   expectedVersionNumber?: number | null
 ): Promise<ApiActivityResponse[]> {
@@ -585,7 +824,7 @@ export async function updateItineraryDay(
   tripId: string,
   itineraryId: string,
   dayNumber: number,
-  guestSessionId: string,
+  guestSessionId: string | null | undefined,
   payload: ApiDayUpdateRequest
 ): Promise<void> {
   await request<unknown>(
@@ -602,7 +841,7 @@ export async function moveItineraryActivity(
   tripId: string,
   itineraryId: string,
   activityId: string,
-  guestSessionId: string,
+  guestSessionId: string | null | undefined,
   payload: ApiActivityMoveRequest
 ): Promise<ApiItineraryResponse> {
   return request<ApiItineraryResponse>(
@@ -617,7 +856,7 @@ export async function moveItineraryActivity(
 
 export async function compareItineraryVersions(
   tripId: string,
-  guestSessionId: string,
+  guestSessionId: string | null | undefined,
   baseId: string,
   targetId: string
 ): Promise<ApiItineraryComparison> {
@@ -631,7 +870,7 @@ export async function compareItineraryVersions(
 export async function saveItineraryCheckpoint(
   tripId: string,
   itineraryId: string,
-  guestSessionId: string,
+  guestSessionId: string | null | undefined,
   payload: ApiSaveCheckpointRequest
 ): Promise<ApiSaveCheckpointResponse> {
   return request<ApiSaveCheckpointResponse>(
@@ -646,7 +885,7 @@ export async function saveItineraryCheckpoint(
 
 export async function getItineraryPublicationStatus(
   tripId: string,
-  guestSessionId: string
+  guestSessionId?: string | null
 ): Promise<ApiPublicationStatus> {
   return request<ApiPublicationStatus>(
     `/trips/${tripId}/itineraries/publication-status`,
@@ -657,7 +896,7 @@ export async function getItineraryPublicationStatus(
 export async function exportItineraryVersion(
   tripId: string,
   itineraryId: string,
-  guestSessionId: string
+  guestSessionId?: string | null
 ): Promise<ApiItineraryExport> {
   return request<ApiItineraryExport>(
     `/trips/${tripId}/itineraries/${itineraryId}/export`,
@@ -668,7 +907,7 @@ export async function exportItineraryVersion(
 export async function createItineraryCheckpoint(
   tripId: string,
   itineraryId: string,
-  guestSessionId: string,
+  guestSessionId?: string | null,
   summary?: string | null,
   expectedVersionNumber?: number | null,
   idempotencyKey?: string | null
@@ -690,7 +929,7 @@ export async function createItineraryCheckpoint(
 export async function restoreItineraryVersion(
   tripId: string,
   sourceItineraryId: string,
-  guestSessionId: string,
+  guestSessionId?: string | null,
   expectedActiveVersionNumber?: number | null,
   idempotencyKey?: string | null
 ): Promise<ApiItineraryResponse> {
@@ -710,7 +949,7 @@ export async function restoreItineraryVersion(
 export async function finalizeItinerary(
   tripId: string,
   itineraryId: string,
-  guestSessionId: string,
+  guestSessionId?: string | null,
   expectedVersionNumber?: number | null
 ): Promise<ApiItineraryResponse> {
   return request<ApiItineraryResponse>(
@@ -726,7 +965,7 @@ export async function finalizeItinerary(
 export async function reopenItinerary(
   tripId: string,
   itineraryId: string,
-  guestSessionId: string,
+  guestSessionId?: string | null,
   expectedVersionNumber?: number | null
 ): Promise<ApiItineraryResponse> {
   return request<ApiItineraryResponse>(
@@ -741,7 +980,7 @@ export async function reopenItinerary(
 
 export async function listItineraryProposals(
   tripId: string,
-  guestSessionId: string
+  guestSessionId?: string | null
 ): Promise<ApiItineraryEditProposal[]> {
   return request<ApiItineraryEditProposal[]>(
     `/trips/${tripId}/itineraries/proposals`,
@@ -751,7 +990,7 @@ export async function listItineraryProposals(
 
 export async function getLatestItineraryProposal(
   tripId: string,
-  guestSessionId: string
+  guestSessionId?: string | null
 ): Promise<ApiItineraryEditProposal | null> {
   return request<ApiItineraryEditProposal | null>(
     `/trips/${tripId}/itineraries/proposals/latest`,
@@ -761,7 +1000,7 @@ export async function getLatestItineraryProposal(
 
 export async function createItineraryProposal(
   tripId: string,
-  guestSessionId: string,
+  guestSessionId: string | null | undefined,
   prompt: string,
   expectedVersionNumber?: number | null
 ): Promise<ApiItineraryEditProposal> {
@@ -781,7 +1020,7 @@ export async function createItineraryProposal(
 export async function approveItineraryProposal(
   tripId: string,
   proposalId: string,
-  guestSessionId: string,
+  guestSessionId?: string | null,
   expectedVersionNumber?: number | null,
   conflictResolutions?: Record<string, 'preserve_manual' | 'allow_ai'>,
   idempotencyKey?: string | null
@@ -803,7 +1042,7 @@ export async function approveItineraryProposal(
 export async function rejectItineraryProposal(
   tripId: string,
   proposalId: string,
-  guestSessionId: string
+  guestSessionId?: string | null
 ): Promise<ApiItineraryEditProposal> {
   return request<ApiItineraryEditProposal>(
     `/trips/${tripId}/itineraries/proposals/${proposalId}/reject`,
@@ -817,7 +1056,7 @@ export async function rejectItineraryProposal(
 export async function reviseItineraryProposal(
   tripId: string,
   proposalId: string,
-  guestSessionId: string,
+  guestSessionId: string | null | undefined,
   feedback: string
 ): Promise<ApiItineraryEditProposal> {
   return request<ApiItineraryEditProposal>(
@@ -832,7 +1071,7 @@ export async function reviseItineraryProposal(
 
 export async function startItineraryGeneration(
   tripId: string,
-  guestSessionId: string
+  guestSessionId?: string | null
 ): Promise<ItineraryJob> {
   const response = await request<ApiItineraryJobResponse>(
     `/trips/${tripId}/itinerary-jobs`,
@@ -846,12 +1085,14 @@ export async function startItineraryGeneration(
 
 export async function getLatestItineraryJob(
   tripId: string,
-  guestSessionId: string
+  guestSessionId?: string | null,
+  signal?: AbortSignal
 ): Promise<ItineraryJob | null> {
   const response = await request<ApiItineraryJobResponse | null>(
     `/trips/${tripId}/itinerary-jobs/latest`,
     {
       guestSessionId,
+      signal,
     }
   );
   if (!response) {
@@ -862,7 +1103,7 @@ export async function getLatestItineraryJob(
 
 export async function submitAttractionReview(
   tripId: string,
-  guestSessionId: string,
+  guestSessionId: string | null | undefined,
   jobId: string,
   selections: Record<string, string>
 ): Promise<ItineraryJob> {

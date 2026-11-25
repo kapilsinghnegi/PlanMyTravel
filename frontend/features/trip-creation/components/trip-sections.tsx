@@ -548,6 +548,7 @@ export { ItineraryView } from './itinerary-view';
 export function BudgetView({
   tripId,
   guestSessionId,
+  isAuthenticated = false,
   itineraryVersionKey = 0,
   research,
   profile,
@@ -557,6 +558,7 @@ export function BudgetView({
 }: SectionProps & {
   tripId?: string | null;
   guestSessionId?: string | null;
+  isAuthenticated?: boolean;
   itineraryVersionKey?: number;
   profile: TripProfile;
 }) {
@@ -564,11 +566,12 @@ export function BudgetView({
   const researchBudget = research.result?.budget;
   const statedBudget = profile.budget.value;
   const [activeItinerary, setActiveItinerary] = useState<Itinerary | null>(null);
+  const canAccessTrip = Boolean(tripId && (isAuthenticated || guestSessionId));
 
   useEffect(() => {
-    if (!tripId || !guestSessionId) return;
+    if (!canAccessTrip || !tripId) return;
     let cancelled = false;
-    void getActiveItinerary(tripId, guestSessionId)
+    void getActiveItinerary(tripId, guestSessionId ?? null)
       .then((res) => {
         if (!cancelled && res) {
           setActiveItinerary(mapItineraryResponse(res));
@@ -578,7 +581,7 @@ export function BudgetView({
     return () => {
       cancelled = true;
     };
-  }, [tripId, guestSessionId, itineraryVersionKey]);
+  }, [canAccessTrip, tripId, guestSessionId, itineraryVersionKey]);
 
   if (loading) {
     return (

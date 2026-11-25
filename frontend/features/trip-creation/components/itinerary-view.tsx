@@ -112,6 +112,7 @@ import {
 interface ItineraryViewProps {
   tripId: string | null;
   guestSessionId: string | null;
+  isAuthenticated?: boolean;
   research: ResearchState;
   loading?: boolean;
   activeProposal?: ItineraryEditProposal | null;
@@ -149,6 +150,7 @@ function cloneItinerary(it: Itinerary): Itinerary {
 export function ItineraryView({
   tripId,
   guestSessionId,
+  isAuthenticated = false,
   research,
   loading,
   activeProposal,
@@ -179,9 +181,10 @@ export function ItineraryView({
     useState<ApiPublicationStatus | null>(null);
   const [localProposal, setLocalProposal] =
     useState<ItineraryEditProposal | null>(null);
+  const hasAuthIdentity = Boolean(isAuthenticated || guestSessionId);
   const [job, setJob] = useState<ItineraryJob | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(
-    Boolean(tripId && guestSessionId)
+    Boolean(tripId && hasAuthIdentity)
   );
   const [isStartingJob, setIsStartingJob] = useState<boolean>(false);
   const [isSubmittingReview, setIsSubmittingReview] = useState<boolean>(false);
@@ -229,7 +232,7 @@ export function ItineraryView({
   }, []);
 
   useEffect(() => {
-    if (!tripId || !guestSessionId) {
+    if (!tripId || !hasAuthIdentity) {
       return;
     }
     let cancelled = false;
@@ -296,14 +299,21 @@ export function ItineraryView({
     return () => {
       cancelled = true;
     };
-  }, [tripId, guestSessionId, reloadKey, itineraryVersionKey, activeProposal]);
+  }, [
+    tripId,
+    guestSessionId,
+    hasAuthIdentity,
+    reloadKey,
+    itineraryVersionKey,
+    activeProposal,
+  ]);
 
   const jobStatus = job?.status;
 
   useEffect(() => {
     if (
       !tripId ||
-      !guestSessionId ||
+      !hasAuthIdentity ||
       !jobStatus ||
       !ACTIVE_JOB_STATUSES.has(jobStatus)
     ) {
@@ -350,10 +360,10 @@ export function ItineraryView({
       isPolling = false;
       clearInterval(interval);
     };
-  }, [tripId, guestSessionId, jobStatus, onItineraryChanged]);
+  }, [tripId, guestSessionId, hasAuthIdentity, jobStatus, onItineraryChanged]);
 
   const handleStartGeneration = async () => {
-    if (!tripId || !guestSessionId) return;
+    if (!tripId || !hasAuthIdentity) return;
     setIsStartingJob(true);
     setError(null);
     try {
@@ -372,7 +382,7 @@ export function ItineraryView({
   };
 
   const handleReviewSubmit = async (selections: Record<string, string>) => {
-    if (!tripId || !guestSessionId || !job) return;
+    if (!tripId || !hasAuthIdentity || !job) return;
     setIsSubmittingReview(true);
     setError(null);
     try {
@@ -392,7 +402,7 @@ export function ItineraryView({
 
   const handleCreateProposal = async () => {
     const trimmed = aiEditPrompt.trim();
-    if (!tripId || !guestSessionId || !itinerary || !trimmed) return;
+    if (!tripId || !hasAuthIdentity || !itinerary || !trimmed) return;
     setIsCreatingProposal(true);
     setError(null);
     try {
@@ -426,7 +436,7 @@ export function ItineraryView({
       setReloadKey((k) => k + 1);
       return;
     }
-    if (!tripId || !guestSessionId) return;
+    if (!tripId || !hasAuthIdentity) return;
     setLocalBusyProposalAction('approve');
     setError(null);
     try {
@@ -462,7 +472,7 @@ export function ItineraryView({
       await onRejectProposal(proposalId);
       return;
     }
-    if (!tripId || !guestSessionId) return;
+    if (!tripId || !hasAuthIdentity) return;
     setLocalBusyProposalAction('reject');
     setError(null);
     try {
@@ -480,7 +490,7 @@ export function ItineraryView({
       await onReviseProposal(proposalId, feedback);
       return;
     }
-    if (!tripId || !guestSessionId) return;
+    if (!tripId || !hasAuthIdentity) return;
     setLocalBusyProposalAction('revise');
     setError(null);
     try {
@@ -519,7 +529,7 @@ export function ItineraryView({
   };
 
   const handleSaveCheckpoint = async () => {
-    if (!tripId || !guestSessionId || !itinerary) return;
+    if (!tripId || !hasAuthIdentity || !itinerary) return;
     setIsCheckpointing(true);
     setError(null);
     setSaveNotice(null);
@@ -569,7 +579,7 @@ export function ItineraryView({
   };
 
   const handleRestoreVersion = async (sourceItineraryId: string) => {
-    if (!tripId || !guestSessionId) return;
+    if (!tripId || !hasAuthIdentity) return;
     setError(null);
     setSaveNotice(null);
     try {
@@ -594,7 +604,7 @@ export function ItineraryView({
   };
 
   const handleToggleFinalized = async () => {
-    if (!tripId || !guestSessionId || !itinerary) return;
+    if (!tripId || !hasAuthIdentity || !itinerary) return;
     if (hasUnsavedChanges) {
       setError(
         'Save or discard your pending edits before changing finalization state.'
@@ -633,7 +643,7 @@ export function ItineraryView({
   };
 
   const handleExportVersion = async () => {
-    if (!tripId || !guestSessionId || !itinerary) return;
+    if (!tripId || !hasAuthIdentity || !itinerary) return;
     setIsExporting(true);
     setError(null);
     try {
@@ -1680,7 +1690,7 @@ export function ItineraryView({
             onSave={handleSaveDayDialog}
           />
 
-          {tripId && guestSessionId && (
+          {tripId && hasAuthIdentity && (
             <ItineraryVersionDialog
               open={historyOpen}
               onOpenChange={setHistoryOpen}

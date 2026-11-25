@@ -70,10 +70,7 @@ export type ResearchSourceCategory =
   | 'other';
 
 export type DataConfidence =
-  | 'verified'
-  | 'outdated_possible'
-  | 'estimated'
-  | 'unknown';
+  'verified' | 'outdated_possible' | 'estimated' | 'unknown';
 
 export type PriceScope =
   | 'per_person'
@@ -90,31 +87,17 @@ export type PriceScope =
 
 export type BudgetCompleteness = 'complete' | 'partial' | 'incomplete';
 export type BookingPriceStatus =
-  | 'verified_offer'
-  | 'sourced_indicative'
-  | 'estimated'
-  | 'unavailable';
+  'verified_offer' | 'sourced_indicative' | 'estimated' | 'unavailable';
 export type BookingCategoryState =
-  | 'completed'
-  | 'partial'
-  | 'failed'
-  | 'skipped';
+  'completed' | 'partial' | 'failed' | 'skipped';
 
 export type ResearchRunType = 'full' | 'category_retry';
 
 export type ResearchCompletenessStatus =
-  | 'pending'
-  | 'running'
-  | 'complete'
-  | 'partial'
-  | 'failed'
-  | 'not_applicable';
+  'pending' | 'running' | 'complete' | 'partial' | 'failed' | 'not_applicable';
 
 export type AttractionUserState =
-  | 'must_visit'
-  | 'selected'
-  | 'excluded'
-  | 'recommended';
+  'must_visit' | 'selected' | 'excluded' | 'recommended';
 
 export interface CategoryResearchStatus {
   category: string;
@@ -534,11 +517,46 @@ export function emptyProfile(): TripProfile {
 }
 
 export type WorkspaceView =
-  | 'overview'
-  | 'research'
-  | 'attractions'
-  | 'itinerary'
-  | 'budget';
+  'overview' | 'research' | 'attractions' | 'itinerary' | 'budget';
+
+export type TripLifecycleStatus = 'active' | 'completed' | 'archived';
+
+export type TripWorkspaceSection =
+  'assistant' | 'research' | 'attractions' | 'itinerary' | 'budget';
+
+export interface TripSummary {
+  id: string;
+  ownerUserId?: string | null;
+  guestSessionId: string | null;
+  ownershipMode?: 'user' | 'guest';
+  displayName: string;
+  status:
+    | 'collecting'
+    | 'awaiting_confirmation'
+    | 'collecting_optional'
+    | 'confirmed'
+    | 'ready_for_research';
+  lifecycleStatus: TripLifecycleStatus;
+  departureLocation: string | null;
+  destination: string | null;
+  travelDatesLabel: string | null;
+  durationDays: number | null;
+  travellers: number | null;
+  budgetLabel: string | null;
+  destinationImageUrl: string | null;
+  hasResearch: boolean;
+  hasItinerary: boolean;
+  finalizedVersionNumber: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TripListResult {
+  trips: TripSummary[];
+  total: number;
+  activeCount: number;
+  olderCount: number;
+}
 
 export const WORKSPACE_VIEWS: WorkspaceView[] = [
   'overview',
@@ -548,6 +566,34 @@ export const WORKSPACE_VIEWS: WorkspaceView[] = [
   'budget',
 ];
 
+export const WORKSPACE_SECTIONS: TripWorkspaceSection[] = [
+  'assistant',
+  'research',
+  'attractions',
+  'itinerary',
+  'budget',
+];
+
+export function workspaceSectionFromView(
+  view: WorkspaceView
+): TripWorkspaceSection {
+  return view === 'overview' ? 'assistant' : view;
+}
+
+export function sectionToWorkspaceView(section: string): WorkspaceView | null {
+  switch (section) {
+    case 'assistant':
+      return 'overview';
+    case 'research':
+    case 'attractions':
+    case 'itinerary':
+    case 'budget':
+      return section;
+    default:
+      return null;
+  }
+}
+
 export function workspaceViewFromSearch(search: string): WorkspaceView {
   const params = new URLSearchParams(search);
   const value = params.get('view');
@@ -556,6 +602,26 @@ export function workspaceViewFromSearch(search: string): WorkspaceView {
     : 'overview';
 }
 
-export function workspaceHref(view: WorkspaceView): string {
-  return view === 'overview' ? '/trip/new' : `/trip/new?view=${view}`;
+export function workspaceHref(
+  view: WorkspaceView,
+  tripId?: string | null
+): string {
+  if (tripId && tripId.trim()) {
+    const section = workspaceSectionFromView(view);
+    return `/trips/${encodeURIComponent(tripId.trim())}/${section}`;
+  }
+  return view === 'overview' ? '/trips/new' : `/trips/new?view=${view}`;
+}
+
+export function sanitizePostLoginRedirect(nextParam: string | null): string {
+  if (!nextParam) return '/my-trips';
+  const trimmed = nextParam.trim();
+  if (
+    !trimmed.startsWith('/') ||
+    trimmed.startsWith('//') ||
+    trimmed.startsWith('/login')
+  ) {
+    return '/my-trips';
+  }
+  return trimmed;
 }

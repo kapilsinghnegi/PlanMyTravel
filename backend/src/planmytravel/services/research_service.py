@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from planmytravel.ai.research.engine import apply_booking_selection
+from planmytravel.core.auth import RequestIdentity
 from planmytravel.core.config import Settings
 from planmytravel.core.exceptions import InvalidStateTransitionError, NotFoundError
 from planmytravel.models.research import (
@@ -145,11 +146,11 @@ class ResearchService:
     async def start(
         self,
         trip_id: uuid.UUID,
-        guest_session_id: uuid.UUID,
+        identity: RequestIdentity | uuid.UUID,
         *,
         idempotency_key: str | None = None,
     ) -> ResearchJobResponse:
-        trip = await self.trips.get_for_guest(trip_id, guest_session_id, for_update=True)
+        trip = await self.trips.get_for_identity(trip_id, identity, for_update=True)
         if trip is None:
             raise NotFoundError("Trip not found")
         ensure_guest_session_active(trip, self.settings)
@@ -189,7 +190,7 @@ class ResearchService:
     async def retry_category(
         self,
         trip_id: uuid.UUID,
-        guest_session_id: uuid.UUID,
+        identity: RequestIdentity | uuid.UUID,
         *,
         category: str,
         idempotency_key: str | None = None,
@@ -200,7 +201,7 @@ class ResearchService:
                 f"Research category '{category}' cannot be retried individually"
             )
 
-        trip = await self.trips.get_for_guest(trip_id, guest_session_id, for_update=True)
+        trip = await self.trips.get_for_identity(trip_id, identity, for_update=True)
         if trip is None:
             raise NotFoundError("Trip not found")
         ensure_guest_session_active(trip, self.settings)
@@ -220,7 +221,7 @@ class ResearchService:
 
         if active_result is None:
             # No prior result yet: fall back cleanly to a full research job.
-            return await self.start(trip_id, guest_session_id, idempotency_key=idempotency_key)
+            return await self.start(trip_id, identity, idempotency_key=idempotency_key)
 
         existing_cat = await self.jobs.get_active_for_trip(
             trip_id,
@@ -258,9 +259,9 @@ class ResearchService:
         return self._job_response(job)
 
     async def latest(
-        self, trip_id: uuid.UUID, guest_session_id: uuid.UUID
+        self, trip_id: uuid.UUID, identity: RequestIdentity | uuid.UUID
     ) -> ResearchLatestResponse:
-        trip = await self._owned_trip(trip_id, guest_session_id)
+        trip = await self._owned_trip(trip_id, identity)
         job = await self.jobs.latest_for_trip(trip.id)
         active_jobs = await self.jobs.list_active_for_trip(trip.id)
         active_record = await self.results.get_active_for_trip(trip.id)
@@ -304,9 +305,12 @@ class ResearchService:
         )
 
     async def get(
-        self, trip_id: uuid.UUID, guest_session_id: uuid.UUID, research_id: uuid.UUID
+        self,
+        trip_id: uuid.UUID,
+        identity: RequestIdentity | uuid.UUID,
+        research_id: uuid.UUID,
     ) -> ResearchLatestResponse:
-        trip = await self._owned_trip(trip_id, guest_session_id)
+        trip = await self._owned_trip(trip_id, identity)
         job = await self.jobs.get_for_trip(research_id, trip.id)
         if job is None:
             raise NotFoundError("Research not found")
@@ -327,10 +331,10 @@ class ResearchService:
     async def select_booking_option(
         self,
         trip_id: uuid.UUID,
-        guest_session_id: uuid.UUID,
+        identity: RequestIdentity | uuid.UUID,
         selection: BookingSelectionRequest,
     ) -> ResearchLatestResponse:
-        trip = await self._owned_trip(trip_id, guest_session_id)
+        trip = await self._owned_trip(trip_id, identity)
         record = await self.results.get_active_for_trip(trip.id, for_update=True)
         content = self._content(record)
         if record is None or content is None:
@@ -346,16 +350,16 @@ class ResearchService:
         serialized = updated_content.model_dump(mode="json", exclude={"sources"})
         await self.results.update_result(record, result=serialized)
         await self.session.commit()
-        return await self.latest(trip_id, guest_session_id)
+        return await self.latest(trip_id, identity)
 
     async def update_attraction_selection(
         self,
         trip_id: uuid.UUID,
-        guest_session_id: uuid.UUID,
+        identity: RequestIdentity | uuid.UUID,
         payload: AttractionSelectionUpdateRequest,
     ) -> ResearchLatestResponse:
         """Persist user attraction preference across future research refreshes."""
-        trip = await self.trips.get_for_guest(trip_id, guest_session_id, for_update=True)
+        trip = await self.trips.get_for_identity(trip_id, identity, for_update=True)
         if trip is None:
             raise NotFoundError("Trip not found")
         ensure_guest_session_active(trip, self.settings)
@@ -373,10 +377,10 @@ class ResearchService:
             }
         trip.attraction_selections = current_map
         await self.session.commit()
-        return await self.latest(trip_id, guest_session_id)
+        return await self.latest(trip_id, identity)
 
-    async def _owned_trip(self, trip_id: uuid.UUID, guest_session_id: uuid.UUID) -> Trip:
-        trip = await self.trips.get_for_guest(trip_id, guest_session_id)
+    async def _owned_trip(self, trip_id: uuid.UUID, identity: RequestIdentity | uuid.UUID) -> Trip:
+        trip = await self.trips.get_for_identity(trip_id, identity)
         if trip is None:
             raise NotFoundError("Trip not found")
         ensure_guest_session_active(trip, self.settings)

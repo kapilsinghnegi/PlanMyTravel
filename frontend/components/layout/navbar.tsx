@@ -3,11 +3,26 @@
 import Link from 'next/link';
 import { useTheme } from 'next-themes';
 import { Compass, Menu, Moon, Sun } from 'lucide-react';
-import { useState } from 'react';
+import { useState, useSyncExternalStore } from 'react';
+import { getStoredGuestSessionId } from '@/features/trip-creation/services/trip-api';
+import { authClient } from '@/lib/auth/client';
+
+const noopSubscribe = () => () => {};
 
 export function Navbar() {
-  const { theme, setTheme } = useTheme();
+  const { resolvedTheme, setTheme } = useTheme();
   const [menuOpen, setMenuOpen] = useState(false);
+  const { data: sessionData } = authClient.useSession();
+  const mounted = useSyncExternalStore(
+    noopSubscribe,
+    () => true,
+    () => false
+  );
+  const isDark = mounted && resolvedTheme === 'dark';
+  const isAuthenticated = Boolean(sessionData?.user);
+  const hasSession =
+    isAuthenticated || (mounted && Boolean(getStoredGuestSessionId()));
+  const myTripsHref = hasSession ? '/my-trips' : '/login?next=%2Fmy-trips';
 
   return (
     <header className="border-border bg-background/90 sticky top-0 z-40 border-b backdrop-blur-xl">
@@ -37,13 +52,30 @@ export function Navbar() {
           <button
             type="button"
             aria-label="Toggle theme"
-            onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+            disabled={!mounted}
+            onClick={() => setTheme(isDark ? 'light' : 'dark')}
             className="icon-button"
           >
-            {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+            {!mounted ? (
+              <span className="inline-block size-4.5" />
+            ) : isDark ? (
+              <Sun size={18} />
+            ) : (
+              <Moon size={18} />
+            )}
           </button>
 
-          <Link href="/trip/new" className="button-primary">
+          {isAuthenticated ? (
+            <Link href={myTripsHref} className="nav-link">
+              My Trips
+            </Link>
+          ) : (
+            <Link href="/login?next=%2Fmy-trips" className="nav-link">
+              Sign in
+            </Link>
+          )}
+
+          <Link href="/trips/new" className="button-primary">
             Start planning
           </Link>
         </div>
@@ -70,12 +102,26 @@ export function Navbar() {
             <a href="#features" onClick={() => setMenuOpen(false)}>
               Features
             </a>
+
+            {isAuthenticated ? (
+              <Link href={myTripsHref} onClick={() => setMenuOpen(false)}>
+                My Trips
+              </Link>
+            ) : (
+              <Link
+                href="/login?next=%2Fmy-trips"
+                onClick={() => setMenuOpen(false)}
+              >
+                Sign in
+              </Link>
+            )}
             <button
               type="button"
               className="button-secondary"
-              onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+              disabled={!mounted}
+              onClick={() => setTheme(isDark ? 'light' : 'dark')}
             >
-              Switch to {theme === 'dark' ? 'light' : 'dark'} mode
+              Switch to {isDark ? 'light' : 'dark'} mode
             </button>
           </div>
         </div>

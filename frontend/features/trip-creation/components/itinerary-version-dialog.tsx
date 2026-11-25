@@ -39,7 +39,7 @@ interface ItineraryVersionDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   tripId: string;
-  guestSessionId: string;
+  guestSessionId: string | null;
   versions: ItineraryVersionSummary[];
   activeVersionId: string | null;
   activeVersionNumber: number;
@@ -114,7 +114,7 @@ function VersionHistoryBody({
   onClose,
 }: {
   tripId: string;
-  guestSessionId: string;
+  guestSessionId: string | null;
   versions: ItineraryVersionSummary[];
   activeVersionId: string | null;
   activeVersionNumber: number;

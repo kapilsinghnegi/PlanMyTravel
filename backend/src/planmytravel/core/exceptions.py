@@ -59,6 +59,21 @@ class GuestSessionRequiredError(AppError):
     code = "guest_session_required"
 
 
+class AuthenticationRequiredError(AppError):
+    status_code = status.HTTP_401_UNAUTHORIZED
+    code = "authentication_required"
+
+
+class InvalidTokenError(AppError):
+    status_code = status.HTTP_401_UNAUTHORIZED
+    code = "invalid_token"
+
+
+class ForbiddenError(AppError):
+    status_code = status.HTTP_403_FORBIDDEN
+    code = "forbidden"
+
+
 class GuestSessionExpiredError(AppError):
     status_code = status.HTTP_410_GONE
     code = "guest_session_expired"

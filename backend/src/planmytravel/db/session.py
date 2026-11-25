@@ -16,6 +16,7 @@ def create_engine(settings: Settings) -> AsyncEngine:
         url,
         connect_args=connect_args,
         pool_pre_ping=True,
+        pool_recycle=300,
         pool_size=5,
         max_overflow=10,
     )

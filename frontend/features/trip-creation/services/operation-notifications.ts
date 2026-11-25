@@ -68,6 +68,56 @@ export function resetOperationNotificationsForTests(): void {
   notify.clearHistory();
 }
 
+export function clearOperationNotificationsForSession(tripId?: string): void {
+  if (tripId) {
+    researchBaselines.delete(tripId);
+    itineraryJobBaselines.delete(tripId);
+    return;
+  }
+  researchBaselines.clear();
+  itineraryJobBaselines.clear();
+  notify.clearHistory();
+}
+
+export function notifyTripLifecycleUpdated(
+  displayName: string,
+  lifecycleStatus: 'active' | 'completed' | 'archived',
+  tripId: string,
+  sink: NotificationCenter = notify
+): void {
+  const title =
+    lifecycleStatus === 'completed'
+      ? 'Trip marked completed'
+      : lifecycleStatus === 'archived'
+        ? 'Trip archived'
+        : 'Trip reopened';
+  sink.success({
+    title,
+    description: displayName,
+    dedupeKey: `trip:lifecycle:${tripId}:${lifecycleStatus}:${Date.now()}`,
+  });
+}
+
+export function notifyTripDeleted(
+  displayName: string,
+  tripId: string,
+  sink: NotificationCenter = notify
+): void {
+  sink.success({
+    title: 'Trip deleted',
+    description: displayName,
+    dedupeKey: `trip:delete:${tripId}`,
+  });
+}
+
+export function notifySignedOut(sink: NotificationCenter = notify): void {
+  sink.info({
+    title: 'Signed out',
+    description: 'Your session cache has been cleared.',
+    dedupeKey: `session:signed-out:${Date.now()}`,
+  });
+}
+
 export function notifyResearchStarted(
   job: ResearchJob,
   sink: NotificationCenter = notify

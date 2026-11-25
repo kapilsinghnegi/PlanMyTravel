@@ -8,11 +8,11 @@ import {
 
 describe('workspace navigation', () => {
   it('builds a URL for every sidebar section', () => {
-    expect(workspaceHref('overview')).toBe('/trip/new');
-    expect(workspaceHref('research')).toBe('/trip/new?view=research');
-    expect(workspaceHref('attractions')).toBe('/trip/new?view=attractions');
-    expect(workspaceHref('itinerary')).toBe('/trip/new?view=itinerary');
-    expect(workspaceHref('budget')).toBe('/trip/new?view=budget');
+    expect(workspaceHref('overview')).toBe('/trips/new');
+    expect(workspaceHref('research')).toBe('/trips/new?view=research');
+    expect(workspaceHref('attractions')).toBe('/trips/new?view=attractions');
+    expect(workspaceHref('itinerary')).toBe('/trips/new?view=itinerary');
+    expect(workspaceHref('budget')).toBe('/trips/new?view=budget');
     expect(WORKSPACE_VIEWS).toHaveLength(5);
   });
 

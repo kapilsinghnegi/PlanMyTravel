@@ -405,6 +405,13 @@ class Transportation(BaseModel):
     routes: list[TransportRouteOption] = Field(default_factory=list, max_length=8)
     transfers: list[TransferOption] = Field(default_factory=list, max_length=6)
 
+    @field_validator("overview", mode="before")
+    @classmethod
+    def _ensure_non_empty_overview(cls, value: Any) -> str:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        return "Local and intercity transport options based on destination findings."
+
 
 class AccommodationArea(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -498,6 +505,29 @@ class BudgetBreakdownItem(BaseModel):
     price_source: str | None = Field(default=None, max_length=40)
     calculation_label: str | None = Field(default=None, max_length=240)
     assumption_note: str | None = Field(default=None, max_length=240)
+
+    @field_validator("scope", mode="before")
+    @classmethod
+    def _normalize_scope(cls, value: Any) -> PriceScope:
+        if isinstance(value, PriceScope):
+            return value
+        if not isinstance(value, str) or not value.strip():
+            return PriceScope.ONE_TIME
+        normalized = value.strip().lower().replace("-", "_").replace(" ", "_")
+        alias_map = {
+            "total": PriceScope.FIXED_TOTAL,
+            "trip_total": PriceScope.FIXED_TOTAL,
+            "per_trip": PriceScope.FIXED_TOTAL,
+            "fixed": PriceScope.FIXED_TOTAL,
+            "per_stay": PriceScope.PER_BOOKING,
+            "per_night": PriceScope.DAILY,
+        }
+        if normalized in alias_map:
+            return alias_map[normalized]
+        try:
+            return PriceScope(normalized)
+        except ValueError:
+            return PriceScope.UNKNOWN
 
 
 class BudgetDraft(BaseModel):
