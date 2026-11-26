@@ -593,3 +593,104 @@ def test_user_safe_error_hides_internal_providers_and_keys() -> None:
     )
     assert "tavily" not in msg.lower()
     assert "xyz" not in msg.lower()
+
+
+async def test_pricing_retry_recovers_missing_budget_from_evidence(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    req = _requirements()
+    empty_budget_content = assemble_research(
+        make_draft(
+            destination="Jaipur",
+            budget=BudgetDraft(currency="INR", total_estimate=None, breakdown=[], notes=[]),
+        ),
+        [make_source("s1")],
+        req,
+    )
+    pricing_before = next(
+        s for s in empty_budget_content.category_statuses if s.category == "pricing"
+    )
+    assert pricing_before.status == BookingCategoryState.FAILED
+
+    class _PricingLLM:
+        name = "stub-groq"
+        model = "stub-model"
+
+        async def complete_json(self, *, schema_name: str, **kwargs: object) -> LLMCompletion:
+            assert schema_name == "pricing_recovery_draft"
+            return LLMCompletion(
+                provider=self.name,
+                model=self.model,
+                data={
+                    "budget": {
+                        "currency": "INR",
+                        "total_estimate": 24000,
+                        "per_person_estimate": 12000,
+                        "breakdown": [
+                            {
+                                "category": "Accommodation",
+                                "amount": 12000,
+                                "currency": "INR",
+                                "scope": "fixed_total",
+                                "is_missing": False,
+                            },
+                            {
+                                "category": "Food & Dining",
+                                "amount": 6000,
+                                "currency": "INR",
+                                "scope": "fixed_total",
+                                "is_missing": False,
+                            },
+                            {
+                                "category": "Local Transport",
+                                "amount": 3000,
+                                "currency": "INR",
+                                "scope": "fixed_total",
+                                "is_missing": False,
+                            },
+                            {
+                                "category": "Activities & Entry Fees",
+                                "amount": 3000,
+                                "currency": "INR",
+                                "scope": "fixed_total",
+                                "is_missing": False,
+                            },
+                        ],
+                        "notes": ["Grounded in Jaipur hotel and dining cost findings."],
+                    }
+                },
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    async with session_factory() as session:
+        trip = await _make_trip(session)
+        job = await ResearchJobRepository(session).create(
+            trip_id=trip.id,
+            max_attempts=2,
+            run_type=ResearchRunType.CATEGORY_RETRY,
+            target_category="pricing",
+        )
+        await session.commit()
+        job_id = job.id
+
+    executor = ResearchExecutor(
+        settings=_settings(),
+        session_factory=session_factory,
+        web=_StubWeb(),
+        llm=_PricingLLM(),  # type: ignore[arg-type]
+    )
+    retried = await executor.run(
+        job_id,
+        req,
+        run_type="category_retry",
+        target_category="pricing",
+        active_content=empty_budget_content,
+    )
+
+    assert retried.budget.total_estimate == 24000.0
+    assert retried.budget.currency == "INR"
+    assert len([b for b in retried.budget.breakdown if not b.is_missing]) >= 4
+    pricing_after = next(s for s in retried.category_statuses if s.category == "pricing")
+    assert pricing_after.status != BookingCategoryState.FAILED

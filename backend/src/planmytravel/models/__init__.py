@@ -1,3 +1,4 @@
+from planmytravel.models.checkpoint import LangGraphCheckpoint, LangGraphCheckpointWrite
 from planmytravel.models.conversation import Conversation
 from planmytravel.models.itinerary import (
     ACTIVE_ITINERARY_JOB_STATUSES,
@@ -44,6 +45,8 @@ __all__ = [
     "ItineraryGenerationJob",
     "ItineraryJobStatus",
     "ItineraryStatus",
+    "LangGraphCheckpoint",
+    "LangGraphCheckpointWrite",
     "Message",
     "MessageRole",
     "ProposalStatus",

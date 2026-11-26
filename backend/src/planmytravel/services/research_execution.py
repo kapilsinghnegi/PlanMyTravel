@@ -28,6 +28,7 @@ from planmytravel.ai.research.attraction_recovery import (
 from planmytravel.ai.research.booking.orchestrator import BookingResearchOrchestrator
 from planmytravel.ai.research.brief import build_brief
 from planmytravel.ai.research.engine import (
+    _assemble_budget,
     assemble_research,
     build_incomplete_research,
     compute_category_statuses,
@@ -42,6 +43,7 @@ from planmytravel.ai.research.normalization import (
     normalize_experiences,
     normalize_restaurants,
 )
+from planmytravel.ai.research.pricing_recovery import recover_pricing_from_evidence
 from planmytravel.ai.research.queries import ResearchQuery, build_queries
 from planmytravel.ai.research.sources import normalize_url, sources_from_evidence
 from planmytravel.ai.research.synthesis import ResearchSynthesizer
@@ -72,6 +74,16 @@ _SYNTHESIS_UNAVAILABLE_REASON = (
     "The personalized summary is temporarily unavailable, so this research is "
     "incomplete and only the retrieved sources are shown."
 )
+
+
+def _has_budget_figures(budget: object) -> bool:
+    if getattr(budget, "total_estimate", None) is not None:
+        return True
+    breakdown = getattr(budget, "breakdown", None) or []
+    return any(
+        not getattr(item, "is_missing", False) and getattr(item, "amount", None) is not None
+        for item in breakdown
+    )
 
 
 class ResearchExecutor:
@@ -246,6 +258,59 @@ class ResearchExecutor:
                     rec_exc,
                 )
 
+        if not _has_budget_figures(draft.budget) and evidence:
+            try:
+                cost_evidence_count = sum(
+                    1 for item in evidence if getattr(item, "section", None) == "costs"
+                )
+                if cost_evidence_count < 2:
+                    extra_cost = [
+                        ResearchQuery(
+                            section=sec,
+                            query=q,
+                            max_results=self.settings.research_max_results_per_query,
+                            search_depth=self.settings.tavily_search_depth,
+                        )
+                        for sec, q in build_category_queries_for_target(
+                            target_category="pricing",
+                            brief=brief,
+                            max_queries=2,
+                        )
+                    ]
+                    extra_cost_pending = [
+                        q for q in _dedupe_queries(extra_cost) if q.query not in completed
+                    ]
+                    if extra_cost_pending:
+                        await self._collect(job_id, extra_cost_pending)
+                        evidence = await self._load_evidence(job_id)
+                        sources = sources_from_evidence(
+                            evidence,
+                            max_sources=self.settings.research_max_sources,
+                            default_retrieved_at=datetime.now(UTC),
+                        )
+
+                recovered_budget, price_completion = await recover_pricing_from_evidence(
+                    provider=self.llm,
+                    brief=brief,
+                    sources=sources,
+                    evidence_items=evidence,
+                    reasoning_effort=self.settings.research_reasoning_effort,
+                )
+                if self.usage is not None and price_completion.data:
+                    await self.usage.record_completion(
+                        job_id=job_id,
+                        operation="research_pricing_recovery",
+                        completion=price_completion,
+                    )
+                if _has_budget_figures(recovered_budget):
+                    draft = draft.model_copy(update={"budget": recovered_budget})
+            except Exception as price_exc:
+                logger.warning(
+                    "Pricing recovery fallback failed safely for job %s: %s",
+                    job_id,
+                    price_exc,
+                )
+
         evidence_dicts = [
             {
                 "url": str(getattr(item, "url", "") or ""),
@@ -292,7 +357,9 @@ class ResearchExecutor:
             )
 
         if target_category == "pricing":
-            return recompute_pricing_only(active_content, requirements, now=now)
+            recomputed = recompute_pricing_only(active_content, requirements, now=now)
+            if _has_budget_figures(recomputed.budget):
+                return recomputed
 
         # Build category-specific search queries
         raw_queries: list[ResearchQuery] = []
@@ -472,6 +539,53 @@ class ResearchExecutor:
                     "category_statuses": statuses,
                     "completeness_status": compute_overall_completeness(
                         statuses, synthesis_status=enriched.synthesis_status
+                    ),
+                }
+            )
+
+        if target_category == "pricing":
+            try:
+                recovered_budget, price_completion = await recover_pricing_from_evidence(
+                    provider=self.llm,
+                    brief=brief,
+                    sources=new_sources,
+                    evidence_items=evidence,
+                    reasoning_effort=self.settings.research_reasoning_effort,
+                )
+            except AIProviderNotConfiguredError:
+                return recompute_pricing_only(active_content, requirements, now=now)
+            if self.usage is not None and price_completion.data:
+                await self.usage.record_completion(
+                    job_id=job_id,
+                    operation="research_category_pricing",
+                    completion=price_completion,
+                )
+            assembled_budget, selection_note = _assemble_budget(
+                recovered_budget,
+                requirements,
+                has_cost_evidence=True,
+                hotels=active_content.accommodation.hotels,
+                routes=active_content.transportation.routes,
+            )
+            snapshots = dict(active_content.category_snapshots or {})
+            snapshots["pricing"] = extract_category_snapshot(requirements, "pricing")
+            merged_content = active_content.model_copy(
+                update={
+                    "budget": assembled_budget,
+                    "booking_selection_note": (
+                        selection_note or active_content.booking_selection_note
+                    ),
+                    "sources": merged_sources,
+                    "last_researched_at": now,
+                    "category_snapshots": snapshots,
+                }
+            )
+            statuses = compute_category_statuses(merged_content, now=now)
+            return merged_content.model_copy(
+                update={
+                    "category_statuses": statuses,
+                    "completeness_status": compute_overall_completeness(
+                        statuses, synthesis_status=merged_content.synthesis_status
                     ),
                 }
             )

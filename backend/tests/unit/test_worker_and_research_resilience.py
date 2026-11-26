@@ -1,10 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from unittest.mock import AsyncMock, MagicMock
 
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
 from planmytravel.core.config import Settings
+from planmytravel.models.itinerary import ItineraryGenerationJob, ItineraryJobStatus
+from planmytravel.models.trip import Trip, TripStatus
+from planmytravel.models.user import User
 from planmytravel.schemas.research import BudgetBreakdownItem, PriceScope, Transportation
+from planmytravel.services.itinerary_execution import ItineraryExecutor
 from planmytravel.worker.runner import ItineraryWorker, ResearchWorker
 
 
@@ -73,3 +80,48 @@ def test_transportation_empty_overview_and_budget_scope_aliases_normalize() -> N
 
     item_unknown = BudgetBreakdownItem(category="Misc", amount=100, scope="variable_rate")  # type: ignore[arg-type]
     assert item_unknown.scope is PriceScope.UNKNOWN
+
+
+async def test_itinerary_executor_completes_for_authenticated_user_trip(
+    db_session: AsyncSession,
+) -> None:
+    user = User(auth_subject=f"sub-{uuid.uuid4()}", email="owner@example.com", name="Owner")
+    db_session.add(user)
+    await db_session.flush()
+
+    trip = Trip(
+        owner_user_id=user.id,
+        guest_session_id=None,
+        status=TripStatus.READY_FOR_RESEARCH,
+        requirements={
+            "destination": "Jaipur",
+            "duration_days": 2,
+            "duration_nights": 1,
+            "travellers": 2,
+            "rooms": 1,
+            "budget": {"amount": 30000, "currency": "INR"},
+        },
+    )
+    db_session.add(trip)
+    await db_session.flush()
+
+    job = ItineraryGenerationJob(
+        trip_id=trip.id,
+        status=ItineraryJobStatus.SCHEDULING,
+        locked_by="test-worker",
+        shortlist=[],
+        user_selections={},
+    )
+    db_session.add(job)
+    await db_session.commit()
+
+    session_factory = async_sessionmaker(db_session.bind, expire_on_commit=False)
+    executor = ItineraryExecutor(session_factory=session_factory)
+    job_id = job.id
+    await executor.execute_job(job_id, "test-worker")
+
+    db_session.expire_all()
+    refreshed_job = await db_session.get(ItineraryGenerationJob, job_id)
+    assert refreshed_job is not None
+    assert refreshed_job.status == ItineraryJobStatus.COMPLETED
+    assert refreshed_job.itinerary_id is not None

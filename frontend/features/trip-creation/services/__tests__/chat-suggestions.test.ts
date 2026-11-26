@@ -78,34 +78,36 @@ describe('chat suggestions', () => {
 
     expect(suggestions).toContain('Start researching');
     expect(suggestions).toContain('Skip preferences');
-    expect(suggestions).toContain('Local food and culture');
+    expect(suggestions).toContain('Focus on local food');
     expect(suggestions.length).toBeLessThanOrEqual(5);
   });
 
-  it('hides optional suggestions once research is started or complete', () => {
+  it('shows contextual follow-up suggestions after research is started or complete', () => {
     const profile = apiRequirementsToProfile(
       completeRequirements,
-      'collecting_optional'
+      'ready_for_research'
     );
 
-    expect(
-      buildSuggestions(
-        context({
-          collectionStatus: 'confirmed',
-          profile,
-          researchStarted: true,
-        })
-      )
-    ).toEqual([]);
-    expect(
-      buildSuggestions(
-        context({
-          collectionStatus: 'confirmed',
-          profile,
-          hasResearchResult: true,
-        })
-      )
-    ).toEqual([]);
+    const duringResearch = buildSuggestions(
+      context({
+        collectionStatus: 'confirmed',
+        profile,
+        researchStarted: true,
+      })
+    );
+    expect(duringResearch).toContain('Prefer quieter attractions');
+    expect(duringResearch).toContain('Keep the itinerary relaxed');
+    expect(duringResearch).not.toContain('Skip preferences');
+
+    const afterResearch = buildSuggestions(
+      context({
+        collectionStatus: 'confirmed',
+        profile,
+        hasResearchResult: true,
+      })
+    );
+    expect(afterResearch).toContain('Find cheaper accommodation');
+    expect(afterResearch.length).toBeLessThanOrEqual(4);
   });
 
   it('does not suggest a preference that is already saved', () => {
@@ -119,7 +121,7 @@ describe('chat suggestions', () => {
       })
     );
 
-    expect(suggestions).not.toContain('Local food and culture');
-    expect(suggestions).not.toContain('A relaxed pace');
+    expect(suggestions).not.toContain('Focus on local food');
+    expect(suggestions).not.toContain('Keep the itinerary relaxed');
   });
 });

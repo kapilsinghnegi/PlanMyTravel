@@ -55,7 +55,7 @@ export function MessageSources({
       <TraceCollapsible open={open} onOpenChange={setOpen}>
         <TraceCollapsibleTrigger>
           <TraceLine>
-            <Globe className="size-3.5 text-muted-foreground" />
+            <Globe className="text-muted-foreground size-3.5" />
             <TraceTitle className="text-xs font-medium">
               Used {count} {count === 1 ? 'source' : 'sources'}
             </TraceTitle>
@@ -73,29 +73,38 @@ export function MessageSources({
                 href={source.url}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="group flex flex-col gap-1 rounded-lg border border-border/40 bg-muted/30 p-2.5 transition-colors hover:bg-muted/60 hover:border-border/80"
+                className="group border-border/40 bg-muted/30 hover:bg-muted/60 hover:border-border/80 flex flex-col gap-1 rounded-lg border p-2.5 transition-colors"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="flex size-4 shrink-0 items-center justify-center rounded-full bg-muted text-[10px] font-mono font-semibold text-muted-foreground">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="bg-muted text-muted-foreground flex size-4 shrink-0 items-center justify-center rounded-full font-mono text-[10px] font-semibold">
                       {index + 1}
                     </span>
-                    <span className="truncate text-xs font-semibold text-foreground group-hover:text-accent">
+                    <span className="text-foreground group-hover:text-accent truncate text-xs font-semibold">
                       {source.title}
                     </span>
                   </div>
-                  <ExternalLink className="size-3 shrink-0 text-muted-foreground opacity-60 transition-opacity group-hover:opacity-100" />
+                  <ExternalLink className="text-muted-foreground size-3 shrink-0 opacity-60 transition-opacity group-hover:opacity-100" />
                 </div>
 
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
-                  <span className="font-medium text-foreground/80">{source.domain}</span>
+                <div className="text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
+                  <span className="text-foreground/80 font-medium">
+                    {source.domain}
+                  </span>
                   <span>·</span>
-                  <Badge variant="outline" className="text-[10px] px-1 py-0 h-4">
+                  <Badge
+                    variant="outline"
+                    className="h-4 px-1 py-0 text-[10px]"
+                  >
                     {sourceCategoryLabel(source.category)}
                   </Badge>
                   <Badge
-                    variant={source.verification === 'verified' ? 'secondary' : 'outline'}
-                    className="text-[10px] px-1 py-0 h-4 flex items-center gap-0.5"
+                    variant={
+                      source.verification === 'verified'
+                        ? 'secondary'
+                        : 'outline'
+                    }
+                    className="flex h-4 items-center gap-0.5 px-1 py-0 text-[10px]"
                   >
                     {source.verification === 'verified' && (
                       <ShieldCheck className="size-2 text-emerald-600 dark:text-emerald-400" />
@@ -105,7 +114,9 @@ export function MessageSources({
                   {source.retrievedAt && (
                     <>
                       <span>·</span>
-                      <span>retrieved {formatResearchDate(source.retrievedAt)}</span>
+                      <span>
+                        retrieved {formatResearchDate(source.retrievedAt)}
+                      </span>
                     </>
                   )}
                 </div>

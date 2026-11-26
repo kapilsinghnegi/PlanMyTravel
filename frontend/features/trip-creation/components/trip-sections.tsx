@@ -15,12 +15,14 @@ import {
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import {
-  Alert,
-  AlertDescription,
-  AlertTitle,
-} from '@/components/ui/alert';
-import { Item, ItemContent, ItemDescription, ItemGroup, ItemTitle } from '@/components/ui/item';
+  Item,
+  ItemContent,
+  ItemDescription,
+  ItemGroup,
+  ItemTitle,
+} from '@/components/ui/item';
 import {
   ResearchAttractions,
   ResearchBudgetSummary,
@@ -140,7 +142,10 @@ export function ResearchView({
   onRetryCategory?: (category: string) => void;
   retryingCategory?: string | null;
   onExploreAttractions?: () => void;
-  onSelectBookingOption?: (selection: { hotelId?: string; routeId?: string }) => void;
+  onSelectBookingOption?: (selection: {
+    hotelId?: string;
+    routeId?: string;
+  }) => void;
   selectingOptionId?: string | null;
 }) {
   const { active, failed, hasResult } = researchViewState(research);
@@ -448,8 +453,8 @@ export function AttractionsView({
               </Badge>
               {selections.length > 0 && (
                 <Badge variant="outline">
-                  {selections.filter((s) => s.state !== 'excluded').length} saved
-                  picks
+                  {selections.filter((s) => s.state !== 'excluded').length}{' '}
+                  saved picks
                 </Badge>
               )}
             </div>
@@ -501,10 +506,7 @@ export function AttractionsView({
               experiences={experiences}
               destination={destination}
             />
-            <ResearchDayTrips
-              dayTrips={dayTrips}
-              destination={destination}
-            />
+            <ResearchDayTrips dayTrips={dayTrips} destination={destination} />
           </CardContent>
         </Card>
       ) : (
@@ -512,7 +514,9 @@ export function AttractionsView({
         !failed && (
           <EmptySection
             icon={<MapPin size={18} />}
-            title={hasResult ? 'No attractions found' : 'Attractions are not ready'}
+            title={
+              hasResult ? 'No attractions found' : 'Attractions are not ready'
+            }
             description={
               hasResult
                 ? 'This research run did not return attractions yet. Retry attraction discovery or return to the assistant.'
@@ -565,7 +569,9 @@ export function BudgetView({
   const { active, failed, hasResult } = researchViewState(research);
   const researchBudget = research.result?.budget;
   const statedBudget = profile.budget.value;
-  const [activeItinerary, setActiveItinerary] = useState<Itinerary | null>(null);
+  const [activeItinerary, setActiveItinerary] = useState<Itinerary | null>(
+    null
+  );
   const canAccessTrip = Boolean(tripId && (isAuthenticated || guestSessionId));
 
   useEffect(() => {
@@ -592,7 +598,8 @@ export function BudgetView({
     );
   }
 
-  const itineraryBudgetMeta = activeItinerary?.generationMetadata?.budget_analysis as
+  const itineraryBudgetMeta = activeItinerary?.generationMetadata
+    ?.budget_analysis as
     | {
         total_estimated_cost?: number;
         per_person_estimate?: number | null;
@@ -685,20 +692,24 @@ export function BudgetView({
                 <div className="flex flex-wrap items-baseline gap-3">
                   <span className="text-foreground text-xl font-bold">
                     {formatResearchMoney(
-                      itineraryBudgetMeta.total_estimated_cost ?? activeItinerary?.totalCost ?? null,
+                      itineraryBudgetMeta.total_estimated_cost ??
+                        activeItinerary?.totalCost ??
+                        null,
                       metaCurrency
                     ) ?? 'Unavailable'}
                   </span>
-                  {metaPerPerson && (itineraryBudgetMeta.travellers ?? 1) > 1 && (
-                    <span className="text-muted-foreground text-xs">
-                      ({metaPerPerson} / person)
-                    </span>
-                  )}
+                  {metaPerPerson &&
+                    (itineraryBudgetMeta.travellers ?? 1) > 1 && (
+                      <span className="text-muted-foreground text-xs">
+                        ({metaPerPerson} / person)
+                      </span>
+                    )}
                 </div>
                 {itineraryBudgetMeta.is_within_budget === true && (
                   <Badge variant="secondary" className="gap-1">
                     <CheckCircle2 className="size-3" />
-                    Within budget{metaRemaining ? ` (${metaRemaining} buffer)` : ''}
+                    Within budget
+                    {metaRemaining ? ` (${metaRemaining} buffer)` : ''}
                   </Badge>
                 )}
                 {itineraryBudgetMeta.is_within_budget === false && (
@@ -711,12 +722,14 @@ export function BudgetView({
               {metaTarget && (
                 <div className="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
                   <span>Target budget: {metaTarget}</span>
-                  {metaRemaining && itineraryBudgetMeta.is_within_budget === true && (
-                    <span>Remaining: {metaRemaining}</span>
-                  )}
-                  {metaOver && itineraryBudgetMeta.is_within_budget === false && (
-                    <span>Over target: +{metaOver}</span>
-                  )}
+                  {metaRemaining &&
+                    itineraryBudgetMeta.is_within_budget === true && (
+                      <span>Remaining: {metaRemaining}</span>
+                    )}
+                  {metaOver &&
+                    itineraryBudgetMeta.is_within_budget === false && (
+                      <span>Over target: +{metaOver}</span>
+                    )}
                 </div>
               )}
 
@@ -726,8 +739,8 @@ export function BudgetView({
                     <AlertTitle>Unpriced budget categories</AlertTitle>
                     <AlertDescription className="text-xs">
                       Missing or unverified:{' '}
-                      {itineraryBudgetMeta.missing_categories.join(', ')}. Verify
-                      live prices before finalizing.
+                      {itineraryBudgetMeta.missing_categories.join(', ')}.
+                      Verify live prices before finalizing.
                     </AlertDescription>
                   </Alert>
                 )}
@@ -738,69 +751,79 @@ export function BudgetView({
                 </p>
               )}
 
-              {itineraryBudgetMeta.breakdown && itineraryBudgetMeta.breakdown.length > 0 && (
-                <ItemGroup className="gap-2">
-                  {itineraryBudgetMeta.breakdown.map((b) => {
-                    const basisLabel = formatPricingBasisLabel(
-                      b.pricing_basis ?? b.scope
-                    );
-                    const sourceLabel = formatPriceSourceLabel(b.price_source);
-                    return (
-                      <Item key={b.category} variant="outline" size="sm">
-                        <ItemContent>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <ItemTitle>{b.category}</ItemTitle>
-                            {basisLabel && !b.is_missing && (
-                              <Badge
-                                variant="outline"
-                                className="text-[10px] font-normal"
-                              >
-                                {basisLabel}
-                              </Badge>
+              {itineraryBudgetMeta.breakdown &&
+                itineraryBudgetMeta.breakdown.length > 0 && (
+                  <ItemGroup className="gap-2">
+                    {itineraryBudgetMeta.breakdown.map((b) => {
+                      const basisLabel = formatPricingBasisLabel(
+                        b.pricing_basis ?? b.scope
+                      );
+                      const sourceLabel = formatPriceSourceLabel(
+                        b.price_source
+                      );
+                      return (
+                        <Item key={b.category} variant="outline" size="sm">
+                          <ItemContent>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <ItemTitle>{b.category}</ItemTitle>
+                              {basisLabel && !b.is_missing && (
+                                <Badge
+                                  variant="outline"
+                                  className="text-[10px] font-normal"
+                                >
+                                  {basisLabel}
+                                </Badge>
+                              )}
+                              {sourceLabel && (
+                                <Badge
+                                  variant="secondary"
+                                  className="text-[10px] font-normal"
+                                >
+                                  {sourceLabel}
+                                </Badge>
+                              )}
+                            </div>
+                            {b.calculation_label && !b.is_missing && (
+                              <ItemDescription className="text-foreground/85 font-medium">
+                                {b.calculation_label}
+                              </ItemDescription>
                             )}
-                            {sourceLabel && (
-                              <Badge
-                                variant="secondary"
-                                className="text-[10px] font-normal"
-                              >
-                                {sourceLabel}
-                              </Badge>
+                            {b.assumption_note && (
+                              <ItemDescription>
+                                {b.assumption_note}
+                              </ItemDescription>
                             )}
-                          </div>
-                          {b.calculation_label && !b.is_missing && (
-                            <ItemDescription className="text-foreground/85 font-medium">
-                              {b.calculation_label}
-                            </ItemDescription>
-                          )}
-                          {b.assumption_note && (
-                            <ItemDescription>{b.assumption_note}</ItemDescription>
-                          )}
-                          {b.note && <ItemDescription>{b.note}</ItemDescription>}
-                        </ItemContent>
-                        <span className="text-sm font-medium">
-                          {b.is_missing
-                            ? 'Unverified'
-                            : (formatResearchMoney(
-                                b.amount,
-                                b.currency ?? metaCurrency
-                              ) ?? '—')}
-                        </span>
-                      </Item>
-                    );
-                  })}
-                </ItemGroup>
-              )}
+                            {b.note && (
+                              <ItemDescription>{b.note}</ItemDescription>
+                            )}
+                          </ItemContent>
+                          <span className="text-sm font-medium">
+                            {b.is_missing
+                              ? 'Unverified'
+                              : (formatResearchMoney(
+                                  b.amount,
+                                  b.currency ?? metaCurrency
+                                ) ?? '—')}
+                          </span>
+                        </Item>
+                      );
+                    })}
+                  </ItemGroup>
+                )}
 
-              {itineraryBudgetMeta.suggestions && itineraryBudgetMeta.suggestions.length > 0 && (
-                <div className="bg-muted/40 rounded-md p-3 text-xs">
-                  <p className="text-foreground font-medium">Cost-saving suggestions</p>
-                  <ul className="text-muted-foreground mt-1 list-disc space-y-1 pl-4">
-                    {itineraryBudgetMeta.suggestions.map((tip) => (
-                      <li key={tip}>{tip}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
+              {itineraryBudgetMeta.suggestions &&
+                itineraryBudgetMeta.suggestions.length > 0 && (
+                  <div className="bg-muted/40 rounded-md p-3 text-xs">
+                    <p className="text-foreground font-medium">
+                      Cost-saving suggestions
+                    </p>
+                    <ul className="text-muted-foreground mt-1 list-disc space-y-1 pl-4">
+                      {itineraryBudgetMeta.suggestions.map((tip) => (
+                        <li key={tip}>{tip}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
             </CardContent>
           </Card>
         )}
@@ -823,7 +846,9 @@ export function BudgetView({
               <CardTitle>Your stated budget</CardTitle>
             </CardHeader>
             <CardContent>
-              <p className="text-lg font-semibold">{formatBudget(statedBudget)}</p>
+              <p className="text-lg font-semibold">
+                {formatBudget(statedBudget)}
+              </p>
               {!hasResult && (
                 <p className="text-muted-foreground mt-2 text-sm">
                   Research estimates will appear here once research completes.

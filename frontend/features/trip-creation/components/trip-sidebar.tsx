@@ -48,6 +48,7 @@ import {
   type TripSummary,
   type WorkspaceView,
 } from '@/features/trip-creation/types';
+import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 
 interface SidebarUserInfo {
   name?: string | null;
@@ -427,9 +428,15 @@ export function TripSidebar({
             collapsed && 'lg:justify-center lg:px-0'
           )}
         >
-          <div className="bg-secondary text-secondary-foreground flex size-7 shrink-0 items-center justify-center rounded-full">
+          {/* <div className="bg-secondary text-secondary-foreground flex size-7 shrink-0 items-center justify-center rounded-full">
             <User size={15} />
-          </div>
+          </div> */}
+          <Avatar>
+            <AvatarFallback>
+              {user?.name[0] || <User size={15} />}
+            </AvatarFallback>
+          </Avatar>
+
           <div
             className={cn('flex min-w-0 flex-col', collapsed && 'lg:hidden')}
           >

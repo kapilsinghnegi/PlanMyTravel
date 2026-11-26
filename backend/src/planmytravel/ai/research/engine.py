@@ -410,7 +410,13 @@ def _assemble_budget(
     )
     days = stay.days
     travellers = stay.travellers
-    primary_currency = draft.currency or (stated.currency if stated else None)
+    primary_currency = (
+        draft.currency
+        or (stated.currency if stated else None)
+        or next((b.currency for b in draft.breakdown if b.currency), None)
+        or next((h.price_currency for h in hotels if h.price_currency), None)
+        or next((r.price_currency for r in routes if r.price_currency), None)
+    )
 
     notes: list[str] = []
     notes.extend(_budget_consistency_notes(draft, stay=stay))

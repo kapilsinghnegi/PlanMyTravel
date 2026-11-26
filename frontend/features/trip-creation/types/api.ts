@@ -147,6 +147,7 @@ export interface ApiTripState {
   next_question: ApiNextQuestion | null;
   ai_notice: ApiAINotice | null;
   active_proposal?: ApiItineraryEditProposal | null;
+  suggested_replies?: string[];
 }
 
 export interface ApiCreateTripResponse {

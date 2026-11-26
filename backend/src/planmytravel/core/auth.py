@@ -66,8 +66,9 @@ class RequestIdentity:
     @classmethod
     def from_trip(cls, trip: Trip) -> RequestIdentity:
         if trip.owner_user_id is not None:
-            if trip.owner is not None:
-                return cls(user=trip.owner, guest_session_id=None)
+            loaded_owner = trip.__dict__.get("owner")
+            if loaded_owner is not None:
+                return cls(user=loaded_owner, guest_session_id=None)
             # Internal identity carrying verified owner_user_id for service calls.
             from planmytravel.models.user import User as UserModel
 

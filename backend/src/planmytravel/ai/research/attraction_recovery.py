@@ -149,8 +149,10 @@ def build_category_queries_for_target(
             ),
         ][:max_queries]
     if target_category == "pricing":
-        q_cost = f"{destination} trip cost daily budget food attraction tickets"
+        q_cost = f"{destination} trip cost daily budget hotel food transport prices"
+        q_tickets = f"{destination} attraction ticket entry fees local transport cost"
         return [
             ("costs", q_cost.strip()),
+            ("costs", q_tickets.strip()),
         ][:max_queries]
     return []

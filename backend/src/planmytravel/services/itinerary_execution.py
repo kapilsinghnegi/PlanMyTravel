@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from planmytravel.core.auth import RequestIdentity
 from planmytravel.core.config import get_settings
 from planmytravel.models.conversation import Conversation
 from planmytravel.models.itinerary import ItineraryJobStatus
@@ -256,7 +257,7 @@ class ItineraryExecutor:
             create_request = DefaultItineraryGenerator.plan_to_create_request(plan)
 
             itinerary_resp = await itinerary_service.create_itinerary(
-                trip_id, trip.guest_session_id, create_request
+                trip_id, RequestIdentity.from_trip(trip), create_request
             )
 
             await job_repo.mark_completed(

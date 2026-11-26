@@ -105,6 +105,7 @@ class TripStateResponse(BaseModel):
     next_question: NextQuestion | None = None
     ai_notice: AINotice | None = None
     active_proposal: ItineraryEditProposalResponse | None = None
+    suggested_replies: list[str] = Field(default_factory=list)
 
 
 class MessagesResponse(BaseModel):

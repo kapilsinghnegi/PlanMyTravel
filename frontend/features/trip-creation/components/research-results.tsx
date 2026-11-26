@@ -242,7 +242,9 @@ function Attractions({
                     retryingAttractions ? 'animate-spin' : ''
                   }`}
                 />
-                {retryingAttractions ? 'Finding attractions...' : 'Retry attractions'}
+                {retryingAttractions
+                  ? 'Finding attractions...'
+                  : 'Retry attractions'}
               </Button>
             )}
           </AlertDescription>
@@ -273,11 +275,7 @@ function Attractions({
           const itemId = attraction.id ?? attraction.name;
           const selection = selectionsById?.[itemId];
           return (
-            <Item
-              key={itemId}
-              variant="outline"
-              className="items-start gap-3"
-            >
+            <Item key={itemId} variant="outline" className="items-start gap-3">
               <EntityImage
                 image={attraction.image}
                 alt={attraction.name}
@@ -546,7 +544,7 @@ function Restaurants({
               </ItemDescription>
               <div className="text-muted-foreground mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs">
                 {(rest.area || rest.geographicZone) && (
-                  <span className="inline-flex items-center gap-1">
+                  <span className="inline-flex items-center gap-1 capitalize">
                     <MapPin className="size-3" />
                     {rest.area ?? rest.geographicZone}
                   </span>
@@ -1088,7 +1086,7 @@ function Accommodation({
                   )}
                   <div className="text-muted-foreground mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs">
                     {(hotel.area || hotel.address) && (
-                      <span className="inline-flex items-center gap-1">
+                      <span className="inline-flex items-center gap-1 capitalize">
                         <MapPin className="size-3" />
                         {hotel.address ?? hotel.area}
                       </span>

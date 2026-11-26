@@ -86,10 +86,7 @@ import type {
   ConflictResolutionDecision,
   ItineraryEditProposal,
 } from '@/features/trip-creation/types/itinerary';
-import {
-  emptyProfile,
-  workspaceHref,
-} from '@/features/trip-creation/types';
+import { emptyProfile, workspaceHref } from '@/features/trip-creation/types';
 import type {
   ApiAINotice,
   ApiTripLifecycleStatus,
@@ -131,6 +128,7 @@ interface WorkspaceState {
   notFound: boolean;
   aiNotice: ApiAINotice | null;
   activeProposal: ItineraryEditProposal | null;
+  suggestedReplies: string[];
   updatedAt: string | null;
 }
 
@@ -206,6 +204,7 @@ function stateFromTripState(
     activeProposal: data.active_proposal
       ? mapItineraryProposalResponse(data.active_proposal)
       : null,
+    suggestedReplies: data.suggested_replies ?? [],
     updatedAt: data.trip.updated_at,
   };
 }
@@ -231,6 +230,7 @@ function initialWorkspaceState(tripId: string): WorkspaceState {
     notFound: false,
     aiNotice: null,
     activeProposal: null,
+    suggestedReplies: [],
     updatedAt: null,
   };
 }
@@ -294,18 +294,21 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
     setState(next);
   }, []);
 
-  const applyResearch = useCallback((next: ResearchState, targetTripId: string) => {
-    if (activeTripIdRef.current !== targetTripId) {
-      return;
-    }
-    researchRef.current = next;
-    setResearch(next);
-    observeResearchState(targetTripId, next);
-    const ownerKey = stateRef.current.ownerKey;
-    if (ownerKey) {
-      setCachedTripWorkspace(ownerKey, targetTripId, { research: next });
-    }
-  }, []);
+  const applyResearch = useCallback(
+    (next: ResearchState, targetTripId: string) => {
+      if (activeTripIdRef.current !== targetTripId) {
+        return;
+      }
+      researchRef.current = next;
+      setResearch(next);
+      observeResearchState(targetTripId, next);
+      const ownerKey = stateRef.current.ownerKey;
+      if (ownerKey) {
+        setCachedTripWorkspace(ownerKey, targetTripId, { research: next });
+      }
+    },
+    []
+  );
 
   const refreshSidebarTrips = useCallback(
     async (
@@ -329,7 +332,10 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
 
   const beginResearch = useCallback(
     async (targetTripId: string, guestSessionId: string | null) => {
-      if (researchStartRef.current || activeTripIdRef.current !== targetTripId) {
+      if (
+        researchStartRef.current ||
+        activeTripIdRef.current !== targetTripId
+      ) {
         return;
       }
       researchStartRef.current = true;
@@ -737,7 +743,9 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
     if (creatingTrip || isSessionPending) return;
     setCreatingTrip(true);
     try {
-      const existingSession = isAuthenticated ? null : getStoredGuestSessionId();
+      const existingSession = isAuthenticated
+        ? null
+        : getStoredGuestSessionId();
       const created = await createTrip(existingSession);
       const nextGuestSessionId = created.trip.guest_session_id;
       if (!isAuthenticated && nextGuestSessionId) {
@@ -821,12 +829,16 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
     [sendPromptForTrip, tripId]
   );
 
-  const handleQuickReply = useCallback((value: string) => {
-    if (stateRef.current.isSending) {
-      return;
-    }
-    setInputValue(value);
-  }, []);
+  const handleQuickReply = useCallback(
+    (value: string) => {
+      if (stateRef.current.isSending || !value.trim()) {
+        return;
+      }
+      setInputValue('');
+      void handleSend(value);
+    },
+    [handleSend]
+  );
 
   const handleUpdateField = useCallback(
     async (name: TripProfileFieldName, value: unknown) => {
@@ -1442,6 +1454,7 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
               onSend={handleSend}
               currentQuestion={currentQuestion}
               onQuickReply={handleQuickReply}
+              backendSuggestions={state.suggestedReplies}
               collectionStatus={collectionStatus}
               profile={profile}
               error={error}

@@ -25,8 +25,8 @@ import {
 import { Bubble, BubbleContent } from '@/components/ui/bubble';
 import { ChatMessage as ChatMessageItem } from './chat-message';
 import { ChatInput } from './chat-input';
-import { QuickReplies } from './quick-replies';
 import { TripConfirmation } from './trip-confirmation';
+import { Suggestion, Suggestions } from '@/components/ui/suggestion';
 import {
   Alert,
   AlertAction,
@@ -51,7 +51,8 @@ interface AssistantChatProps {
   onInputChange: (value: string) => void;
   onSend: (content: string) => void;
   currentQuestion: TripQuestion | null;
-  onQuickReply: (value: string) => void;
+  onQuickReply?: (value: string) => void;
+  backendSuggestions?: string[];
   collectionStatus: 'collecting' | 'confirming' | 'confirmed';
   profile: TripProfile;
   error: string | null;
@@ -68,7 +69,10 @@ interface AssistantChatProps {
     idempotencyKey?: string
   ) => void | Promise<void>;
   onRejectProposal?: (proposalId: string) => void | Promise<void>;
-  onReviseProposal?: (proposalId: string, feedback: string) => void | Promise<void>;
+  onReviseProposal?: (
+    proposalId: string,
+    feedback: string
+  ) => void | Promise<void>;
   onOpenItinerary?: () => void;
 }
 
@@ -82,6 +86,7 @@ export function AssistantChat({
   onSend,
   currentQuestion,
   onQuickReply,
+  backendSuggestions,
   collectionStatus,
   profile,
   error,
@@ -107,7 +112,16 @@ export function AssistantChat({
     lastRole: lastMessage?.role ?? null,
     researchStarted: research.job !== null,
     hasResearchResult,
+    backendSuggestions,
   });
+  const handleSuggestionSelect = (value: string) => {
+    if (isSending) return;
+    if (onQuickReply) {
+      onQuickReply(value);
+      return;
+    }
+    onSend(value);
+  };
   const showConfirmation = collectionStatus === 'confirming' && !isSending;
 
   return (
@@ -225,42 +239,45 @@ export function AssistantChat({
                   </MessageScrollerItem>
                 )}
 
-                {activeProposal && onApproveProposal && onRejectProposal && onReviseProposal && (
-                  <MessageScrollerItem>
-                    <ItineraryProposalCard
-                      proposal={activeProposal}
-                      isApplying={isApplyingProposal}
-                      isRejecting={isRejectingProposal}
-                      isRevising={isRevisingProposal}
-                      onApprove={onApproveProposal}
-                      onReject={onRejectProposal}
-                      onRevise={onReviseProposal}
-                      onOpenItinerary={onOpenItinerary}
-                      compact
-                    />
-                  </MessageScrollerItem>
-                )}
-
-                {suggestions.length > 0 && (
-                  <MessageScrollerItem>
-                    <div className="max-w-fit">
-                      <p className="text-muted-foreground mb-2 text-xs font-semibold tracking-wider uppercase">
-                        Suggested replies
-                      </p>
-                      <QuickReplies
-                        suggestions={suggestions}
-                        onSelect={onQuickReply}
-                        disabled={isSending}
+                {activeProposal &&
+                  onApproveProposal &&
+                  onRejectProposal &&
+                  onReviseProposal && (
+                    <MessageScrollerItem>
+                      <ItineraryProposalCard
+                        proposal={activeProposal}
+                        isApplying={isApplyingProposal}
+                        isRejecting={isRejectingProposal}
+                        isRevising={isRevisingProposal}
+                        onApprove={onApproveProposal}
+                        onReject={onRejectProposal}
+                        onRevise={onReviseProposal}
+                        onOpenItinerary={onOpenItinerary}
+                        compact
                       />
-                    </div>
-                  </MessageScrollerItem>
-                )}
+                    </MessageScrollerItem>
+                  )}
               </MessageScrollerContent>
             </MessageScrollerViewport>
             <MessageScrollerButton />
           </MessageScroller>
         </MessageScrollerProvider>
       </div>
+
+      {suggestions.length > 0 && (
+        <div className="border-border/60 bg-background/80 shrink-0 border-t px-4 pt-2 pb-1">
+          <Suggestions aria-label="Suggested responses">
+            {suggestions.map((suggestion) => (
+              <Suggestion
+                key={suggestion}
+                suggestion={suggestion}
+                disabled={isSending}
+                onClick={handleSuggestionSelect}
+              />
+            ))}
+          </Suggestions>
+        </div>
+      )}
 
       <ChatInput
         value={inputValue}
