@@ -1269,7 +1269,10 @@ function HotelCard({
   );
 }
 
-const DEFAULT_TIERS: Array<{ tier: 'budget' | 'midrange' | 'premium'; label: string }> = [
+const DEFAULT_TIERS: Array<{
+  tier: 'budget' | 'midrange' | 'premium';
+  label: string;
+}> = [
   { tier: 'budget', label: 'Budget' },
   { tier: 'midrange', label: 'Midrange' },
   { tier: 'premium', label: 'Premium' },
@@ -1436,8 +1439,8 @@ function Accommodation({
                 ) : (
                   <div className="text-muted-foreground bg-muted/30 rounded-md p-2.5 text-xs">
                     <p>
-                      No direct {tierSummary.label.toLowerCase()} properties were
-                      verified from retrieved sources.
+                      No direct {tierSummary.label.toLowerCase()} properties
+                      were verified from retrieved sources.
                     </p>
                     {tierSummary.bookingLinks.length > 0 && (
                       <ExternalLinksBar

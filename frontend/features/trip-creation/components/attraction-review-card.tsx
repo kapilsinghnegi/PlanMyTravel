@@ -88,7 +88,7 @@ export function AttractionReviewCard({
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
                 <Compass className="text-primary size-5 shrink-0" />
-                <CardTitle className="min-w-0 break-words text-xl">
+                <CardTitle className="min-w-0 text-xl break-words">
                   Curated Highlights for {destination}
                 </CardTitle>
               </div>
@@ -161,7 +161,7 @@ export function AttractionReviewCard({
                         <div className="min-w-0 flex-1">
                           <h4
                             className={cn(
-                              'break-words text-sm leading-tight font-medium',
+                              'text-sm leading-tight font-medium break-words',
                               isExcluded
                                 ? 'text-muted-foreground line-through'
                                 : 'text-foreground'
@@ -183,7 +183,7 @@ export function AttractionReviewCard({
                         <div className="flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1">
                           <Badge
                             variant="outline"
-                            className="max-w-full whitespace-normal text-[10px] font-normal capitalize"
+                            className="max-w-full text-[10px] font-normal whitespace-normal capitalize"
                           >
                             {candidate.category}
                           </Badge>
@@ -236,7 +236,7 @@ export function AttractionReviewCard({
                           <div className="pt-0.5">
                             <Badge
                               variant="secondary"
-                              className="h-auto max-w-full whitespace-normal text-left text-[10px] font-normal leading-snug"
+                              className="h-auto max-w-full text-left text-[10px] leading-snug font-normal whitespace-normal"
                             >
                               {candidate.matchReasons[0]}
                             </Badge>
@@ -297,7 +297,7 @@ export function AttractionReviewCard({
           </div>
         </CardContent>
 
-        <CardFooter className="bg-muted/20 flex flex-col-reverse gap-3 border-t px-4 py-4 @md:flex-row @md:items-center @md:justify-between sm:px-6">
+        <CardFooter className="bg-muted/20 flex flex-col-reverse gap-3 border-t px-4 py-4 sm:px-6 @md:flex-row @md:items-center @md:justify-between">
           <p className="text-muted-foreground min-w-0 text-xs">
             {includedCount} attractions selected ({mustVisitCount} marked
             must-visit)

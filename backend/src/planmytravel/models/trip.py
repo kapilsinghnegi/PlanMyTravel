@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from planmytravel.models.conversation import Conversation
     from planmytravel.models.itinerary import Itinerary, ItineraryGenerationJob
     from planmytravel.models.research import ResearchJob, ResearchResult
+    from planmytravel.models.sharing import TripShareLink
     from planmytravel.models.user import User
 
 
@@ -130,6 +131,11 @@ class Trip(TimestampMixin, Base):
     itinerary_jobs: Mapped[list["ItineraryGenerationJob"]] = relationship(
         back_populates="trip",
         cascade="all, delete-orphan",
+    )
+    share_links: Mapped[list["TripShareLink"]] = relationship(
+        back_populates="trip",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
     )
 
     __table_args__ = (

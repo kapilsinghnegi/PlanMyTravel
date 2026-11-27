@@ -3,7 +3,10 @@
 import * as React from 'react';
 import { Compass, User } from 'lucide-react';
 
-import type { ChatMessage as ChatMessageType, ResearchSource } from '@/features/trip-creation/types';
+import type {
+  ChatMessage as ChatMessageType,
+  ResearchSource,
+} from '@/features/trip-creation/types';
 import {
   Message,
   MessageAvatar,
@@ -18,7 +21,10 @@ interface ChatMessageProps {
   message: ChatMessageType;
 }
 
-function renderContentWithCitations(content: string, sources?: ResearchSource[]) {
+function renderContentWithCitations(
+  content: string,
+  sources?: ResearchSource[]
+) {
   if (!sources || sources.length === 0) {
     return content;
   }
@@ -79,7 +85,7 @@ export function ChatMessage({ message }: ChatMessageProps) {
       >
         {!isUser ? <Compass size={16} /> : <User size={16} />}
       </MessageAvatar>
-      <MessageContent className="min-w-0 max-w-full">
+      <MessageContent className="max-w-full min-w-0">
         <Bubble
           align={isUser ? 'end' : 'start'}
           variant={isUser ? 'muted' : 'outline'}

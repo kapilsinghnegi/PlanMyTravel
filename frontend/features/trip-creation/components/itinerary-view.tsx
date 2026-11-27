@@ -11,8 +11,8 @@ import {
   CheckCircle2,
   Clock,
   Compass,
-  Download,
   Edit2,
+  FileDown,
   History,
   Lock,
   MapPin,
@@ -68,7 +68,7 @@ import {
 import {
   approveItineraryProposal,
   createItineraryProposal,
-  exportItineraryVersion,
+  downloadTripPdf,
   finalizeItinerary,
   getActiveItinerary,
   getItineraryPublicationStatus,
@@ -82,9 +82,11 @@ import {
   saveItineraryCheckpoint,
   startItineraryGeneration,
   submitAttractionReview,
+  triggerBrowserFileDownload,
   TripApiError,
   userFacingApiError,
 } from '@/features/trip-creation/services/trip-api';
+import { notify } from '@/lib/notifications';
 import type { ResearchState } from '@/features/trip-creation/types';
 import type {
   ApiEditOperation,
@@ -120,6 +122,7 @@ interface ItineraryViewProps {
   isRejectingProposal?: boolean;
   isRevisingProposal?: boolean;
   itineraryVersionKey?: number;
+  initialItinerary?: Itinerary | null;
   onProposalCreated?: (proposal: ItineraryEditProposal) => void;
   onApproveProposal?: (
     proposalId: string,
@@ -158,6 +161,7 @@ export function ItineraryView({
   isRejectingProposal = false,
   isRevisingProposal = false,
   itineraryVersionKey = 0,
+  initialItinerary = null,
   onProposalCreated,
   onApproveProposal,
   onRejectProposal,
@@ -168,8 +172,10 @@ export function ItineraryView({
   const { hasResult } = researchViewState(research);
   const destination = research.result?.destination || 'your destination';
 
-  const [itinerary, setItinerary] = useState<Itinerary | null>(null);
-  const [draftItinerary, setDraftItinerary] = useState<Itinerary | null>(null);
+  const [itinerary, setItinerary] = useState<Itinerary | null>(initialItinerary);
+  const [draftItinerary, setDraftItinerary] = useState<Itinerary | null>(
+    initialItinerary
+  );
   const [pendingOps, setPendingOps] = useState<
     Array<{ op: ApiEditOperation; tempId?: string }>
   >([]);
@@ -184,7 +190,7 @@ export function ItineraryView({
   const hasAuthIdentity = Boolean(isAuthenticated || guestSessionId);
   const [job, setJob] = useState<ItineraryJob | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(
-    Boolean(tripId && hasAuthIdentity)
+    initialItinerary ? false : Boolean(tripId && hasAuthIdentity)
   );
   const [isStartingJob, setIsStartingJob] = useState<boolean>(false);
   const [isSubmittingReview, setIsSubmittingReview] = useState<boolean>(false);
@@ -197,7 +203,7 @@ export function ItineraryView({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [isTogglingLifecycle, setIsTogglingLifecycle] = useState(false);
   const [isCheckpointing, setIsCheckpointing] = useState(false);
-  const [isExporting, setIsExporting] = useState(false);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
 
   // Conversational AI edit prompt bar
   const [aiEditPrompt, setAiEditPrompt] = useState('');
@@ -642,34 +648,30 @@ export function ItineraryView({
     }
   };
 
-  const handleExportVersion = async () => {
-    if (!tripId || !hasAuthIdentity || !itinerary) return;
-    setIsExporting(true);
+  const handleExportPdfVersion = async () => {
+    if (!tripId || !hasAuthIdentity || !itinerary || isExportingPdf) return;
+    setIsExportingPdf(true);
     setError(null);
     try {
-      const exported = await exportItineraryVersion(
-        tripId,
-        itinerary.id,
-        guestSessionId
-      );
-      const blob = new Blob([JSON.stringify(exported, null, 2)], {
-        type: 'application/json',
+      const { blob, filename } = await downloadTripPdf(tripId, {
+        itineraryId: itinerary.id,
+        guestSessionId,
       });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `itinerary-v${exported.version_number}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-      setSaveNotice(
-        `Exported version v${exported.version_number} (${
-          exported.is_currently_finalized ? 'Finalized' : 'Draft'
-        }).`
-      );
+      triggerBrowserFileDownload(blob, filename);
+      setSaveNotice(`Downloaded PDF for version v${itinerary.versionNumber}.`);
+      notify.success({
+        title: 'PDF downloaded',
+        description: filename,
+      });
     } catch (err) {
-      setError(userFacingApiError(err));
+      const msg = userFacingApiError(err);
+      setError(msg);
+      notify.error({
+        title: 'PDF export failed',
+        description: msg,
+      });
     } finally {
-      setIsExporting(false);
+      setIsExportingPdf(false);
     }
   };
 
@@ -1092,12 +1094,14 @@ export function ItineraryView({
               type="button"
               variant="outline"
               size="sm"
-              disabled={isExporting}
-              onClick={() => void handleExportVersion()}
+              disabled={isExportingPdf}
+              onClick={() => void handleExportPdfVersion()}
               className="shrink-0 gap-1.5"
             >
-              <Download className="size-3.5" />
-              Export v{itinerary.versionNumber}
+              <FileDown className="size-3.5" />
+              {isExportingPdf
+                ? 'Exporting PDF...'
+                : `PDF v${itinerary.versionNumber}`}
             </Button>
             {hasResult &&
               !isJobRunning &&

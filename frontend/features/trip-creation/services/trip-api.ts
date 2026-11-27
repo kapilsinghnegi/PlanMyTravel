@@ -4,12 +4,16 @@ import {
 } from '@/lib/auth/client';
 import type {
   ApiClaimGuestTripsResponse,
+  ApiCreateShareLinkResponse,
   ApiCreateTripResponse,
   ApiDeleteTripResponse,
   ApiGuestTripsPreviewResponse,
   ApiMessage,
   ApiResearchJob,
   ApiResearchResponse,
+  ApiShareLink,
+  ApiShareLinkListResponse,
+  ApiSharedTripResponse,
   ApiTripLifecycleStatus,
   ApiTripListResponse,
   ApiTripState,
@@ -1290,6 +1294,147 @@ export async function submitAttractionReview(
     }
   );
   return mapItineraryJobResponse(response);
+}
+
+function parseFilenameFromContentDisposition(
+  headerValue: string | null,
+  fallback: string
+): string {
+  if (!headerValue) {
+    return fallback;
+  }
+  const quotedMatch = /filename="([^"]+)"/i.exec(headerValue);
+  if (quotedMatch?.[1]) {
+    return quotedMatch[1];
+  }
+  const plainMatch = /filename=([^;]+)/i.exec(headerValue);
+  if (plainMatch?.[1]) {
+    return plainMatch[1].trim();
+  }
+  return fallback;
+}
+
+export async function downloadTripPdf(
+  tripId: string,
+  options: {
+    itineraryId?: string | null;
+    guestSessionId?: string | null;
+    signal?: AbortSignal;
+  } = {}
+): Promise<{ blob: Blob; filename: string }> {
+  const query = options.itineraryId
+    ? `?itinerary_id=${encodeURIComponent(options.itineraryId)}`
+    : '';
+  const path = `/trips/${tripId}/export/pdf${query}`;
+  let refreshedJwt = false;
+  let overrideBearerToken: string | null = null;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const { headers: authHeaders, usedBearer } = await resolveAuthHeaders({
+      guestSessionId: options.guestSessionId,
+      bearerToken: overrideBearerToken !== null ? overrideBearerToken : undefined,
+      method: 'GET',
+    });
+
+    const response = await fetch(`${API_BASE_URL}${path}`, {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store',
+      signal: options.signal,
+      headers: {
+        Accept: 'application/pdf',
+        ...authHeaders,
+      },
+    });
+
+    if (!response.ok) {
+      const error = await parseError(response);
+      if (error.status === 401 && usedBearer && !refreshedJwt) {
+        refreshedJwt = true;
+        const nextToken = await getAuthenticatedBearerToken(true);
+        if (nextToken) {
+          overrideBearerToken = nextToken;
+          continue;
+        }
+        clearAuthTokenCache();
+      }
+      throw error;
+    }
+
+    const blob = await response.blob();
+    const filename = parseFilenameFromContentDisposition(
+      response.headers?.get?.('content-disposition') ?? null,
+      'planmytravel-itinerary.pdf'
+    );
+    return { blob, filename };
+  }
+
+  throw new TripApiError('Could not download trip PDF.', 500);
+}
+
+export function triggerBrowserFileDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+export async function createTripShareLink(
+  tripId: string,
+  payload: { label?: string | null; expires_in_hours?: number | null } = {}
+): Promise<ApiCreateShareLinkResponse> {
+  return request<ApiCreateShareLinkResponse>(`/trips/${tripId}/shares`, {
+    method: 'POST',
+    authMode: 'user',
+    body: {
+      label: payload.label ?? null,
+      expires_in_hours: payload.expires_in_hours ?? null,
+    },
+  });
+}
+
+export async function listTripShareLinks(
+  tripId: string
+): Promise<ApiShareLinkListResponse> {
+  return request<ApiShareLinkListResponse>(`/trips/${tripId}/shares`, {
+    method: 'GET',
+    authMode: 'user',
+  });
+}
+
+export async function revokeTripShareLink(
+  tripId: string,
+  shareId: string
+): Promise<ApiShareLink> {
+  return request<ApiShareLink>(`/trips/${tripId}/shares/${shareId}`, {
+    method: 'DELETE',
+    authMode: 'user',
+  });
+}
+
+export async function getSharedTrip(
+  token: string,
+  signal?: AbortSignal
+): Promise<ApiSharedTripResponse> {
+  const response = await fetch(
+    `${API_BASE_URL}/shared-trips/${encodeURIComponent(token)}`,
+    {
+      method: 'GET',
+      cache: 'no-store',
+      signal,
+      headers: {
+        Accept: 'application/json',
+      },
+    }
+  );
+  if (!response.ok) {
+    throw await parseError(response);
+  }
+  return (await response.json()) as ApiSharedTripResponse;
 }
 
 const SAFE_ERROR_MESSAGES: Record<string, string> = {

@@ -109,6 +109,11 @@ class Settings(BaseSettings):
     rate_limit_itinerary_window_seconds: int = Field(default=60, ge=1)
     rate_limit_auth_limit: int = Field(default=20, ge=1)
     rate_limit_auth_window_seconds: int = Field(default=60, ge=1)
+    rate_limit_export_limit: int = Field(default=20, ge=1)
+    rate_limit_export_window_seconds: int = Field(default=60, ge=1)
+    rate_limit_shared_trip_limit: int = Field(default=30, ge=1)
+    rate_limit_shared_trip_window_seconds: int = Field(default=60, ge=1)
+    share_links_max_per_trip: int = Field(default=25, ge=1, le=200)
 
     # LangGraph checkpoint retention
     checkpoint_retention_keep_latest: int = Field(default=10, ge=1)

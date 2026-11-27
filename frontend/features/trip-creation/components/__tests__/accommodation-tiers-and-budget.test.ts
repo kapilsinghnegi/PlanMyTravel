@@ -177,7 +177,8 @@ function makeApiContent(
       remaining_budget: 23400,
       accommodation_estimate: 9600,
       budget_fit: 'within_budget',
-      budget_fit_explanation: 'Comfortably within your 50,000 INR total budget.',
+      budget_fit_explanation:
+        'Comfortably within your 50,000 INR total budget.',
       nights: 2,
       rooms: 1,
       travellers: 2,
@@ -222,7 +223,9 @@ describe('ResearchResults accommodation tiers and total trip budget UI', () => {
     expect(html).toContain('Per-person equivalent (informational)');
     expect(html).toContain('Total trip budget');
     expect(html).toContain('Within budget');
-    expect(html).toContain('https://www.booking.com/searchresults.html?ss=Ahmedabad');
+    expect(html).toContain(
+      'https://www.booking.com/searchresults.html?ss=Ahmedabad'
+    );
   });
 
   it('renders over-budget shortfall, adjustment tips, and empty pricing fallback cleanly', () => {

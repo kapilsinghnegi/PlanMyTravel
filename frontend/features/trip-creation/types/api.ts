@@ -712,3 +712,241 @@ export interface ApiResearchResponse {
   attraction_selections?: ApiAttractionSelectionStatus[];
   operation_outcome?: ApiResearchOperationOutcome | null;
 }
+
+export type ApiShareLinkStatus = 'active' | 'expired' | 'revoked';
+
+export interface ApiShareLink {
+  id: string;
+  trip_id: string;
+  label: string | null;
+  status: ApiShareLinkStatus;
+  created_at: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  last_accessed_at: string | null;
+  access_count: number;
+}
+
+export interface ApiCreateShareLinkResponse extends ApiShareLink {
+  share_token: string;
+  share_url: string;
+}
+
+export interface ApiShareLinkListResponse {
+  links: ApiShareLink[];
+}
+
+export interface ApiSharedExternalLink {
+  label: string;
+  url: string;
+  provider: string;
+}
+
+export interface ApiSharedTripOverview {
+  display_name: string;
+  destination: string | null;
+  departure_location: string | null;
+  duration_days: number | null;
+  duration_nights: number | null;
+  travel_dates: ApiTravelDates | null;
+  travellers: number | null;
+  rooms: number | null;
+  travel_style: string | null;
+  accommodation_preference: string | null;
+  interests: string[];
+  special_requirements: string[];
+  stated_budget: ApiBudget | null;
+}
+
+export interface ApiSharedBudgetBreakdownItem {
+  category: string;
+  amount: number | null;
+  amount_min: number | null;
+  amount_max: number | null;
+  currency: string | null;
+  scope: string;
+  pricing_basis: string | null;
+  price_source: string | null;
+  confidence_status: ApiDataConfidence | null;
+  calculation_label: string | null;
+  assumption_note: string | null;
+  is_missing: boolean;
+  note: string | null;
+}
+
+export interface ApiSharedItineraryBudgetSummary {
+  total_estimated_cost: number | null;
+  per_person_estimate: number | null;
+  budget_limit: number | null;
+  currency: string;
+  completeness_status: string;
+  is_within_budget: boolean | null;
+  deviation_amount: number;
+  remaining_budget: number | null;
+  nights: number | null;
+  rooms: number | null;
+  travellers: number;
+  assumptions: string[];
+  missing_categories: string[];
+  explanation: string | null;
+  suggestions: string[];
+  breakdown: ApiSharedBudgetBreakdownItem[];
+}
+
+export interface ApiSharedResearchBudgetSummary {
+  currency: string | null;
+  total_estimate: number | null;
+  per_person_estimate: number | null;
+  stated_budget: ApiResearchStatedBudget | null;
+  within_budget: boolean | null;
+  completeness_status: ApiBudgetCompleteness;
+  missing_categories: string[];
+  remaining_budget: number | null;
+  shortfall_amount: number | null;
+  accommodation_estimate: number | null;
+  accommodation_estimate_min: number | null;
+  accommodation_estimate_max: number | null;
+  budget_fit: ApiBudgetFitStatus;
+  budget_fit_explanation: string | null;
+  adjustment_suggestions: string[];
+  assumptions: string[];
+  nights: number | null;
+  rooms: number | null;
+  travellers: number | null;
+  breakdown: ApiSharedBudgetBreakdownItem[];
+  notes: string[];
+}
+
+export interface ApiSharedHotelOption {
+  name: string;
+  area: string | null;
+  address: string | null;
+  accommodation_type: string;
+  description: string | null;
+  room_info: string | null;
+  price_per_night: number | null;
+  currency: string | null;
+  price_range_min: number | null;
+  price_range_max: number | null;
+  total_stay_price: number | null;
+  total_stay_price_min: number | null;
+  total_stay_price_max: number | null;
+  nights: number | null;
+  price_status: ApiBookingPriceStatus;
+  price_note: string | null;
+  taxes_note: string | null;
+  tier: ApiAccommodationTier | null;
+  budget_fit: ApiBudgetFitStatus | null;
+  budget_fit_note: string | null;
+  rating: number | null;
+  review_count: number | null;
+  provider: string | null;
+  listing_url: string | null;
+  booking_links: ApiSharedExternalLink[];
+  confidence_status: ApiDataConfidence;
+  is_selected: boolean;
+}
+
+export interface ApiSharedAccommodationTier {
+  tier: ApiAccommodationTier;
+  label: string;
+  nightly_min: number | null;
+  nightly_max: number | null;
+  total_stay_min: number | null;
+  total_stay_max: number | null;
+  currency: string | null;
+  nights: number;
+  rooms: number;
+  guests: number;
+  price_status: ApiBookingPriceStatus;
+  confidence_status: ApiDataConfidence;
+  option_count: number;
+  recommended_option_name: string | null;
+  is_recommended_tier: boolean;
+  budget_fit: ApiBudgetFitStatus;
+  is_estimated: boolean;
+  explanation: string;
+  assumptions: string[];
+  booking_links: ApiSharedExternalLink[];
+}
+
+export interface ApiSharedAccommodation {
+  overview: string | null;
+  recommended_tier: ApiAccommodationTier | null;
+  tier_recommendation_reason: string | null;
+  tiers: ApiSharedAccommodationTier[];
+  hotels: ApiSharedHotelOption[];
+}
+
+export interface ApiSharedItineraryActivity {
+  order_index: number;
+  title: string;
+  description: string | null;
+  activity_type: string;
+  start_time: string | null;
+  end_time: string | null;
+  duration_minutes: number | null;
+  location_name: string | null;
+  location_address: string | null;
+  cost_amount: number | null;
+  currency: string | null;
+}
+
+export interface ApiSharedItineraryDay {
+  day_number: number;
+  date: string | null;
+  title: string;
+  description: string | null;
+  notes: string | null;
+  theme: string | null;
+  geographic_zone: string | null;
+  activities: ApiSharedItineraryActivity[];
+}
+
+export interface ApiSharedItinerary {
+  version_number: number;
+  status: string;
+  title: string;
+  description: string | null;
+  total_cost: number | null;
+  currency: string;
+  finalized_at: string | null;
+  days: ApiSharedItineraryDay[];
+  budget_analysis: ApiSharedItineraryBudgetSummary | null;
+  warnings: string[];
+}
+
+export interface ApiSharedPracticalInfo {
+  visa: string | null;
+  safety: string | null;
+  health: string | null;
+  money: string | null;
+  connectivity: string | null;
+  local_customs: string | null;
+  best_time_to_visit: string | null;
+  packing: string | null;
+}
+
+export interface ApiSharedSource {
+  title: string;
+  url: string;
+  domain: string;
+  verification: string;
+}
+
+export interface ApiSharedTripResponse {
+  is_read_only: true;
+  shared_at: string;
+  expires_at: string | null;
+  overview: ApiSharedTripOverview;
+  research_overview: string | null;
+  highlights: string[];
+  budget: ApiSharedResearchBudgetSummary | null;
+  accommodation: ApiSharedAccommodation | null;
+  itinerary: ApiSharedItinerary | null;
+  practical_info: ApiSharedPracticalInfo | null;
+  research_notes: string[];
+  sources: ApiSharedSource[];
+  last_researched_at: string | null;
+  pricing_disclaimer: string;
+}

@@ -25,6 +25,7 @@ from planmytravel.models.research import (
     ResearchResult,
 )
 from planmytravel.models.security import GuestSession, RateLimitCounter
+from planmytravel.models.sharing import TripShareLink
 from planmytravel.models.trip import Trip, TripStatus
 from planmytravel.models.usage import AIUsageLog
 from planmytravel.models.user import User
@@ -58,6 +59,7 @@ __all__ = [
     "ResearchJobStatus",
     "ResearchResult",
     "Trip",
+    "TripShareLink",
     "TripStatus",
     "User",
 ]

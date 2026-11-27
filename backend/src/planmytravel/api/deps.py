@@ -32,7 +32,9 @@ from planmytravel.models.user import User
 from planmytravel.repositories.users import UserRepository
 from planmytravel.services.auth_service import AuthService
 from planmytravel.services.itinerary_service import ItineraryService
+from planmytravel.services.pdf_export_service import TripPdfExportService
 from planmytravel.services.research_service import ResearchService
+from planmytravel.services.sharing_service import TripSharingService
 from planmytravel.services.trip_service import TripService
 
 
@@ -241,6 +243,20 @@ def get_itinerary_service(
     return ItineraryService(session=session, settings=settings, editor_agent=editor_agent)
 
 
+def get_pdf_export_service(
+    session: Annotated[AsyncSession, Depends(get_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> TripPdfExportService:
+    return TripPdfExportService(session=session, settings=settings)
+
+
+def get_sharing_service(
+    session: Annotated[AsyncSession, Depends(get_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> TripSharingService:
+    return TripSharingService(session=session, settings=settings)
+
+
 def get_rate_limiter(
     request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
@@ -266,3 +282,5 @@ AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
 TripServiceDep = Annotated[TripService, Depends(get_trip_service)]
 ResearchServiceDep = Annotated[ResearchService, Depends(get_research_service)]
 ItineraryServiceDep = Annotated[ItineraryService, Depends(get_itinerary_service)]
+PdfExportServiceDep = Annotated[TripPdfExportService, Depends(get_pdf_export_service)]
+TripSharingServiceDep = Annotated[TripSharingService, Depends(get_sharing_service)]

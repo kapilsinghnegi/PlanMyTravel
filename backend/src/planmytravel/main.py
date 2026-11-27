@@ -68,6 +68,7 @@ def create_app() -> FastAPI:
             "X-Requested-With",
         ],
         expose_headers=[
+            "Content-Disposition",
             "Retry-After",
             "X-RateLimit-Limit",
             "X-RateLimit-Remaining",

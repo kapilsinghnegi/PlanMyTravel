@@ -9,12 +9,14 @@ import {
 } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { Info, Menu, Moon, Sun } from 'lucide-react';
+import { Download, Info, Menu, Moon, Share2, Sun } from 'lucide-react';
 import { useTheme } from 'next-themes';
 
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Spinner } from '@/components/ui/spinner';
 import { TripSidebar } from '@/features/trip-creation/components/trip-sidebar';
+import { TripShareDialog } from '@/features/trip-creation/components/trip-share-dialog';
 import { AssistantChat } from '@/features/trip-creation/components/assistant-chat';
 import { TripContextPanel } from '@/features/trip-creation/components/trip-context-panel';
 import {
@@ -43,6 +45,7 @@ import {
   clearServerGuestSession,
   clearStoredTripId,
   createTrip,
+  downloadTripPdf,
   getGuestSessionStatus,
   getLatestResearch,
   getStoredGuestSessionId,
@@ -59,6 +62,7 @@ import {
   startResearch,
   storeGuestSessionId,
   storeTripId,
+  triggerBrowserFileDownload,
   TripApiError,
   updateAttractionSelection,
   userFacingApiError,
@@ -73,6 +77,7 @@ import {
 } from '@/features/trip-creation/services/trip-cache';
 import { GuestClaimPrompt } from '@/features/auth/components/guest-claim-prompt';
 import { authClient, clearAuthTokenCache } from '@/lib/auth/client';
+import { notify } from '@/lib/notifications';
 import { mapItineraryProposalResponse } from '@/features/trip-creation/services/itinerary-mapping';
 import {
   clearOperationNotificationsForSession,
@@ -254,6 +259,9 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [contextPanelOpen, setContextPanelOpen] = useState(false);
+  const [shareDialogOpen, setShareDialogOpen] = useState(false);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const exportingPdfRef = useRef(false);
   const [inputValue, setInputValue] = useState('');
   const [state, setState] = useState<WorkspaceState>(() =>
     initialWorkspaceState(tripId)
@@ -802,6 +810,32 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
     requestEpochRef.current += 1;
     void loadTripWorkspace(tripId, requestEpochRef.current, sessionUserId);
   }, [loadTripWorkspace, sessionUserId, tripId]);
+
+  const handleExportPdf = useCallback(async () => {
+    if (!tripId || exportingPdfRef.current) return;
+    const current = stateRef.current;
+    if (!current.isAuthenticated && !current.guestSessionId) return;
+    exportingPdfRef.current = true;
+    setIsExportingPdf(true);
+    try {
+      const { blob, filename } = await downloadTripPdf(tripId, {
+        guestSessionId: current.guestSessionId,
+      });
+      triggerBrowserFileDownload(blob, filename);
+      notify.success({
+        title: 'PDF downloaded',
+        description: filename,
+      });
+    } catch (err) {
+      notify.error({
+        title: 'PDF export failed',
+        description: userFacingApiError(err),
+      });
+    } finally {
+      exportingPdfRef.current = false;
+      setIsExportingPdf(false);
+    }
+  }, [tripId]);
 
   const handleStopStreaming = useCallback(() => {
     if (abortControllerRef.current) {
@@ -1387,6 +1421,42 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
             </div>
 
             <div className="ml-auto flex items-center gap-2">
+              {!isLoading && !notFound && !loadError && (
+                <>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={isExportingPdf}
+                    onClick={() => void handleExportPdf()}
+                    aria-label="Export trip PDF"
+                    className="gap-1.5 rounded-full"
+                  >
+                    {isExportingPdf ? (
+                      <>
+                        <Spinner />
+                        <span className="hidden sm:inline">Exporting...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="size-4" />
+                        <span className="hidden sm:inline">Export PDF</span>
+                      </>
+                    )}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setShareDialogOpen(true)}
+                    aria-label="Share trip"
+                    className="gap-1.5 rounded-full"
+                  >
+                    <Share2 className="size-4" />
+                    <span className="hidden sm:inline">Share</span>
+                  </Button>
+                </>
+              )}
               <ThemeToggle />
               <button
                 type="button"
@@ -1544,6 +1614,13 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
           )}
         </main>
       </div>
+      <TripShareDialog
+        open={shareDialogOpen}
+        onOpenChange={setShareDialogOpen}
+        tripId={tripId}
+        tripName={state.displayName}
+        isAuthenticated={isAuthenticated}
+      />
     </div>
   );
 }
