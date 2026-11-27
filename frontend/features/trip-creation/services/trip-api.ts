@@ -43,11 +43,22 @@ const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, '') ??
   'http://localhost:8000/api/v1';
 
-const GUEST_SESSION_STORAGE_KEY = 'planmytravel:guest-session-id';
+const LEGACY_GUEST_SESSION_STORAGE_KEY = 'planmytravel:guest-session-id';
 const TRIP_STORAGE_KEY = 'planmytravel:trip-id';
 const REQUEST_TIMEOUT_MS = 75_000;
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const STATE_CHANGING_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
+
+let inMemoryGuestSessionId: string | null = null;
+let inMemoryCsrfToken: string | null = null;
+
+export interface GuestSessionStatus {
+  active: boolean;
+  guest_session_id: string | null;
+  csrf_token: string | null;
+  expires_at: string | null;
+}
 
 export class TripApiError extends Error {
   readonly status: number;
@@ -61,48 +72,54 @@ export class TripApiError extends Error {
   }
 }
 
+function readCsrfCookie(): string | null {
+  if (typeof document === 'undefined') {
+    return null;
+  }
+  const cookies = document.cookie ? document.cookie.split(';') : [];
+  for (const part of cookies) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith('pmt_csrf=')) {
+      const value = decodeURIComponent(trimmed.slice('pmt_csrf='.length));
+      if (value) return value;
+    }
+  }
+  return null;
+}
+
+function captureCsrfFromResponse(response: Response): void {
+  const token = response.headers?.get?.('x-csrf-token');
+  if (token && token.trim()) {
+    inMemoryCsrfToken = token.trim();
+  }
+}
+
 export function getStoredGuestSessionId(): string | null {
   if (typeof window === 'undefined') {
     return null;
   }
-  const value = window.localStorage.getItem(GUEST_SESSION_STORAGE_KEY);
-  if (!value) {
-    return null;
-  }
-  if (!UUID_PATTERN.test(value)) {
-    window.localStorage.removeItem(GUEST_SESSION_STORAGE_KEY);
-    return null;
-  }
-  return value;
+  return inMemoryGuestSessionId;
 }
 
 export function storeGuestSessionId(guestSessionId: string): void {
   if (typeof window === 'undefined') {
     return;
   }
-  window.localStorage.setItem(GUEST_SESSION_STORAGE_KEY, guestSessionId);
+  if (UUID_PATTERN.test(guestSessionId)) {
+    inMemoryGuestSessionId = guestSessionId;
+  }
 }
 
 export function clearGuestSessionId(): void {
-  if (typeof window === 'undefined') {
-    return;
+  inMemoryGuestSessionId = null;
+  inMemoryCsrfToken = null;
+  if (typeof window !== 'undefined') {
+    window.localStorage.removeItem(LEGACY_GUEST_SESSION_STORAGE_KEY);
   }
-  window.localStorage.removeItem(GUEST_SESSION_STORAGE_KEY);
 }
 
 export function ensureGuestSessionId(): string {
-  const existing = getStoredGuestSessionId();
-  if (existing) {
-    return existing;
-  }
-  const generated =
-    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID()
-      : '00000000-0000-4000-8000-000000000000'.replace(/[0]/g, () =>
-          Math.floor(Math.random() * 16).toString(16)
-        );
-  storeGuestSessionId(generated);
-  return generated;
+  return inMemoryGuestSessionId ?? '';
 }
 
 export function getStoredTripId(): string | null {
@@ -181,6 +198,7 @@ async function resolveAuthHeaders(options: {
   authMode?: 'auto' | 'user' | 'guest';
   bearerToken?: string | null;
   forceRefresh?: boolean;
+  method?: string;
 }): Promise<{ headers: Record<string, string>; usedBearer: boolean }> {
   const mode = options.authMode ?? 'auto';
   if (mode !== 'guest') {
@@ -203,17 +221,133 @@ async function resolveAuthHeaders(options: {
     }
   }
 
-  const guestId =
-    options.guestSessionId !== undefined
-      ? options.guestSessionId
-      : getStoredGuestSessionId();
-  if (guestId) {
-    return {
-      headers: { 'X-Guest-Session-Id': guestId },
-      usedBearer: false,
-    };
+  const headers: Record<string, string> = {};
+  const method = (options.method ?? 'GET').toUpperCase();
+  if (STATE_CHANGING_METHODS.has(method)) {
+    const csrf = inMemoryCsrfToken || readCsrfCookie();
+    if (csrf) {
+      headers['X-CSRF-Token'] = csrf;
+    }
   }
-  return { headers: {}, usedBearer: false };
+  return { headers, usedBearer: false };
+}
+
+export async function getGuestSessionStatus(): Promise<GuestSessionStatus> {
+  const legacyId =
+    typeof window !== 'undefined'
+      ? window.localStorage.getItem(LEGACY_GUEST_SESSION_STORAGE_KEY)
+      : null;
+  if (typeof window !== 'undefined' && legacyId !== null) {
+    window.localStorage.removeItem(LEGACY_GUEST_SESSION_STORAGE_KEY);
+  }
+
+  try {
+    const res = await fetch(`${API_BASE_URL}/auth/guest-session`, {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+    });
+    captureCsrfFromResponse(res);
+    if (res.ok) {
+      const data = (await res.json()) as GuestSessionStatus;
+      if (data.active && data.guest_session_id) {
+        inMemoryGuestSessionId = data.guest_session_id;
+        if (data.csrf_token) {
+          inMemoryCsrfToken = data.csrf_token;
+        }
+        return data;
+      }
+    }
+  } catch {
+    // Ignore transient errors and attempt legacy migration if applicable.
+  }
+
+  if (legacyId && UUID_PATTERN.test(legacyId)) {
+    try {
+      const migRes = await fetch(
+        `${API_BASE_URL}/auth/guest-session/migrate`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          cache: 'no-store',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ legacy_guest_session_id: legacyId }),
+        }
+      );
+      captureCsrfFromResponse(migRes);
+      if (migRes.ok) {
+        const migrated = (await migRes.json()) as GuestSessionStatus;
+        if (migrated.active && migrated.guest_session_id) {
+          inMemoryGuestSessionId = migrated.guest_session_id;
+          if (migrated.csrf_token) {
+            inMemoryCsrfToken = migrated.csrf_token;
+          }
+          return migrated;
+        }
+      }
+    } catch {
+      // Migration disabled or ineligible; fall through cleanly.
+    }
+  }
+
+  inMemoryGuestSessionId = null;
+  inMemoryCsrfToken = null;
+  return {
+    active: false,
+    guest_session_id: null,
+    csrf_token: null,
+    expires_at: null,
+  };
+}
+
+export async function ensureServerGuestSession(): Promise<GuestSessionStatus> {
+  const existing = await getGuestSessionStatus();
+  if (existing.active) {
+    return existing;
+  }
+  const response = await fetch(`${API_BASE_URL}/auth/guest-session`, {
+    method: 'POST',
+    credentials: 'include',
+    cache: 'no-store',
+    headers: { Accept: 'application/json' },
+  });
+  captureCsrfFromResponse(response);
+  if (!response.ok) {
+    throw await parseError(response);
+  }
+  const data = (await response.json()) as GuestSessionStatus;
+  if (data.active && data.guest_session_id) {
+    inMemoryGuestSessionId = data.guest_session_id;
+    if (data.csrf_token) {
+      inMemoryCsrfToken = data.csrf_token;
+    }
+  }
+  return data;
+}
+
+export async function clearServerGuestSession(): Promise<void> {
+  try {
+    const csrf = inMemoryCsrfToken || readCsrfCookie();
+    if (csrf) {
+      await fetch(`${API_BASE_URL}/auth/guest-session`, {
+        method: 'DELETE',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: {
+          Accept: 'application/json',
+          'X-CSRF-Token': csrf,
+        },
+      });
+    }
+  } catch {
+    // Best-effort server revocation
+  } finally {
+    clearGuestSessionId();
+  }
 }
 
 async function request<T>(
@@ -223,6 +357,7 @@ async function request<T>(
   const retries = options.retries ?? 0;
   let lastError: TripApiError | null = null;
   let refreshedJwt = false;
+  let refreshedCsrf = false;
   let overrideBearerToken: string | null = null;
 
   for (let attempt = 0; attempt <= retries; attempt += 1) {
@@ -240,6 +375,7 @@ async function request<T>(
     options.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
     try {
+      const method = options.method ?? 'GET';
       const { headers: authHeaders, usedBearer } = await resolveAuthHeaders({
         guestSessionId: options.guestSessionId,
         authMode: options.authMode,
@@ -248,6 +384,7 @@ async function request<T>(
             ? overrideBearerToken
             : options.bearerToken,
         forceRefresh: false,
+        method,
       });
 
       const headers: Record<string, string> = {
@@ -259,13 +396,15 @@ async function request<T>(
       }
 
       const response = await fetch(`${API_BASE_URL}${path}`, {
-        method: options.method ?? 'GET',
+        method,
+        credentials: 'include',
         headers,
         body:
           options.body === undefined ? undefined : JSON.stringify(options.body),
         signal: controller.signal,
         cache: 'no-store',
       });
+      captureCsrfFromResponse(response);
 
       if (!response.ok) {
         const error = await parseError(response);
@@ -280,6 +419,19 @@ async function request<T>(
           }
           clearAuthTokenCache();
         }
+        if (
+          error.status === 403 &&
+          error.code === 'csrf_validation_failed' &&
+          !usedBearer &&
+          !refreshedCsrf
+        ) {
+          refreshedCsrf = true;
+          const refreshedStatus = await getGuestSessionStatus();
+          if (refreshedStatus.active && refreshedStatus.csrf_token) {
+            attempt -= 1;
+            continue;
+          }
+        }
         if (attempt < retries && isRetryableStatus(error.status)) {
           continue;
         }
@@ -290,7 +442,22 @@ async function request<T>(
         return undefined as T;
       }
 
-      return (await response.json()) as T;
+      const data = (await response.json()) as T;
+      if (
+        path === '/trips' &&
+        method === 'POST' &&
+        data &&
+        typeof data === 'object' &&
+        'trip' in data
+      ) {
+        const createdTrip = (
+          data as { trip?: { guest_session_id?: string | null } }
+        ).trip;
+        if (createdTrip?.guest_session_id) {
+          inMemoryGuestSessionId = createdTrip.guest_session_id;
+        }
+      }
+      return data;
     } catch (error) {
       if (options.signal?.aborted && !timedOut) {
         throw new TripApiError('Request aborted.', 0, 'aborted');
@@ -331,26 +498,28 @@ export async function getAuthenticatedUserProfile(
 }
 
 export async function previewGuestTripsForClaim(
-  guestSessionId?: string | null,
+  _guestSessionId?: string | null,
   bearerToken?: string | null
 ): Promise<ApiGuestTripsPreviewResponse> {
+  void _guestSessionId;
   return request<ApiGuestTripsPreviewResponse>('/auth/guest-trips/preview', {
     method: 'POST',
     authMode: 'user',
     bearerToken,
-    body: { guest_session_id: guestSessionId },
+    body: {},
   });
 }
 
 export async function claimGuestTrips(
-  guestSessionId?: string | null,
+  _guestSessionId?: string | null,
   bearerToken?: string | null
 ): Promise<ApiClaimGuestTripsResponse> {
+  void _guestSessionId;
   return request<ApiClaimGuestTripsResponse>('/auth/claim-guest-trips', {
     method: 'POST',
     authMode: 'user',
     bearerToken,
-    body: { guest_session_id: guestSessionId },
+    body: {},
   });
 }
 
@@ -403,11 +572,12 @@ export async function deleteTrip(
 }
 
 export async function createTrip(
-  guestSessionId: string | null
+  _guestSessionId?: string | null
 ): Promise<ApiCreateTripResponse> {
+  void _guestSessionId;
   return request<ApiCreateTripResponse>('/trips', {
     method: 'POST',
-    body: guestSessionId ? { guest_session_id: guestSessionId } : {},
+    body: {},
   });
 }
 
@@ -473,11 +643,13 @@ export async function sendTripMessageStream(
   const url = `${API_BASE_URL}/trips/${tripId}/messages/stream`;
   const { headers: initialAuthHeaders, usedBearer } = await resolveAuthHeaders({
     guestSessionId,
+    method: 'POST',
   });
   let authHeaders = initialAuthHeaders;
 
   let response = await fetch(url, {
     method: 'POST',
+    credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
       ...authHeaders,
@@ -488,6 +660,7 @@ export async function sendTripMessageStream(
     }),
     signal: options.signal,
   });
+  captureCsrfFromResponse(response);
 
   if (response.status === 401 && usedBearer) {
     const refreshed = await getAuthenticatedBearerToken(true);
@@ -495,6 +668,7 @@ export async function sendTripMessageStream(
       authHeaders = { Authorization: `Bearer ${refreshed}` };
       response = await fetch(url, {
         method: 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
           ...authHeaders,
@@ -1125,6 +1299,10 @@ const SAFE_ERROR_MESSAGES: Record<string, string> = {
     'The AI assistant has reached its usage limit for now. Please try again later, or add your own provider key in AI Provider Settings.',
   ai_rate_limited:
     'The AI assistant is busy right now. Please try again in a moment.',
+  rate_limit_exceeded:
+    'You are sending requests too quickly. Please wait a moment and try again.',
+  csrf_validation_failed:
+    'Your session verification expired. Please refresh and try again.',
   ai_provider_unavailable:
     'The AI assistant is temporarily unavailable. Please try again shortly.',
   ai_response_failed:

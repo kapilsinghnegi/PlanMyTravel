@@ -26,9 +26,7 @@ from planmytravel.core.exceptions import (
 from planmytravel.schemas.requirements import RequirementUpdate, TripRequirements
 from planmytravel.services import requirements as req_service
 
-PROMPT_PATH = (
-    Path(__file__).resolve().parent.parent / "prompts" / "conversational_router.md"
-)
+PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "conversational_router.md"
 MAX_HISTORY_MESSAGES = 14
 
 _UNSUPPORTED_RE = re.compile(
@@ -51,6 +49,11 @@ _PREFERENCE_CUE_RE = re.compile(
     r"near (?:the )?(?:city )?cent(?:re|er)|fewer activities|less rushed|"
     r"relaxed|laid[-\s]?back|avoid\s+(?:crowds?|crowded|long distances?|"
     r"travelling long|traveling long))\b",
+    re.IGNORECASE,
+)
+
+_ITINERARY_GENERATION_RE = re.compile(
+    r"\b(?:generate|build|create|make|prepare)\b[^.!?]*\b(?:itinerary|schedule|day[\s-]?by[\s-]?day)\b",
     re.IGNORECASE,
 )
 
@@ -218,6 +221,15 @@ def deterministic_classify_and_extract(
             reply="Updating your attraction selection.",
         )
 
+    # Explicit itinerary generation when requested conversationally
+    if _ITINERARY_GENERATION_RE.search(text) and not re.search(
+        r"\b(?:edit|change|swap|move|remove|add|reorder|modify)\b", lower
+    ):
+        return ConversationalAnalysis(
+            intent=AssistantIntent.ITINERARY_GENERATION,
+            reply="Starting itinerary generation for your trip.",
+        )
+
     # Explicit itinerary modification when an itinerary exists
     if has_active_itinerary and _ITINERARY_SPECIFIC_RE.search(text):
         return ConversationalAnalysis(
@@ -306,8 +318,7 @@ def deterministic_classify_and_extract(
         )
     ):
         existing_stay = (
-            patch_data.get("accommodation_preference")
-            or current.accommodation_preference
+            patch_data.get("accommodation_preference") or current.accommodation_preference
         )
         if existing_stay and "budget" not in existing_stay.lower():
             patch_data["accommodation_preference"] = f"budget-friendly ({existing_stay})"

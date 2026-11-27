@@ -55,7 +55,9 @@ export function TripConfirmation({
           {rows.map(([label, value]) => (
             <div key={label} className="min-w-0">
               <dt className="text-muted-foreground text-xs">{label}</dt>
-              <dd className="truncate font-medium">{value}</dd>
+              <dd className="truncate font-medium first-letter:uppercase">
+                {value}
+              </dd>
             </div>
           ))}
         </dl>

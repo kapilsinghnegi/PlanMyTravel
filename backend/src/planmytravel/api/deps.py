@@ -4,7 +4,7 @@ import uuid
 from functools import lru_cache
 from typing import Annotated
 
-from fastapi import Depends, Header
+from fastapi import Depends, Header, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from planmytravel.ai.agents.itinerary_editor import ItineraryEditorAgent
@@ -21,6 +21,12 @@ from planmytravel.core.exceptions import (
     GuestSessionRequiredError,
     InvalidTokenError,
 )
+from planmytravel.core.guest_auth import (
+    VerifiedGuestSession,
+    validate_csrf_for_cookie_request,
+    verify_guest_cookie,
+)
+from planmytravel.core.rate_limit import RateLimiter, build_rate_limiter
 from planmytravel.db.session import get_session
 from planmytravel.models.user import User
 from planmytravel.repositories.users import UserRepository
@@ -77,8 +83,9 @@ async def get_optional_current_user(
         return None
     claims = await verifier.verify_token(token)
     users = UserRepository(session)
-    user = await users.get_or_create_from_claims(claims)
-    await session.commit()
+    user, mutated = await users.resolve_or_upsert_from_claims(claims)
+    if mutated:
+        await session.commit()
     return user
 
 
@@ -96,48 +103,71 @@ async def require_authenticated_user(
     return user
 
 
-async def get_request_identity(
+async def get_verified_guest_session(
+    request: Request,
     session: Annotated[AsyncSession, Depends(get_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> VerifiedGuestSession:
+    """Resolve and CSRF-validate the server-issued HttpOnly guest session cookie."""
+    cookie_value = request.cookies.get(settings.guest_cookie_name)
+    verified = await verify_guest_cookie(cookie_value, session, settings)
+    validate_csrf_for_cookie_request(request, settings, verified)
+    return verified
+
+
+async def get_request_identity(
+    request: Request,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
     verifier: Annotated[NeonJWTVerifier, Depends(get_jwt_verifier)],
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
-    x_guest_session_id: Annotated[str | None, Header(alias="X-Guest-Session-Id")] = None,
 ) -> RequestIdentity:
-    """Resolve authoritative request identity: verified JWT user OR explicit guest session.
+    """Resolve authoritative request identity: verified JWT user OR verified guest cookie.
 
     If an Authorization header is supplied, it MUST verify cleanly — an invalid bearer
-    token raises 401 and never falls back to X-Guest-Session-Id.
+    token raises 401 and never falls back to guest cookies.
+    Arbitrary X-Guest-Session-Id headers are never accepted as identity.
     """
     token = _extract_bearer_token(authorization)
     if token is not None:
         claims = await verifier.verify_token(token)
         users = UserRepository(session)
-        user = await users.get_or_create_from_claims(claims)
-        await session.commit()
+        user, mutated = await users.resolve_or_upsert_from_claims(claims)
+        if mutated:
+            await session.commit()
         return RequestIdentity.for_user(user)
 
-    guest_id = parse_optional_guest_session_id(x_guest_session_id)
-    if guest_id is None:
+    cookie_value = request.cookies.get(settings.guest_cookie_name)
+    if not cookie_value or not cookie_value.strip():
         raise GuestSessionRequiredError("Authentication or a guest session is required")
-    return RequestIdentity.for_guest(guest_id)
+
+    verified = await verify_guest_cookie(cookie_value, session, settings)
+    validate_csrf_for_cookie_request(request, settings, verified)
+    return RequestIdentity.for_guest(verified.guest_session_id)
 
 
 async def get_optional_request_identity(
+    request: Request,
     session: Annotated[AsyncSession, Depends(get_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
     verifier: Annotated[NeonJWTVerifier, Depends(get_jwt_verifier)],
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
-    x_guest_session_id: Annotated[str | None, Header(alias="X-Guest-Session-Id")] = None,
 ) -> RequestIdentity | None:
     token = _extract_bearer_token(authorization)
     if token is not None:
         claims = await verifier.verify_token(token)
         users = UserRepository(session)
-        user = await users.get_or_create_from_claims(claims)
-        await session.commit()
+        user, mutated = await users.resolve_or_upsert_from_claims(claims)
+        if mutated:
+            await session.commit()
         return RequestIdentity.for_user(user)
 
-    guest_id = parse_optional_guest_session_id(x_guest_session_id)
-    if guest_id is not None:
-        return RequestIdentity.for_guest(guest_id)
+    cookie_value = request.cookies.get(settings.guest_cookie_name)
+    if cookie_value is not None and cookie_value.strip():
+        verified = await verify_guest_cookie(cookie_value, session, settings)
+        validate_csrf_for_cookie_request(request, settings, verified)
+        return RequestIdentity.for_guest(verified.guest_session_id)
+
     return None
 
 
@@ -211,6 +241,21 @@ def get_itinerary_service(
     return ItineraryService(session=session, settings=settings, editor_agent=editor_agent)
 
 
+def get_rate_limiter(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> RateLimiter:
+    limiter = getattr(request.app.state, "rate_limiter", None)
+    if limiter is None or limiter.settings is not settings:
+        limiter = build_rate_limiter(settings)
+        request.app.state.rate_limiter = limiter
+    return limiter
+
+
+SessionDep = Annotated[AsyncSession, Depends(get_session)]
+SettingsDep = Annotated[Settings, Depends(get_settings)]
+RateLimiterDep = Annotated[RateLimiter, Depends(get_rate_limiter)]
+VerifiedGuest = Annotated[VerifiedGuestSession, Depends(get_verified_guest_session)]
 GuestSessionId = Annotated[uuid.UUID, Depends(get_guest_session_id)]
 CurrentUser = Annotated[User, Depends(require_authenticated_user)]
 OptionalCurrentUser = Annotated[User | None, Depends(get_optional_current_user)]

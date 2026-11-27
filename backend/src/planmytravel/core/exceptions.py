@@ -74,6 +74,34 @@ class ForbiddenError(AppError):
     code = "forbidden"
 
 
+class CSRFValidationError(AppError):
+    status_code = status.HTTP_403_FORBIDDEN
+    code = "csrf_validation_failed"
+
+
+class RateLimitExceededError(AppError):
+    status_code = status.HTTP_429_TOO_MANY_REQUESTS
+    code = "rate_limit_exceeded"
+
+    def __init__(
+        self,
+        message: str = "Too many requests. Please slow down and try again.",
+        *,
+        retry_after: int = 60,
+        limit: int | None = None,
+        remaining: int = 0,
+        reset_after: int | None = None,
+    ) -> None:
+        super().__init__(message, details={"retry_after": retry_after})
+        self.retry_after = retry_after
+        self.limit = limit
+        self.remaining = remaining
+        self.reset_after = reset_after if reset_after is not None else retry_after
+
+
+SAFE_STREAM_ERROR_MESSAGE = "Something went wrong while processing your request. Please try again."
+
+
 class GuestSessionExpiredError(AppError):
     status_code = status.HTTP_410_GONE
     code = "guest_session_expired"
@@ -155,9 +183,17 @@ def register_exception_handlers(app: FastAPI) -> None:
         details = getattr(exc, "details", None)
         if details:
             body["details"] = details
+        headers: dict[str, str] = {}
+        if isinstance(exc, RateLimitExceededError):
+            headers["Retry-After"] = str(exc.retry_after)
+            if exc.limit is not None:
+                headers["X-RateLimit-Limit"] = str(exc.limit)
+                headers["X-RateLimit-Remaining"] = str(exc.remaining)
+                headers["X-RateLimit-Reset"] = str(exc.reset_after)
         return JSONResponse(
             status_code=getattr(exc, "public_status_code", exc.status_code),
             content=body,
+            headers=headers or None,
         )
 
     @app.exception_handler(RequestValidationError)

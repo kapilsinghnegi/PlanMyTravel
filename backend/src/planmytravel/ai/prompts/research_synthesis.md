@@ -27,7 +27,7 @@ Produce the structured destination research described by the JSON schema. Follow
   - Specify each attraction's accurate neighbourhood or `geographic_zone` (e.g., central district vs outer suburbs vs nearby hill-station/region).
   - Never label an attraction in a neighbouring town or distant valley (e.g., 30+ km away) as central city.
   - Mark faraway excursions, treks requiring full-day travel, or out-of-town spots with `is_day_trip: true` and list structured excursions in `day_trips`.
-- Populate structured `restaurants` (area, cuisine, meal_types, approximate meal price if sourced), `accommodation.hotels` (named properties found in findings matching budget/preferences, nightly price & currency & `per_room_per_night` scope if sourced), `transportation.routes` (flights/trains/buses from departure location), and `transportation.transfers` (airport/station transfers) whenever present in the retrieved findings.
+- Populate structured `restaurants` (area, cuisine, meal_types, approximate meal price if sourced), `accommodation.hotels` (named properties found in findings spanning Budget, Midrange, and Premium tiers where sourced, with tier/category, nightly price & currency & `per_room_per_night` scope & taxes note if sourced), `transportation.routes` (flights/trains/buses from departure location), and `transportation.transfers` (airport/station transfers) whenever present in the retrieved findings.
 - Prefer official government, tourism-board, and transport-operator sources over secondary blogs. Never upgrade a source's verification level yourself.
 - Budget accuracy & scope:
   - Express all `budget.breakdown` items in the same `budget.currency` (prefer the traveller's stated currency when supported by findings).

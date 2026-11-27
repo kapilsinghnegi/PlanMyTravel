@@ -202,22 +202,29 @@ class NeonJWTVerifier:
 
         issuers = self.settings.resolved_jwt_issuers
         audience = self.settings.resolved_jwt_audience
+        if self.settings.is_production:
+            if not self.settings.jwt_issuer.strip() or not self.settings.jwt_audience.strip():
+                raise InvalidTokenError(
+                    "Authentication issuer and audience verification are not configured"
+                )
+        if not issuers or not audience:
+            raise InvalidTokenError(
+                "Authentication issuer and audience verification are not configured"
+            )
         decode_kwargs: dict[str, Any] = {
             "algorithms": [alg],
+            "issuer": issuers[0] if len(issuers) == 1 else issuers,
+            "audience": audience,
             "options": {
                 "require": ["exp", "sub"],
                 "verify_signature": True,
                 "verify_exp": True,
                 "verify_nbf": True,
                 "verify_iat": True,
-                "verify_iss": bool(issuers),
-                "verify_aud": bool(audience),
+                "verify_iss": True,
+                "verify_aud": True,
             },
         }
-        if issuers:
-            decode_kwargs["issuer"] = issuers[0] if len(issuers) == 1 else issuers
-        if audience:
-            decode_kwargs["audience"] = audience
 
         try:
             claims = jwt.decode(raw, signing_key, **decode_kwargs)

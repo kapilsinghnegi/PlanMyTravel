@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -14,7 +13,7 @@ from planmytravel.api.deps import get_itinerary_editor_agent, get_trip_agent
 from planmytravel.core.config import Settings, get_settings
 from planmytravel.db.session import get_session
 from planmytravel.main import create_app
-from tests.conftest import FakeAgent
+from tests.conftest import FakeAgent, guest_headers_from_response
 
 
 class _APIScriptedProvider:
@@ -67,8 +66,8 @@ async def test_full_unified_editing_proposal_versioning_and_lifecycle_api(
     trip_resp = await client.post("/api/v1/trips", json={})
     assert trip_resp.status_code == 201
     trip_id = trip_resp.json()["trip"]["id"]
-    guest_id = trip_resp.json()["trip"]["guest_session_id"]
-    headers = {"X-Guest-Session-Id": guest_id}
+    headers = guest_headers_from_response(trip_resp)
+    client.cookies.clear()
 
     create_resp = await client.post(
         f"/api/v1/trips/{trip_id}/itineraries",
@@ -105,9 +104,12 @@ async def test_full_unified_editing_proposal_versioning_and_lifecycle_api(
     act_id = v1["days"][0]["activities"][0]["id"]
 
     # 2. Unauthorized access is blocked
+    other_guest_res = await client.post("/api/v1/auth/guest-session")
+    other_headers = guest_headers_from_response(other_guest_res)
+    client.cookies.clear()
     bad_resp = await client.post(
         f"/api/v1/trips/{trip_id}/itineraries/proposals",
-        headers={"X-Guest-Session-Id": str(uuid.uuid4())},
+        headers=other_headers,
         json={"prompt": "Add lunch"},
     )
     assert bad_resp.status_code == 404

@@ -4,6 +4,9 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
+from planmytravel.ai.research.booking.accommodation_pricing import (
+    classify_and_summarize_tiers,
+)
 from planmytravel.ai.research.booking.orchestrator import BookingResearchOrchestrator
 from planmytravel.ai.research.normalization import (
     normalize_attractions,
@@ -15,7 +18,9 @@ from planmytravel.ai.research.visual import image_metadata_from_enriched
 from planmytravel.planning.booking import BookingLinkBuilder
 from planmytravel.planning.budget import (
     BudgetAggregationService,
+    CanonicalBudgetCategory,
     StayParameters,
+    classify_budget_category,
     normalize_line_item_amount,
     reconcile_macro_budget_items,
     resolve_stay_parameters,
@@ -31,6 +36,7 @@ from planmytravel.schemas.research import (
     BudgetCompleteness,
     BudgetDraft,
     BudgetEstimate,
+    BudgetFitStatus,
     CategoryResearchStatus,
     HotelOption,
     ImageMetadataSchema,
@@ -235,7 +241,35 @@ def assemble_research(
         hotels=normalized_hotels,
         routes=normalized_routes,
     )
-    payload["budget"] = assembled_budget
+    stay = resolve_stay_parameters(
+        days=requirements.duration_days,
+        start_date=requirements.travel_dates.start_date if requirements.travel_dates else None,
+        end_date=requirements.travel_dates.end_date if requirements.travel_dates else None,
+        explicit_nights=requirements.duration_nights,
+        travellers=requirements.travellers,
+        explicit_rooms=requirements.rooms,
+    )
+    other_total, core_other_ok = _non_accommodation_summary(assembled_budget, requirements)
+    tiered_hotels, tier_summaries, rec_tier, tier_reason = classify_and_summarize_tiers(
+        normalized_hotels,
+        areas=normalized_areas,
+        requirements=requirements,
+        stay=stay,
+        other_expenses_total=other_total,
+        core_other_complete=core_other_ok,
+    )
+    payload["accommodation"] = draft.accommodation.model_copy(
+        update={
+            "areas": normalized_areas,
+            "hotels": tiered_hotels,
+            "tiers": tier_summaries,
+            "recommended_tier": rec_tier,
+            "tier_recommendation_reason": tier_reason,
+        }
+    )
+    payload["budget"] = _attach_accommodation_range_to_budget(
+        assembled_budget, hotels=tiered_hotels, tiers=tier_summaries, recommended_tier=rec_tier
+    )
 
     provisional = ResearchContent(
         **payload,
@@ -273,6 +307,20 @@ def build_incomplete_research(
         "The sources below were retrieved successfully and remain available for reference.",
     ]
     now = datetime.now(UTC)
+    stay = resolve_stay_parameters(
+        days=requirements.duration_days,
+        start_date=requirements.travel_dates.start_date if requirements.travel_dates else None,
+        end_date=requirements.travel_dates.end_date if requirements.travel_dates else None,
+        explicit_nights=requirements.duration_nights,
+        travellers=requirements.travellers,
+        explicit_rooms=requirements.rooms,
+    )
+    _, tier_summaries, rec_tier, tier_reason = classify_and_summarize_tiers(
+        [],
+        areas=[],
+        requirements=requirements,
+        stay=stay,
+    )
     content = ResearchContent(
         destination=destination,
         overview=(
@@ -292,11 +340,24 @@ def build_incomplete_research(
             )
         ),
         accommodation=Accommodation(
-            overview="Accommodation guidance could not be assembled from the retrieved sources yet."
+            overview=(
+                "Accommodation guidance could not be assembled from the retrieved sources yet."
+            ),
+            tiers=tier_summaries,
+            recommended_tier=rec_tier,
+            tier_recommendation_reason=tier_reason,
         ),
         practical_info=PracticalInfo(),
         budget=BudgetEstimate(
             completeness_status=BudgetCompleteness.INCOMPLETE,
+            budget_fit=BudgetFitStatus.INSUFFICIENT_EVIDENCE,
+            budget_fit_explanation=(
+                "Budget estimates are not available until research synthesis completes."
+            ),
+            nights=stay.nights,
+            rooms=stay.rooms,
+            travellers=stay.travellers,
+            assumptions=stay.assumptions,
             notes=["Budget estimates are not available until the summary is generated."],
         ),
         sources=sources,
@@ -566,10 +627,57 @@ def _assemble_budget(
     combined = [*notes, *draft.notes]
     deduped = list(dict.fromkeys(note.strip() for note in combined if note.strip()))
     budget_payload = draft.model_dump()
+    budget_payload["currency"] = primary_currency
     budget_payload["total_estimate"] = effective_total
     budget_payload["per_person_estimate"] = effective_per_person
     budget_payload["breakdown"] = [item.model_dump() for item in reconciled_breakdown]
     budget_payload["notes"] = deduped[:8]
+
+    acc_item = next(
+        (
+            item
+            for item in reconciled_breakdown
+            if classify_budget_category(item.category) == CanonicalBudgetCategory.ACCOMMODATION
+            and not item.is_missing
+            and item.amount is not None
+        ),
+        None,
+    )
+    acc_estimate = acc_item.amount if acc_item else None
+
+    unconverted = analysis.unconverted_currencies if analysis else {}
+    has_priced_items = any(not i.is_missing and i.amount is not None for i in reconciled_breakdown)
+    shortfall: float | None = None
+    if effective_total is None or not has_priced_items:
+        fit_status = BudgetFitStatus.INSUFFICIENT_EVIDENCE
+    elif within_budget is False and stated is not None and primary_currency == stated.currency:
+        fit_status = BudgetFitStatus.OVER_BUDGET
+        allowed_limit = stated.amount * (stay.travellers if stated.basis == "per_person" else 1)
+        shortfall = max(0.0, round(effective_total - allowed_limit, 2))
+    elif unconverted or completeness == BudgetCompleteness.INCOMPLETE:
+        fit_status = BudgetFitStatus.INCOMPLETE_ESTIMATE
+    elif within_budget is True and stated is not None and primary_currency == stated.currency:
+        allowed_limit = stated.amount * (stay.travellers if stated.basis == "per_person" else 1)
+        fit_status = (
+            BudgetFitStatus.NEAR_BUDGET
+            if allowed_limit > 0 and (effective_total / allowed_limit) >= 0.90
+            else BudgetFitStatus.WITHIN_BUDGET
+        )
+    elif completeness == BudgetCompleteness.COMPLETE:
+        fit_status = BudgetFitStatus.WITHIN_BUDGET
+    else:
+        fit_status = BudgetFitStatus.INCOMPLETE_ESTIMATE
+
+    suggestions = list(analysis.suggestions[:6]) if analysis else []
+    if fit_status == BudgetFitStatus.OVER_BUDGET and not suggestions:
+        suggestions = [
+            "Consider Budget-tier stays or neighborhoods slightly outside the city center.",
+            "Adjust paid tours or intercity transport options to bring the total within budget.",
+        ]
+    fit_explanation = analysis.explanation[:500] if analysis and analysis.explanation else None
+    assumptions = list(
+        dict.fromkeys([*(analysis.assumptions if analysis else []), *stay.assumptions])
+    )[:8]
 
     selection_note = " ".join(selection_notes)[:400] if selection_notes else None
     return (
@@ -580,10 +688,88 @@ def _assemble_budget(
             completeness_status=completeness,
             missing_categories=missing_categories,
             remaining_budget=remaining_budget,
-            unconverted_currencies=analysis.unconverted_currencies if analysis else {},
+            shortfall_amount=shortfall,
+            accommodation_estimate=acc_estimate,
+            accommodation_estimate_min=acc_estimate,
+            accommodation_estimate_max=acc_estimate,
+            budget_fit=fit_status,
+            budget_fit_explanation=fit_explanation,
+            adjustment_suggestions=suggestions,
+            assumptions=assumptions,
+            nights=stay.nights,
+            rooms=stay.rooms,
+            travellers=stay.travellers,
+            unconverted_currencies=unconverted,
         ),
         selection_note,
     )
+
+
+def _non_accommodation_summary(
+    budget: BudgetEstimate,
+    requirements: TripRequirements,
+) -> tuple[float, bool]:
+    other_total = round(
+        sum(
+            item.amount or 0.0
+            for item in budget.breakdown
+            if not item.is_missing
+            and item.amount is not None
+            and classify_budget_category(item.category) != CanonicalBudgetCategory.ACCOMMODATION
+        ),
+        2,
+    )
+    missing_set = set(budget.missing_categories or [])
+    has_food = "Food & Dining" not in missing_set and any(
+        classify_budget_category(i.category) == CanonicalBudgetCategory.FOOD and not i.is_missing
+        for i in budget.breakdown
+    )
+    has_arrival = (not requirements.departure_location) or (
+        "Flights & Rail" not in missing_set
+        and any(
+            classify_budget_category(i.category) == CanonicalBudgetCategory.FLIGHTS
+            and not i.is_missing
+            for i in budget.breakdown
+        )
+    )
+    return other_total, (has_food and has_arrival)
+
+
+def _attach_accommodation_range_to_budget(
+    budget: BudgetEstimate,
+    *,
+    hotels: list[HotelOption],
+    tiers: list[Any],
+    recommended_tier: Any,
+) -> BudgetEstimate:
+    selected_hotel = next(
+        (h for h in hotels if h.is_selected and h.total_stay_price is not None), None
+    )
+    if selected_hotel is not None:
+        return budget.model_copy(
+            update={
+                "accommodation_estimate": selected_hotel.total_stay_price,
+                "accommodation_estimate_min": (
+                    selected_hotel.total_stay_price_min or selected_hotel.total_stay_price
+                ),
+                "accommodation_estimate_max": (
+                    selected_hotel.total_stay_price_max or selected_hotel.total_stay_price
+                ),
+            }
+        )
+    rec_summary = next((t for t in tiers if t.tier == recommended_tier), None)
+    if rec_summary and rec_summary.total_stay_min is not None:
+        stay_max = rec_summary.total_stay_max or rec_summary.total_stay_min
+        return budget.model_copy(
+            update={
+                "accommodation_estimate": (
+                    budget.accommodation_estimate or rec_summary.total_stay_min
+                ),
+                "accommodation_estimate_min": rec_summary.total_stay_min,
+                "accommodation_estimate_max": stay_max,
+            }
+        )
+    return budget
 
 
 def apply_booking_selection(
@@ -614,6 +800,8 @@ def apply_booking_selection(
             BudgetBreakdownItem(
                 category=item.category,
                 amount=item.amount,
+                amount_min=item.amount_min,
+                amount_max=item.amount_max,
                 currency=item.currency,
                 scope=item.scope,
                 is_missing=item.is_missing,
@@ -624,6 +812,8 @@ def apply_booking_selection(
                 rooms=item.rooms,
                 travellers=item.travellers,
                 price_source=item.price_source,
+                confidence_status=item.confidence_status,
+                source_url=item.source_url,
                 calculation_label=item.calculation_label,
                 assumption_note=item.assumption_note,
             )
@@ -638,9 +828,39 @@ def apply_booking_selection(
         hotels=updated_hotels,
         routes=updated_routes,
     )
+    stay = resolve_stay_parameters(
+        days=requirements.duration_days,
+        start_date=requirements.travel_dates.start_date if requirements.travel_dates else None,
+        end_date=requirements.travel_dates.end_date if requirements.travel_dates else None,
+        explicit_nights=requirements.duration_nights,
+        travellers=requirements.travellers,
+        explicit_rooms=requirements.rooms,
+    )
+    other_total, core_other_ok = _non_accommodation_summary(recomputed_budget, requirements)
+    tiered_hotels, tier_summaries, rec_tier, tier_reason = classify_and_summarize_tiers(
+        updated_hotels,
+        areas=content.accommodation.areas,
+        requirements=requirements,
+        stay=stay,
+        other_expenses_total=other_total,
+        core_other_complete=core_other_ok,
+    )
+    recomputed_budget = _attach_accommodation_range_to_budget(
+        recomputed_budget,
+        hotels=tiered_hotels,
+        tiers=tier_summaries,
+        recommended_tier=rec_tier,
+    )
     return content.model_copy(
         update={
-            "accommodation": content.accommodation.model_copy(update={"hotels": updated_hotels}),
+            "accommodation": content.accommodation.model_copy(
+                update={
+                    "hotels": tiered_hotels,
+                    "tiers": tier_summaries,
+                    "recommended_tier": rec_tier,
+                    "tier_recommendation_reason": tier_reason,
+                }
+            ),
             "transportation": content.transportation.model_copy(update={"routes": updated_routes}),
             "budget": recomputed_budget,
             "booking_selection_note": selection_note,

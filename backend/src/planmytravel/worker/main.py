@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
+from contextlib import suppress
 
+from planmytravel.ai.graph.checkpointer import prune_checkpoints
 from planmytravel.ai.llm.factory import build_llm_router
 from planmytravel.ai.research.web.cache import SearchCache
 from planmytravel.ai.research.web.cached import CachedWebResearchProvider
@@ -67,6 +70,14 @@ async def run_worker(*, check_only: bool = False, run_once: bool = False) -> Non
         if run_once:
             processed_res = await worker.run_once()
             processed_itin = await itinerary_worker.run_once()
+            async with session_factory() as session:
+                await prune_checkpoints(
+                    session,
+                    keep_latest=settings.checkpoint_retention_keep_latest,
+                    max_age_days=settings.checkpoint_retention_max_age_days,
+                    active_grace_seconds=settings.checkpoint_active_grace_seconds,
+                )
+                await session.commit()
             if not processed_res and not processed_itin:
                 print("No pending research or itinerary jobs found to process.")
         else:
@@ -74,10 +85,45 @@ async def run_worker(*, check_only: bool = False, run_once: bool = False) -> Non
             await asyncio.gather(
                 worker.run(stop=stop_event),
                 itinerary_worker.run(stop=stop_event),
+                _run_checkpoint_maintenance(
+                    session_factory=session_factory,
+                    settings=settings,
+                    stop=stop_event,
+                ),
             )
     finally:
         await executor.aclose()
         await engine.dispose()
+
+
+async def _run_checkpoint_maintenance(
+    *,
+    session_factory,
+    settings,
+    stop: asyncio.Event,
+) -> None:
+    interval = settings.checkpoint_prune_interval_seconds
+    if interval <= 0:
+        return
+    maintenance_logger = logging.getLogger(__name__)
+    while not stop.is_set():
+        try:
+            async with session_factory() as session:
+                pruned = await prune_checkpoints(
+                    session,
+                    keep_latest=settings.checkpoint_retention_keep_latest,
+                    max_age_days=settings.checkpoint_retention_max_age_days,
+                    active_grace_seconds=settings.checkpoint_active_grace_seconds,
+                )
+                await session.commit()
+            if pruned:
+                maintenance_logger.info("Pruned %s obsolete LangGraph checkpoint(s)", pruned)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            maintenance_logger.warning("Checkpoint maintenance pass failed: %s", type(exc).__name__)
+        with suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=interval)
 
 
 def main() -> None:

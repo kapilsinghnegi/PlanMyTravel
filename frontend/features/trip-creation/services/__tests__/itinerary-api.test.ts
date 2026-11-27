@@ -87,9 +87,7 @@ describe('itinerary API client methods', () => {
       expect.stringContaining('/trips/trip-1/itineraries'),
       expect.objectContaining({
         method: 'POST',
-        headers: expect.objectContaining({
-          'X-Guest-Session-Id': 'guest-1',
-        }),
+        credentials: 'include',
       })
     );
   });

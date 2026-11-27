@@ -1,11 +1,26 @@
 import json
+import logging
 import uuid
 from typing import Literal
 
-from fastapi import APIRouter, Body, Query, status
+from fastapi import APIRouter, Body, Header, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 
-from planmytravel.api.deps import CurrentIdentity, OptionalIdentity, TripServiceDep
+from planmytravel.api.deps import (
+    CurrentIdentity,
+    OptionalIdentity,
+    RateLimiterDep,
+    SessionDep,
+    SettingsDep,
+    TripServiceDep,
+)
+from planmytravel.core.auth import RequestIdentity
+from planmytravel.core.exceptions import (
+    SAFE_STREAM_ERROR_MESSAGE,
+    AppError,
+    GuestSessionRequiredError,
+)
+from planmytravel.core.guest_auth import issue_guest_session, validate_origin_header
 from planmytravel.schemas.requirements import RequirementsPatch
 from planmytravel.schemas.trip import (
     CreateTripRequest,
@@ -46,15 +61,25 @@ async def list_trips(
 
 @router.post("", response_model=CreateTripResponse, status_code=status.HTTP_201_CREATED)
 async def create_trip(
+    request: Request,
+    response: Response,
+    session: SessionDep,
+    settings: SettingsDep,
     service: TripServiceDep,
     identity: OptionalIdentity,
     payload: CreateTripRequest | None = Body(default=None),
+    x_guest_session_id: str | None = Header(default=None, alias="X-Guest-Session-Id"),
 ) -> CreateTripResponse:
-    if identity is not None and identity.is_authenticated:
+    del payload
+    if identity is not None:
         return await service.create_trip(identity)
-    if identity is not None and identity.guest_session_id is not None:
-        return await service.create_trip(identity)
-    return await service.create_trip(payload.guest_session_id if payload else None)
+    if x_guest_session_id is not None:
+        raise GuestSessionRequiredError(
+            "Arbitrary X-Guest-Session-Id headers are not accepted. Use a server guest session."
+        )
+    validate_origin_header(request, settings)
+    issued = await issue_guest_session(session, settings, response)
+    return await service.create_trip(RequestIdentity.for_guest(issued.guest_session_id))
 
 
 @router.get("/{trip_id}", response_model=TripStateResponse)
@@ -96,11 +121,24 @@ async def get_messages(
 
 @router.post("/{trip_id}/messages", response_model=TripStateResponse)
 async def send_message(
+    request: Request,
+    response: Response,
     trip_id: uuid.UUID,
     payload: SendMessageRequest,
     identity: CurrentIdentity,
     service: TripServiceDep,
+    settings: SettingsDep,
+    limiter: RateLimiterDep,
 ) -> TripStateResponse:
+    await limiter.check(
+        request=request,
+        response=response,
+        scope="chat",
+        limit=settings.rate_limit_chat_limit,
+        window_seconds=settings.rate_limit_chat_window_seconds,
+        identity=identity,
+        trip_id=trip_id,
+    )
     return await service.send_message(
         trip_id=trip_id,
         identity=identity,
@@ -111,11 +149,23 @@ async def send_message(
 
 @router.post("/{trip_id}/messages/stream")
 async def send_message_stream(
+    request: Request,
     trip_id: uuid.UUID,
     payload: SendMessageRequest,
     identity: CurrentIdentity,
     service: TripServiceDep,
+    settings: SettingsDep,
+    limiter: RateLimiterDep,
 ) -> StreamingResponse:
+    decision = await limiter.check(
+        request=request,
+        response=None,
+        scope="chat",
+        limit=settings.rate_limit_chat_limit,
+        window_seconds=settings.rate_limit_chat_window_seconds,
+        identity=identity,
+        trip_id=trip_id,
+    )
     async def event_generator():
         try:
             async for event in service.send_message_stream(
@@ -127,8 +177,19 @@ async def send_message_stream(
                 event_name = event.get("event", "message")
                 data_str = json.dumps(event.get("data", {}))
                 yield f"event: {event_name}\ndata: {data_str}\n\n"
-        except Exception as exc:
-            err_data = json.dumps({"error": str(exc), "code": "stream_error"})
+        except AppError as exc:
+            err_data = json.dumps(
+                {
+                    "error": getattr(exc, "public_message", exc.message),
+                    "code": getattr(exc, "public_code", exc.code),
+                }
+            )
+            yield f"event: message.error\ndata: {err_data}\n\n"
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "Unhandled streaming error for trip %s", trip_id
+            )
+            err_data = json.dumps({"error": SAFE_STREAM_ERROR_MESSAGE, "code": "stream_error"})
             yield f"event: message.error\ndata: {err_data}\n\n"
 
     return StreamingResponse(
@@ -138,6 +199,9 @@ async def send_message_stream(
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
+            "X-RateLimit-Limit": str(decision.limit),
+            "X-RateLimit-Remaining": str(decision.remaining),
+            "X-RateLimit-Reset": str(decision.reset_after_seconds),
         },
     )
 

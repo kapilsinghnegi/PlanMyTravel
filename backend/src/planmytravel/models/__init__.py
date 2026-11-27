@@ -24,6 +24,7 @@ from planmytravel.models.research import (
     ResearchJobStatus,
     ResearchResult,
 )
+from planmytravel.models.security import GuestSession, RateLimitCounter
 from planmytravel.models.trip import Trip, TripStatus
 from planmytravel.models.usage import AIUsageLog
 from planmytravel.models.user import User
@@ -38,6 +39,7 @@ __all__ = [
     "CheckpointSourceType",
     "Conversation",
     "EditOperationType",
+    "GuestSession",
     "Itinerary",
     "ItineraryActivity",
     "ItineraryDay",
@@ -50,6 +52,7 @@ __all__ = [
     "Message",
     "MessageRole",
     "ProposalStatus",
+    "RateLimitCounter",
     "ResearchEvidence",
     "ResearchJob",
     "ResearchJobStatus",

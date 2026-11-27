@@ -40,9 +40,10 @@ import {
 } from '@/features/trip-creation/services/research-mapping';
 import {
   approveItineraryProposal,
-  clearGuestSessionId,
+  clearServerGuestSession,
   clearStoredTripId,
   createTrip,
+  getGuestSessionStatus,
   getLatestResearch,
   getStoredGuestSessionId,
   getTrip,
@@ -552,7 +553,14 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
         return;
       }
       const resolvedAuth = Boolean(resolvedUserId);
-      const guestSessionId = resolvedAuth ? null : getStoredGuestSessionId();
+      let guestSessionId = resolvedAuth ? null : getStoredGuestSessionId();
+      if (!resolvedAuth && !guestSessionId) {
+        const status = await getGuestSessionStatus();
+        if (!isCurrentTripAndEpoch(targetTripId, epoch)) {
+          return;
+        }
+        guestSessionId = status.active ? status.guest_session_id : null;
+      }
       if (!resolvedAuth && !guestSessionId) {
         const nextPath =
           typeof window !== 'undefined'
@@ -780,7 +788,7 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
     if (isAuthenticated) {
       await authClient.signOut().catch(() => null);
     } else {
-      clearGuestSessionId();
+      await clearServerGuestSession();
     }
     clearAuthTokenCache();
     clearAllTripCaches();

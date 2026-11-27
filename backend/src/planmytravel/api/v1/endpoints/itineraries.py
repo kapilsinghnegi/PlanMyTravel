@@ -1,8 +1,13 @@
 import uuid
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, Query, Request, Response, status
 
-from planmytravel.api.deps import CurrentIdentity, ItineraryServiceDep
+from planmytravel.api.deps import (
+    CurrentIdentity,
+    ItineraryServiceDep,
+    RateLimiterDep,
+    SettingsDep,
+)
 from planmytravel.schemas.itinerary import (
     ActivityCreateRequest,
     ActivityMoveRequest,
@@ -38,11 +43,24 @@ jobs_router = APIRouter(prefix="/trips/{trip_id}/itinerary-jobs", tags=["itinera
 
 @jobs_router.post("", response_model=ItineraryJobResponse, status_code=status.HTTP_202_ACCEPTED)
 async def start_itinerary_job(
+    request: Request,
+    response: Response,
     trip_id: uuid.UUID,
     guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
+    settings: SettingsDep,
+    limiter: RateLimiterDep,
 ) -> ItineraryJobResponse:
     """Start or retrieve an active background itinerary generation job."""
+    await limiter.check(
+        request=request,
+        response=response,
+        scope="itinerary",
+        limit=settings.rate_limit_itinerary_limit,
+        window_seconds=settings.rate_limit_itinerary_window_seconds,
+        identity=guest_session_id,
+        trip_id=trip_id,
+    )
     return await service.start_generation_job(trip_id, guest_session_id)
 
 
@@ -72,10 +90,23 @@ async def submit_attraction_review(
 
 @router.post("/jobs", response_model=ItineraryJobResponse, status_code=status.HTTP_202_ACCEPTED)
 async def start_itinerary_job_alias(
+    request: Request,
+    response: Response,
     trip_id: uuid.UUID,
     guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
+    settings: SettingsDep,
+    limiter: RateLimiterDep,
 ) -> ItineraryJobResponse:
+    await limiter.check(
+        request=request,
+        response=response,
+        scope="itinerary",
+        limit=settings.rate_limit_itinerary_limit,
+        window_seconds=settings.rate_limit_itinerary_window_seconds,
+        identity=guest_session_id,
+        trip_id=trip_id,
+    )
     return await service.start_generation_job(trip_id, guest_session_id)
 
 
@@ -172,12 +203,25 @@ async def get_latest_pending_proposal(
     status_code=status.HTTP_201_CREATED,
 )
 async def create_edit_proposal(
+    request: Request,
+    response: Response,
     trip_id: uuid.UUID,
     payload: CreateProposalRequest,
     guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
+    settings: SettingsDep,
+    limiter: RateLimiterDep,
 ) -> ItineraryEditProposalResponse:
     """Generate a validated AI itinerary change proposal preview without mutating active data."""
+    await limiter.check(
+        request=request,
+        response=response,
+        scope="itinerary",
+        limit=settings.rate_limit_itinerary_limit,
+        window_seconds=settings.rate_limit_itinerary_window_seconds,
+        identity=guest_session_id,
+        trip_id=trip_id,
+    )
     return await service.create_ai_proposal(
         trip_id,
         guest_session_id,
@@ -233,13 +277,26 @@ async def reject_edit_proposal(
     status_code=status.HTTP_201_CREATED,
 )
 async def revise_edit_proposal(
+    request: Request,
+    response: Response,
     trip_id: uuid.UUID,
     proposal_id: uuid.UUID,
     payload: ReviseProposalRequest,
     guest_session_id: CurrentIdentity,
     service: ItineraryServiceDep,
+    settings: SettingsDep,
+    limiter: RateLimiterDep,
 ) -> ItineraryEditProposalResponse:
     """Ask the AI assistant to revise a proposal against the latest active itinerary."""
+    await limiter.check(
+        request=request,
+        response=response,
+        scope="itinerary",
+        limit=settings.rate_limit_itinerary_limit,
+        window_seconds=settings.rate_limit_itinerary_window_seconds,
+        identity=guest_session_id,
+        trip_id=trip_id,
+    )
     return await service.revise_proposal(
         trip_id,
         guest_session_id,

@@ -65,10 +65,11 @@ import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Spinner } from '@/components/ui/spinner';
 import {
-  clearGuestSessionId,
+  clearServerGuestSession,
   clearStoredTripId,
   createTrip,
   deleteTrip,
+  getGuestSessionStatus,
   getStoredGuestSessionId,
   listTrips,
   patchTripRequirements,
@@ -214,24 +215,30 @@ export function MyTripsDashboard({
       return;
     }
 
-    const activeGuestId = isAuthenticated ? null : getStoredGuestSessionId();
-    if (!isAuthenticated && !activeGuestId) {
-      router.replace('/login?next=%2Fmy-trips');
-      return;
-    }
-
-    const nextOwnerKey = buildCacheOwnerKey({
-      userId: sessionUserId,
-      guestSessionId: activeGuestId,
-    });
-    if (!nextOwnerKey) {
-      return;
-    }
-
     const controller = new AbortController();
     const hydrate = async () => {
       await Promise.resolve();
       if (controller.signal.aborted) return;
+
+      let activeGuestId = isAuthenticated ? null : getStoredGuestSessionId();
+      if (!isAuthenticated && !activeGuestId) {
+        const status = await getGuestSessionStatus();
+        if (controller.signal.aborted) return;
+        activeGuestId = status.active ? status.guest_session_id : null;
+      }
+
+      if (!isAuthenticated && !activeGuestId) {
+        router.replace('/login?next=%2Fmy-trips');
+        return;
+      }
+
+      const nextOwnerKey = buildCacheOwnerKey({
+        userId: sessionUserId,
+        guestSessionId: activeGuestId,
+      });
+      if (!nextOwnerKey) {
+        return;
+      }
 
       if (prevOwnerKeyRef.current !== nextOwnerKey) {
         prevOwnerKeyRef.current = nextOwnerKey;
@@ -480,7 +487,7 @@ export function MyTripsDashboard({
       if (isAuthenticated) {
         await authClient.signOut().catch(() => null);
       } else {
-        clearGuestSessionId();
+        await clearServerGuestSession();
       }
     } finally {
       clearAuthTokenCache();
@@ -957,7 +964,7 @@ export function MyTripsDashboard({
                               {trip.travelDatesLabel && (
                                 <p className="flex items-center gap-1.5 truncate">
                                   <Calendar size={13} className="shrink-0" />
-                                  <span>
+                                  <span className="first-letter:uppercase">
                                     {trip.travelDatesLabel}
                                     {trip.durationDays
                                       ? ` (${trip.durationDays}d)`

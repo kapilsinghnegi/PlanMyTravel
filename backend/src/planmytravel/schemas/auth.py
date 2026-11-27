@@ -18,7 +18,18 @@ class UserProfileResponse(BaseModel):
 class GuestSessionBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+
+class GuestSessionStatusResponse(BaseModel):
+    active: bool = False
     guest_session_id: uuid.UUID | None = None
+    csrf_token: str | None = None
+    expires_at: datetime | None = None
+
+
+class LegacyGuestMigrationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    legacy_guest_session_id: uuid.UUID
 
 
 class ClaimGuestTripsResponse(BaseModel):

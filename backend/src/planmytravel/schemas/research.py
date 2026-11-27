@@ -72,6 +72,26 @@ class BookingPriceStatus(enum.StrEnum):
     UNAVAILABLE = "unavailable"
 
 
+class AccommodationTier(enum.StrEnum):
+    BUDGET = "budget"
+    MIDRANGE = "midrange"
+    PREMIUM = "premium"
+
+
+class BudgetFitStatus(enum.StrEnum):
+    WITHIN_BUDGET = "within_budget"
+    NEAR_BUDGET = "near_budget"
+    OVER_BUDGET = "over_budget"
+    INCOMPLETE_ESTIMATE = "incomplete_estimate"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+
+
+class TaxesStatus(enum.StrEnum):
+    INCLUDED = "included"
+    EXCLUDED = "excluded"
+    UNKNOWN = "unknown"
+
+
 class BookingCategoryState(enum.StrEnum):
     COMPLETED = "completed"
     PARTIAL = "partial"
@@ -141,6 +161,8 @@ class ExternalLinkSchema(BaseModel):
     provider: str = Field(min_length=1, max_length=80)
     link_type: str = Field(default="search", max_length=32)
     is_external: bool = True
+    is_search_link: bool = False
+    availability_note: str | None = Field(default=None, max_length=200)
 
 
 class ImageCandidateSchema(BaseModel):
@@ -442,17 +464,33 @@ class HotelOption(BaseModel):
     price_per_night: float | None = Field(default=None, ge=0)
     currency: str | None = Field(default=None, max_length=8)
     price_scope: PriceScope = PriceScope.PER_ROOM_PER_NIGHT
+    pricing_unit: str | None = Field(default=None, max_length=40)
+    source_amount: float | None = Field(default=None, ge=0)
+    source_currency: str | None = Field(default=None, max_length=8)
+    price_range_min: float | None = Field(default=None, ge=0)
+    price_range_max: float | None = Field(default=None, ge=0)
+    total_stay_price: float | None = Field(default=None, ge=0)
+    total_stay_price_min: float | None = Field(default=None, ge=0)
+    total_stay_price_max: float | None = Field(default=None, ge=0)
+    nights: int | None = Field(default=None, ge=1)
     price_status: BookingPriceStatus = BookingPriceStatus.ESTIMATED
     price_note: str | None = Field(default=None, max_length=200)
     taxes_note: str | None = Field(default=None, max_length=200)
+    taxes_included: bool | None = None
+    taxes_status: TaxesStatus = TaxesStatus.UNKNOWN
+    is_starting_price: bool = False
     checkin_date: str | None = Field(default=None, max_length=20)
     checkout_date: str | None = Field(default=None, max_length=20)
     guests: int | None = Field(default=None, ge=1, le=50)
     rooms: int | None = Field(default=None, ge=1, le=20)
+    tier: AccommodationTier | None = None
+    budget_fit: BudgetFitStatus | None = None
+    budget_fit_note: str | None = Field(default=None, max_length=240)
     rating: float | None = Field(default=None, ge=0, le=5)
     review_count: int | None = Field(default=None, ge=0)
     rating_source: str | None = Field(default=None, max_length=100)
     provider: str | None = Field(default=None, max_length=100)
+    source_name: str | None = Field(default=None, max_length=120)
     listing_url: str | None = Field(default=None, max_length=2000)
     booking_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
     image: ImageMetadataSchema | None = None
@@ -466,12 +504,43 @@ class HotelOption(BaseModel):
     source_urls: list[str] = Field(default_factory=list, max_length=4)
 
 
+class AccommodationTierSummary(BaseModel):
+    """Summary metrics, evidence status, and budget fit for one accommodation tier."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tier: AccommodationTier
+    label: str = Field(min_length=1, max_length=60)
+    nightly_min: float | None = Field(default=None, ge=0)
+    nightly_max: float | None = Field(default=None, ge=0)
+    total_stay_min: float | None = Field(default=None, ge=0)
+    total_stay_max: float | None = Field(default=None, ge=0)
+    currency: str | None = Field(default=None, max_length=8)
+    nights: int = Field(default=1, ge=1)
+    rooms: int = Field(default=1, ge=1)
+    guests: int = Field(default=1, ge=1)
+    price_status: BookingPriceStatus = BookingPriceStatus.UNAVAILABLE
+    confidence_status: DataConfidence = DataConfidence.UNKNOWN
+    option_count: int = Field(default=0, ge=0)
+    recommended_option_id: str | None = Field(default=None, max_length=80)
+    recommended_option_name: str | None = Field(default=None, max_length=200)
+    is_recommended_tier: bool = False
+    budget_fit: BudgetFitStatus = BudgetFitStatus.INSUFFICIENT_EVIDENCE
+    is_estimated: bool = True
+    explanation: str = Field(default="", max_length=600)
+    assumptions: list[str] = Field(default_factory=list, max_length=6)
+    booking_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
+
+
 class Accommodation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     overview: str = Field(min_length=1, max_length=1200)
     areas: list[AccommodationArea] = Field(default_factory=list, max_length=8)
     hotels: list[HotelOption] = Field(default_factory=list, max_length=8)
+    tiers: list[AccommodationTierSummary] = Field(default_factory=list, max_length=3)
+    recommended_tier: AccommodationTier | None = None
+    tier_recommendation_reason: str | None = Field(default=None, max_length=500)
 
 
 class PracticalInfo(BaseModel):
@@ -493,6 +562,8 @@ class BudgetBreakdownItem(BaseModel):
 
     category: str = Field(min_length=1, max_length=80)
     amount: float | None = Field(default=None, ge=0)
+    amount_min: float | None = Field(default=None, ge=0)
+    amount_max: float | None = Field(default=None, ge=0)
     currency: str | None = Field(default=None, max_length=8)
     scope: PriceScope = PriceScope.ONE_TIME
     is_missing: bool = False
@@ -503,6 +574,8 @@ class BudgetBreakdownItem(BaseModel):
     rooms: int | None = Field(default=None, ge=1)
     travellers: int | None = Field(default=None, ge=1)
     price_source: str | None = Field(default=None, max_length=40)
+    confidence_status: DataConfidence | None = None
+    source_url: str | None = Field(default=None, max_length=2000)
     calculation_label: str | None = Field(default=None, max_length=240)
     assumption_note: str | None = Field(default=None, max_length=240)
 
@@ -564,6 +637,17 @@ class BudgetEstimate(BudgetDraft):
     completeness_status: BudgetCompleteness = BudgetCompleteness.PARTIAL
     missing_categories: list[str] = Field(default_factory=list)
     remaining_budget: float | None = None
+    shortfall_amount: float | None = Field(default=None, ge=0)
+    accommodation_estimate: float | None = Field(default=None, ge=0)
+    accommodation_estimate_min: float | None = Field(default=None, ge=0)
+    accommodation_estimate_max: float | None = Field(default=None, ge=0)
+    budget_fit: BudgetFitStatus = BudgetFitStatus.INSUFFICIENT_EVIDENCE
+    budget_fit_explanation: str | None = Field(default=None, max_length=500)
+    adjustment_suggestions: list[str] = Field(default_factory=list, max_length=6)
+    assumptions: list[str] = Field(default_factory=list, max_length=8)
+    nights: int | None = Field(default=None, ge=1)
+    rooms: int | None = Field(default=None, ge=1)
+    travellers: int | None = Field(default=None, ge=1)
     unconverted_currencies: dict[str, float] = Field(default_factory=dict)
 
 

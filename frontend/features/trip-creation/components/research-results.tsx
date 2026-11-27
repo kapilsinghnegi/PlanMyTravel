@@ -1,13 +1,16 @@
 'use client';
 
 import type {
+  AccommodationTierSummary,
   AttractionSelectionStatus,
   AttractionUserState,
+  BudgetFitStatus,
   CategoryResearchStatus,
   ResearchAccommodation,
   ResearchAttraction,
   ResearchBudget,
   ResearchDayTrip,
+  ResearchHotelOption,
   ResearchLocalExperience,
   ResearchPracticalInfo,
   ResearchRestaurant,
@@ -576,6 +579,44 @@ function Restaurants({
   );
 }
 
+function budgetFitLabel(fit?: BudgetFitStatus | null): string {
+  switch (fit) {
+    case 'within_budget':
+      return 'Within budget';
+    case 'near_budget':
+      return 'Near budget';
+    case 'over_budget':
+      return 'Over budget';
+    case 'incomplete_estimate':
+      return 'Incomplete estimate';
+    default:
+      return 'Insufficient pricing evidence';
+  }
+}
+
+function budgetFitVariant(
+  fit?: BudgetFitStatus | null
+): 'secondary' | 'destructive' | 'outline' {
+  if (fit === 'within_budget') return 'secondary';
+  if (fit === 'over_budget') return 'destructive';
+  return 'outline';
+}
+
+function formatMoneyRange(
+  min?: number | null,
+  max?: number | null,
+  currency?: string | null
+): string | null {
+  if (min === null || min === undefined) return null;
+  const lo = formatResearchMoney(min, currency ?? null);
+  if (!lo) return null;
+  if (max === null || max === undefined || Math.abs(max - min) < 1) {
+    return lo;
+  }
+  const hi = formatResearchMoney(max, currency ?? null);
+  return hi ? `${lo} - ${hi}` : lo;
+}
+
 function Budget({
   budget,
   selectionNote,
@@ -594,24 +635,50 @@ function Budget({
         budget.statedBudget.currency
       )
     : null;
+  const accEstimate = formatMoneyRange(
+    budget.accommodationEstimateMin ?? budget.accommodationEstimate,
+    budget.accommodationEstimateMax ?? budget.accommodationEstimate,
+    budget.currency
+  );
   const remaining =
     budget.remainingBudget !== null && budget.remainingBudget !== undefined
       ? formatResearchMoney(budget.remainingBudget, budget.currency)
       : null;
+  const shortfall =
+    budget.shortfallAmount !== null &&
+    budget.shortfallAmount !== undefined &&
+    budget.shortfallAmount > 0
+      ? formatResearchMoney(budget.shortfallAmount, budget.currency)
+      : null;
+  const effectiveFit: BudgetFitStatus =
+    budget.budgetFit ??
+    (budget.withinBudget === true
+      ? 'within_budget'
+      : budget.withinBudget === false
+        ? 'over_budget'
+        : total
+          ? 'incomplete_estimate'
+          : 'insufficient_evidence');
+  const isIncomplete = budget.completenessStatus === 'incomplete';
 
   return (
     <section className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <SectionTitle>Estimated budget</SectionTitle>
-        {budget.completenessStatus && (
-          <Badge variant="outline" className="text-xs capitalize">
-            {budget.completenessStatus === 'complete'
-              ? 'All core categories included'
-              : budget.completenessStatus === 'partial'
-                ? 'Partial estimate'
-                : 'Incomplete estimate'}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Badge variant={budgetFitVariant(effectiveFit)} className="text-xs">
+            {budgetFitLabel(effectiveFit)}
           </Badge>
-        )}
+          {budget.completenessStatus && (
+            <Badge variant="outline" className="text-xs">
+              {budget.completenessStatus === 'complete'
+                ? 'All core categories included'
+                : budget.completenessStatus === 'partial'
+                  ? 'Partial estimate'
+                  : 'Incomplete estimate'}
+            </Badge>
+          )}
+        </div>
       </div>
       {selectionNote && (
         <p className="text-muted-foreground text-xs">{selectionNote}</p>
@@ -623,43 +690,58 @@ function Budget({
             <Wallet />
           </ItemMedia>
           <ItemContent>
-            <ItemTitle>Total estimate</ItemTitle>
+            <ItemTitle>
+              {isIncomplete
+                ? 'Estimated total trip cost (incomplete)'
+                : 'Estimated total trip cost'}
+            </ItemTitle>
             <ItemDescription className="text-foreground text-base font-semibold">
-              {total ?? 'Not verified'}
+              {total ?? 'Insufficient pricing evidence'}
             </ItemDescription>
+            {perPerson && (
+              <p className="text-muted-foreground text-xs">
+                Per-person equivalent (informational): {perPerson}
+                {budget.travellers && budget.travellers > 1
+                  ? ` across ${budget.travellers} travellers`
+                  : ''}
+              </p>
+            )}
           </ItemContent>
         </Item>
+
         <Item variant="muted">
           <ItemMedia variant="icon">
-            <Wallet />
+            <BedDouble />
           </ItemMedia>
           <ItemContent>
-            <ItemTitle>Per person</ItemTitle>
-            <ItemDescription className="text-foreground text-base font-semibold">
-              {perPerson ?? 'Not verified'}
+            <ItemTitle>Total trip budget &amp; stay cost</ItemTitle>
+            <ItemDescription className="text-foreground text-sm font-semibold">
+              {stated ? `Total trip budget: ${stated}` : 'No target budget set'}
             </ItemDescription>
+            <p className="text-muted-foreground text-xs">
+              Estimated accommodation cost: {accEstimate ?? 'Not verified'}
+              {budget.nights && budget.rooms
+                ? ` (${budget.nights} night${budget.nights > 1 ? 's' : ''}, ${budget.rooms} room${budget.rooms > 1 ? 's' : ''})`
+                : ''}
+            </p>
+            {remaining && effectiveFit !== 'over_budget' && (
+              <p className="text-muted-foreground text-xs">
+                Remaining budget: {remaining}
+              </p>
+            )}
+            {shortfall && effectiveFit === 'over_budget' && (
+              <p className="text-destructive text-xs font-medium">
+                Budget shortfall: {shortfall} above your total budget
+              </p>
+            )}
           </ItemContent>
         </Item>
       </div>
 
-      {stated && (
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="text-muted-foreground">Your budget: {stated}</span>
-          {budget.withinBudget === true && (
-            <Badge variant="secondary">
-              Within budget{remaining ? ` (${remaining} buffer)` : ''}
-            </Badge>
-          )}
-          {budget.withinBudget === false && (
-            <Badge variant="destructive">Above budget</Badge>
-          )}
-          {budget.withinBudget === null &&
-            budget.completenessStatus === 'incomplete' && (
-              <Badge variant="outline">
-                Needs missing costs to confirm fit
-              </Badge>
-            )}
-        </div>
+      {budget.budgetFitExplanation && (
+        <p className="text-muted-foreground text-xs leading-relaxed">
+          {budget.budgetFitExplanation}
+        </p>
       )}
 
       {budget.missingCategories && budget.missingCategories.length > 0 && (
@@ -672,13 +754,20 @@ function Budget({
         </Alert>
       )}
 
-      {budget.breakdown.length > 0 && (
+      {budget.breakdown.length > 0 ? (
         <ItemGroup className="gap-2">
           {budget.breakdown.map((item) => {
             const basisLabel = formatPricingBasisLabel(
               item.pricingBasis ?? item.scope
             );
             const sourceLabel = formatPriceSourceLabel(item.priceSource);
+            const amountText = item.isMissing
+              ? 'Unverified'
+              : (formatMoneyRange(
+                  item.amountMin ?? item.amount,
+                  item.amountMax ?? item.amount,
+                  item.currency ?? budget.currency
+                ) ?? '—');
             return (
               <Item key={item.category} variant="outline" size="sm">
                 <ItemContent>
@@ -711,18 +800,40 @@ function Budget({
                   )}
                   {item.note && <ItemDescription>{item.note}</ItemDescription>}
                 </ItemContent>
-                <span className="text-sm font-medium">
-                  {item.isMissing
-                    ? 'Unverified'
-                    : (formatResearchMoney(
-                        item.amount,
-                        item.currency ?? budget.currency
-                      ) ?? '—')}
-                </span>
+                <span className="text-sm font-medium">{amountText}</span>
               </Item>
             );
           })}
         </ItemGroup>
+      ) : (
+        <Alert>
+          <AlertTitle>Insufficient pricing evidence</AlertTitle>
+          <AlertDescription className="text-xs">
+            Reliable category pricing could not be verified yet. Use external
+            comparison links in Accommodation and Transportation or retry Budget
+            &amp; pricing.
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {budget.adjustmentSuggestions &&
+        budget.adjustmentSuggestions.length > 0 && (
+          <div className="bg-muted/40 rounded-md p-3 text-xs">
+            <p className="text-foreground font-medium">
+              Practical budget adjustments
+            </p>
+            <ul className="text-muted-foreground mt-1 list-disc space-y-1 pl-4">
+              {budget.adjustmentSuggestions.map((tip) => (
+                <li key={tip}>{tip}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+      {budget.assumptions && budget.assumptions.length > 0 && (
+        <p className="text-muted-foreground text-[11px]">
+          Assumptions: {budget.assumptions.join(' · ')}
+        </p>
       )}
 
       {budget.notes.length > 0 && (
@@ -989,6 +1100,181 @@ function Transportation({
   );
 }
 
+function HotelCard({
+  hotel,
+  destination,
+  onSelectHotel,
+  selectingOptionId,
+}: {
+  hotel: ResearchHotelOption;
+  destination?: string;
+  onSelectHotel?: (hotelId: string) => void;
+  selectingOptionId?: string | null;
+}) {
+  const nightlyRange = formatMoneyRange(
+    hotel.priceRangeMin ?? hotel.pricePerNight,
+    hotel.priceRangeMax ?? hotel.pricePerNight,
+    hotel.currency
+  );
+  const stayRange = formatMoneyRange(
+    hotel.totalStayPriceMin ?? hotel.totalStayPrice,
+    hotel.totalStayPriceMax ?? hotel.totalStayPrice,
+    hotel.currency
+  );
+  const unitLabel = formatPricingBasisLabel(
+    hotel.pricingUnit ?? hotel.priceScope
+  );
+
+  return (
+    <Item
+      key={hotel.id ?? hotel.name}
+      variant={hotel.isSelected ? 'muted' : 'outline'}
+      className="items-start gap-3"
+    >
+      <EntityImage
+        image={hotel.image}
+        alt={hotel.name}
+        compact
+        className="size-16 shrink-0"
+      />
+      <ItemContent className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <ItemTitle>{hotel.name}</ItemTitle>
+            <Badge variant="outline" className="text-[10px] capitalize">
+              {hotel.accommodationType}
+            </Badge>
+            {hotel.recommendationLabel && (
+              <Badge variant="default" className="text-[10px]">
+                {hotel.recommendationLabel}
+              </Badge>
+            )}
+            {hotel.budgetFit && (
+              <Badge
+                variant={budgetFitVariant(hotel.budgetFit)}
+                className="text-[10px]"
+              >
+                {budgetFitLabel(hotel.budgetFit)}
+              </Badge>
+            )}
+            {hotel.priceStatus && (
+              <Badge variant="outline" className="text-[10px] font-normal">
+                {priceStatusLabel(hotel.priceStatus)}
+              </Badge>
+            )}
+            <ConfidenceBadge confidence={hotel.confidenceStatus} />
+          </div>
+          {onSelectHotel && hotel.id && hotel.pricePerNight !== null && (
+            <Button
+              type="button"
+              size="sm"
+              variant={hotel.isSelected ? 'default' : 'outline'}
+              disabled={selectingOptionId === hotel.id}
+              onClick={() => onSelectHotel(hotel.id!)}
+              className="h-7 px-2 text-xs"
+            >
+              {hotel.isSelected && <Check className="mr-1 size-3" />}
+              {hotel.isSelected ? 'Selected' : 'Use in budget'}
+            </Button>
+          )}
+        </div>
+        {hotel.description && (
+          <ItemDescription className="line-clamp-none">
+            {hotel.description}
+          </ItemDescription>
+        )}
+        <div className="text-muted-foreground mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs">
+          {(hotel.area || hotel.address) && (
+            <span className="inline-flex items-center gap-1 capitalize">
+              <MapPin className="size-3" />
+              {hotel.address ?? hotel.area}
+            </span>
+          )}
+          {nightlyRange ? (
+            <span className="text-foreground font-medium">
+              {nightlyRange} / night
+              {hotel.isStartingPrice ? ' (from)' : ''}
+              {unitLabel ? ` · ${unitLabel}` : ''}
+            </span>
+          ) : (
+            <span>
+              {hotel.priceNote ?? 'Price unavailable — check live rates'}
+            </span>
+          )}
+          {stayRange && (
+            <span className="text-foreground/90 font-medium">
+              Est. stay total: {stayRange}
+              {hotel.nights
+                ? ` (${hotel.nights} night${hotel.nights > 1 ? 's' : ''}${hotel.rooms ? `, ${hotel.rooms} room${hotel.rooms > 1 ? 's' : ''}` : ''})`
+                : ''}
+            </span>
+          )}
+          {hotel.taxesNote && <span>({hotel.taxesNote})</span>}
+          {hotel.rating !== null && (
+            <span className="inline-flex items-center gap-1">
+              <Star className="size-3" />
+              {hotel.rating}
+              {hotel.reviewCount ? ` (${hotel.reviewCount} reviews)` : ''}
+              {hotel.ratingSource ? ` · ${hotel.ratingSource}` : ''}
+            </span>
+          )}
+          {hotel.checkinDate && hotel.checkoutDate && (
+            <span>
+              {hotel.checkinDate} to {hotel.checkoutDate}
+            </span>
+          )}
+          {hotel.guests && (
+            <span>
+              {hotel.guests} guest{hotel.guests > 1 ? 's' : ''}
+              {hotel.rooms
+                ? `, ${hotel.rooms} room${hotel.rooms > 1 ? 's' : ''}`
+                : ''}
+            </span>
+          )}
+          {hotel.sourceName && <span>Source: {hotel.sourceName}</span>}
+          {hotel.lastCheckedAt && (
+            <span>Checked {formatResearchDate(hotel.lastCheckedAt)}</span>
+          )}
+        </div>
+        {hotel.budgetFitNote && (
+          <p className="text-muted-foreground mt-1 text-[11px]">
+            {hotel.budgetFitNote}
+          </p>
+        )}
+        {hotel.amenities && hotel.amenities.length > 0 && (
+          <div className="mt-1.5 flex flex-wrap gap-1">
+            {hotel.amenities.map((amenity) => (
+              <Badge
+                key={amenity}
+                variant="outline"
+                className="text-[10px] font-normal"
+              >
+                {amenity}
+              </Badge>
+            ))}
+          </div>
+        )}
+        <ExternalLinksBar
+          links={hotel.bookingLinks}
+          imageSearchUrl={
+            hotel.image?.imageSearchUrl ??
+            `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(
+              `${hotel.name} ${destination ?? ''}`.trim()
+            )}`
+          }
+          className="mt-2"
+        />
+      </ItemContent>
+    </Item>
+  );
+}
+
+const DEFAULT_TIERS: Array<{ tier: 'budget' | 'midrange' | 'premium'; label: string }> = [
+  { tier: 'budget', label: 'Budget' },
+  { tier: 'midrange', label: 'Midrange' },
+  { tier: 'premium', label: 'Premium' },
+];
+
 function Accommodation({
   accommodation,
   destination,
@@ -1001,173 +1287,176 @@ function Accommodation({
   selectingOptionId?: string | null;
 }) {
   const hotels = accommodation.hotels ?? [];
+  const tierSummaries: AccommodationTierSummary[] =
+    accommodation.tiers && accommodation.tiers.length > 0
+      ? accommodation.tiers
+      : DEFAULT_TIERS.map(({ tier, label }) => {
+          const matched = hotels.filter((h) => (h.tier ?? 'midrange') === tier);
+          return {
+            tier,
+            label,
+            nights: matched[0]?.nights ?? 1,
+            rooms: matched[0]?.rooms ?? 1,
+            guests: matched[0]?.guests ?? 1,
+            priceStatus:
+              matched.length > 0 ? 'estimated' : ('unavailable' as const),
+            confidenceStatus:
+              matched.length > 0 ? 'estimated' : ('unknown' as const),
+            optionCount: matched.length,
+            isRecommendedTier: accommodation.recommendedTier === tier,
+            budgetFit:
+              matched.length > 0
+                ? 'incomplete_estimate'
+                : ('insufficient_evidence' as const),
+            isEstimated: true,
+            explanation:
+              matched.length > 0
+                ? `${matched.length} ${label.toLowerCase()} option(s) retrieved.`
+                : `No verified ${label.toLowerCase()} options retrieved for ${destination ?? 'this destination'}.`,
+            assumptions: [],
+            bookingLinks: [],
+          };
+        });
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-4">
       <p className="text-muted-foreground leading-6">
         {accommodation.overview}
       </p>
 
-      {hotels.length > 0 && (
-        <div className="flex flex-col gap-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-foreground text-xs font-semibold">
-              Recommended properties and booking comparison
-            </p>
-            <span className="text-muted-foreground text-[11px]">
-              Booking links open external provider sites
-            </span>
-          </div>
-          <ItemGroup className="gap-2">
-            {hotels.map((hotel) => (
-              <Item
-                key={hotel.id ?? hotel.name}
-                variant={hotel.isSelected ? 'muted' : 'outline'}
-                className="items-start gap-3"
-              >
-                <EntityImage
-                  image={hotel.image}
-                  alt={hotel.name}
-                  compact
-                  className="size-16 shrink-0"
-                />
-                <ItemContent className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <ItemTitle>{hotel.name}</ItemTitle>
-                      <Badge
-                        variant="outline"
-                        className="text-[10px] capitalize"
-                      >
-                        {hotel.accommodationType}
-                      </Badge>
-                      {hotel.recommendationLabel && (
-                        <Badge variant="default" className="text-[10px]">
-                          {hotel.recommendationLabel}
-                        </Badge>
-                      )}
-                      {hotel.matchesBudget === true && (
-                        <Badge variant="secondary" className="text-[10px]">
-                          Within budget target
-                        </Badge>
-                      )}
-                      {hotel.priceStatus && (
-                        <Badge
-                          variant="outline"
-                          className="text-[10px] font-normal"
-                        >
-                          {priceStatusLabel(hotel.priceStatus)}
-                        </Badge>
-                      )}
-                      <ConfidenceBadge confidence={hotel.confidenceStatus} />
-                    </div>
-                    {onSelectHotel &&
-                      hotel.id &&
-                      hotel.pricePerNight !== null && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant={hotel.isSelected ? 'default' : 'outline'}
-                          disabled={selectingOptionId === hotel.id}
-                          onClick={() => onSelectHotel(hotel.id!)}
-                          className="h-7 px-2 text-xs"
-                        >
-                          {hotel.isSelected && (
-                            <Check className="mr-1 size-3" />
-                          )}
-                          {hotel.isSelected ? 'Selected' : 'Use in budget'}
-                        </Button>
-                      )}
-                  </div>
-                  {hotel.description && (
-                    <ItemDescription className="line-clamp-none">
-                      {hotel.description}
-                    </ItemDescription>
-                  )}
-                  <div className="text-muted-foreground mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs">
-                    {(hotel.area || hotel.address) && (
-                      <span className="inline-flex items-center gap-1 capitalize">
-                        <MapPin className="size-3" />
-                        {hotel.address ?? hotel.area}
-                      </span>
-                    )}
-                    {hotel.pricePerNight !== null ? (
-                      <span className="text-foreground font-medium">
-                        {formatResearchMoney(
-                          hotel.pricePerNight,
-                          hotel.currency
-                        )}{' '}
-                        / night
-                        {hotel.priceScope !== 'per_room_per_night'
-                          ? ` (${hotel.priceScope.replace(/_/g, ' ')})`
-                          : ''}
-                      </span>
-                    ) : (
-                      <span>
-                        {hotel.priceNote ??
-                          'Price unavailable — check live rates'}
-                      </span>
-                    )}
-                    {hotel.taxesNote && <span>({hotel.taxesNote})</span>}
-                    {hotel.rating !== null && (
-                      <span className="inline-flex items-center gap-1">
-                        <Star className="size-3" />
-                        {hotel.rating}
-                        {hotel.reviewCount
-                          ? ` (${hotel.reviewCount} reviews)`
-                          : ''}
-                        {hotel.ratingSource ? ` · ${hotel.ratingSource}` : ''}
-                      </span>
-                    )}
-                    {hotel.checkinDate && hotel.checkoutDate && (
-                      <span>
-                        {hotel.checkinDate} to {hotel.checkoutDate}
-                      </span>
-                    )}
-                    {hotel.guests && (
-                      <span>
-                        {hotel.guests} guest{hotel.guests > 1 ? 's' : ''}
-                        {hotel.rooms
-                          ? `, ${hotel.rooms} room${hotel.rooms > 1 ? 's' : ''}`
-                          : ''}
-                      </span>
-                    )}
-                    {hotel.roomInfo && <span>{hotel.roomInfo}</span>}
-                    {hotel.lastCheckedAt && (
-                      <span>
-                        Checked {formatResearchDate(hotel.lastCheckedAt)}
-                      </span>
-                    )}
-                  </div>
-                  {hotel.amenities && hotel.amenities.length > 0 && (
-                    <div className="mt-1.5 flex flex-wrap gap-1">
-                      {hotel.amenities.map((amenity) => (
-                        <Badge
-                          key={amenity}
-                          variant="outline"
-                          className="text-[10px] font-normal"
-                        >
-                          {amenity}
-                        </Badge>
-                      ))}
-                    </div>
-                  )}
-                  <ExternalLinksBar
-                    links={hotel.bookingLinks}
-                    imageSearchUrl={
-                      hotel.image?.imageSearchUrl ??
-                      `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(
-                        `${hotel.name} ${destination ?? ''}`.trim()
-                      )}`
-                    }
-                    className="mt-2"
-                  />
-                </ItemContent>
-              </Item>
-            ))}
-          </ItemGroup>
-        </div>
+      {accommodation.tierRecommendationReason && (
+        <Alert>
+          <Sparkles className="size-4" />
+          <AlertTitle className="text-xs font-semibold">
+            {accommodation.recommendedTier
+              ? `Recommended tier: ${accommodation.recommendedTier.charAt(0).toUpperCase() + accommodation.recommendedTier.slice(1)}`
+              : 'Stay recommendation'}
+          </AlertTitle>
+          <AlertDescription className="text-xs">
+            {accommodation.tierRecommendationReason}
+          </AlertDescription>
+        </Alert>
       )}
+
+      <div className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-foreground text-xs font-semibold">
+            Accommodation tiers (Budget · Midrange · Premium)
+          </p>
+          <span className="text-muted-foreground text-[11px]">
+            External links open provider sites to confirm live inventory
+          </span>
+        </div>
+
+        {tierSummaries.map((tierSummary) => {
+          const tierHotels = hotels.filter(
+            (h) => (h.tier ?? 'midrange') === tierSummary.tier
+          );
+          const nightlyText = formatMoneyRange(
+            tierSummary.nightlyMin,
+            tierSummary.nightlyMax,
+            tierSummary.currency
+          );
+          const stayText = formatMoneyRange(
+            tierSummary.totalStayMin,
+            tierSummary.totalStayMax,
+            tierSummary.currency
+          );
+
+          return (
+            <Card
+              key={tierSummary.tier}
+              className={
+                tierSummary.isRecommendedTier
+                  ? 'border-primary/50 bg-muted/20 shadow-none'
+                  : 'shadow-none'
+              }
+            >
+              <CardHeader className="pb-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <CardTitle className="text-sm">
+                      {tierSummary.label}
+                    </CardTitle>
+                    {tierSummary.isRecommendedTier && (
+                      <Badge variant="default" className="text-[10px]">
+                        Recommended
+                      </Badge>
+                    )}
+                    <Badge
+                      variant={budgetFitVariant(tierSummary.budgetFit)}
+                      className="text-[10px]"
+                    >
+                      {budgetFitLabel(tierSummary.budgetFit)}
+                    </Badge>
+                    <Badge
+                      variant="outline"
+                      className="text-[10px] font-normal"
+                    >
+                      {priceStatusLabel(tierSummary.priceStatus)}
+                    </Badge>
+                    <ConfidenceBadge
+                      confidence={tierSummary.confidenceStatus}
+                    />
+                  </div>
+                  <div className="text-right text-xs">
+                    <p className="text-foreground font-semibold">
+                      {nightlyText
+                        ? `${nightlyText} / room / night`
+                        : 'Rate unavailable'}
+                    </p>
+                    {stayText && (
+                      <p className="text-muted-foreground text-[11px]">
+                        Stay total ({tierSummary.nights} night
+                        {tierSummary.nights > 1 ? 's' : ''}, {tierSummary.rooms}{' '}
+                        room{tierSummary.rooms > 1 ? 's' : ''}): {stayText}
+                      </p>
+                    )}
+                  </div>
+                </div>
+                {tierSummary.explanation && (
+                  <CardDescription className="text-xs">
+                    {tierSummary.explanation}
+                  </CardDescription>
+                )}
+              </CardHeader>
+              <CardContent className="flex flex-col gap-2 pt-0">
+                {tierHotels.length > 0 ? (
+                  <ItemGroup className="gap-2">
+                    {tierHotels.map((hotel) => (
+                      <HotelCard
+                        key={hotel.id ?? hotel.name}
+                        hotel={hotel}
+                        destination={destination}
+                        onSelectHotel={onSelectHotel}
+                        selectingOptionId={selectingOptionId}
+                      />
+                    ))}
+                  </ItemGroup>
+                ) : (
+                  <div className="text-muted-foreground bg-muted/30 rounded-md p-2.5 text-xs">
+                    <p>
+                      No direct {tierSummary.label.toLowerCase()} properties were
+                      verified from retrieved sources.
+                    </p>
+                    {tierSummary.bookingLinks.length > 0 && (
+                      <ExternalLinksBar
+                        links={tierSummary.bookingLinks}
+                        className="mt-2"
+                      />
+                    )}
+                  </div>
+                )}
+                {tierSummary.assumptions.length > 0 && (
+                  <p className="text-muted-foreground text-[11px]">
+                    {tierSummary.assumptions.join(' · ')}
+                  </p>
+                )}
+              </CardContent>
+            </Card>
+          );
+        })}
+      </div>
 
       {accommodation.areas.length > 0 && (
         <div className="flex flex-col gap-2">

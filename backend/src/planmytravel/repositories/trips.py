@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from planmytravel.core.auth import RequestIdentity, coerce_identity
 from planmytravel.core.exceptions import ForbiddenError
+from planmytravel.models.checkpoint import LangGraphCheckpoint, LangGraphCheckpointWrite
 from planmytravel.models.conversation import Conversation
 from planmytravel.models.itinerary import (
     Itinerary,
@@ -171,6 +172,15 @@ class TripRepository:
             .returning(Trip.id)
         )
         claimed_ids = list((await self.session.execute(update_stmt)).scalars().all())
+        if claimed_ids:
+            from planmytravel.ai.graph.checkpointer import migrate_trip_checkpoints
+
+            await migrate_trip_checkpoints(
+                self.session,
+                trip_ids=claimed_ids,
+                old_owner_scope=f"guest:{guest_session_id}",
+                new_owner_scope=f"user:{owner_user_id}",
+            )
         await self.session.flush()
 
         post_claimed = await self.get_claimed_from_guest_session(guest_session_id)
@@ -325,6 +335,12 @@ class TripRepository:
                 delete(Message).where(Message.conversation_id.in_(conversation_ids))
             )
         await self.session.execute(delete(Conversation).where(Conversation.trip_id == trip_id))
+        await self.session.execute(
+            delete(LangGraphCheckpointWrite).where(LangGraphCheckpointWrite.trip_id == trip_id)
+        )
+        await self.session.execute(
+            delete(LangGraphCheckpoint).where(LangGraphCheckpoint.trip_id == trip_id)
+        )
 
         await self.session.execute(delete(Trip).where(Trip.id == trip_id))
         await self.session.flush()

@@ -28,6 +28,7 @@ class AssistantIntent(enum.StrEnum):
     BUDGET_OR_STAY_UPDATE = "budget_or_stay_update"
     RESEARCH_REQUEST = "research_request"
     ATTRACTION_SELECTION = "attraction_selection"
+    ITINERARY_GENERATION = "itinerary_generation"
     ITINERARY_MODIFICATION = "itinerary_modification"
     BUDGET_QUESTION = "budget_question"
     CLARIFICATION_NEEDED = "clarification_needed"

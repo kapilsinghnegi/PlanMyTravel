@@ -1,8 +1,13 @@
 import uuid
 
-from fastapi import APIRouter, Body, status
+from fastapi import APIRouter, Body, Request, Response, status
 
-from planmytravel.api.deps import CurrentIdentity, ResearchServiceDep
+from planmytravel.api.deps import (
+    CurrentIdentity,
+    RateLimiterDep,
+    ResearchServiceDep,
+    SettingsDep,
+)
 from planmytravel.schemas.research import (
     AttractionSelectionUpdateRequest,
     BookingSelectionRequest,
@@ -18,11 +23,24 @@ router = APIRouter(prefix="/trips/{trip_id}/research", tags=["research"])
 
 @router.post("", response_model=ResearchJobResponse, status_code=status.HTTP_202_ACCEPTED)
 async def start_research(
+    request: Request,
+    response: Response,
     trip_id: uuid.UUID,
     identity: CurrentIdentity,
     service: ResearchServiceDep,
+    settings: SettingsDep,
+    limiter: RateLimiterDep,
     body: StartResearchRequest | None = Body(default=None),
 ) -> ResearchJobResponse:
+    await limiter.check(
+        request=request,
+        response=response,
+        scope="research",
+        limit=settings.rate_limit_research_limit,
+        window_seconds=settings.rate_limit_research_window_seconds,
+        identity=identity,
+        trip_id=trip_id,
+    )
     return await service.start(
         trip_id,
         identity,
@@ -32,11 +50,24 @@ async def start_research(
 
 @router.post("/refresh", response_model=ResearchJobResponse, status_code=status.HTTP_202_ACCEPTED)
 async def refresh_research(
+    request: Request,
+    response: Response,
     trip_id: uuid.UUID,
     identity: CurrentIdentity,
     service: ResearchServiceDep,
+    settings: SettingsDep,
+    limiter: RateLimiterDep,
     body: StartResearchRequest | None = Body(default=None),
 ) -> ResearchJobResponse:
+    await limiter.check(
+        request=request,
+        response=response,
+        scope="research",
+        limit=settings.rate_limit_research_limit,
+        window_seconds=settings.rate_limit_research_window_seconds,
+        identity=identity,
+        trip_id=trip_id,
+    )
     return await service.start(
         trip_id,
         identity,
@@ -50,12 +81,25 @@ async def refresh_research(
     status_code=status.HTTP_202_ACCEPTED,
 )
 async def retry_research_category(
+    request: Request,
+    response: Response,
     trip_id: uuid.UUID,
     category: str,
     identity: CurrentIdentity,
     service: ResearchServiceDep,
+    settings: SettingsDep,
+    limiter: RateLimiterDep,
     body: CategoryRetryRequest | None = Body(default=None),
 ) -> ResearchJobResponse:
+    await limiter.check(
+        request=request,
+        response=response,
+        scope="research",
+        limit=settings.rate_limit_research_limit,
+        window_seconds=settings.rate_limit_research_window_seconds,
+        identity=identity,
+        trip_id=trip_id,
+    )
     return await service.retry_category(
         trip_id,
         identity,

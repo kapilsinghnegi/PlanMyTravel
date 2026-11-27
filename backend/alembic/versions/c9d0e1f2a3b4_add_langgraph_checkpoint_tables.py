@@ -66,9 +66,7 @@ def upgrade() -> None:
         sa.Column("value", sa.LargeBinary(), nullable=False),
         sa.Column("task_path", sa.String(length=255), nullable=False),
         sa.ForeignKeyConstraint(["trip_id"], ["trips.id"], ondelete="CASCADE"),
-        sa.PrimaryKeyConstraint(
-            "thread_id", "checkpoint_ns", "checkpoint_id", "task_id", "idx"
-        ),
+        sa.PrimaryKeyConstraint("thread_id", "checkpoint_ns", "checkpoint_id", "task_id", "idx"),
     )
 
 

@@ -112,12 +112,25 @@ export interface CategoryResearchStatus {
   lastError?: string | null;
 }
 
+export type AccommodationTier = 'budget' | 'midrange' | 'premium';
+
+export type BudgetFitStatus =
+  | 'within_budget'
+  | 'near_budget'
+  | 'over_budget'
+  | 'incomplete_estimate'
+  | 'insufficient_evidence';
+
+export type TaxesStatus = 'included' | 'excluded' | 'unknown';
+
 export interface ExternalLink {
   label: string;
   url: string;
   provider: string;
   linkType: string;
   isExternal?: boolean;
+  isSearchLink?: boolean;
+  availabilityNote?: string | null;
 }
 
 export interface ImageMetadata {
@@ -326,17 +339,33 @@ export interface ResearchHotelOption {
   pricePerNight: number | null;
   currency: string | null;
   priceScope: PriceScope;
+  pricingUnit?: string | null;
+  sourceAmount?: number | null;
+  sourceCurrency?: string | null;
+  priceRangeMin?: number | null;
+  priceRangeMax?: number | null;
+  totalStayPrice?: number | null;
+  totalStayPriceMin?: number | null;
+  totalStayPriceMax?: number | null;
+  nights?: number | null;
   priceStatus?: BookingPriceStatus;
   priceNote: string | null;
   taxesNote: string | null;
+  taxesIncluded?: boolean | null;
+  taxesStatus?: TaxesStatus;
+  isStartingPrice?: boolean;
   checkinDate?: string | null;
   checkoutDate?: string | null;
   guests?: number | null;
   rooms?: number | null;
+  tier?: AccommodationTier | null;
+  budgetFit?: BudgetFitStatus | null;
+  budgetFitNote?: string | null;
   rating: number | null;
   reviewCount: number | null;
   ratingSource?: string | null;
   provider: string | null;
+  sourceName?: string | null;
   listingUrl: string | null;
   bookingLinks: ExternalLink[];
   image: ImageMetadata | null;
@@ -350,10 +379,37 @@ export interface ResearchHotelOption {
   sourceUrls?: string[];
 }
 
+export interface AccommodationTierSummary {
+  tier: AccommodationTier;
+  label: string;
+  nightlyMin?: number | null;
+  nightlyMax?: number | null;
+  totalStayMin?: number | null;
+  totalStayMax?: number | null;
+  currency?: string | null;
+  nights: number;
+  rooms: number;
+  guests: number;
+  priceStatus: BookingPriceStatus;
+  confidenceStatus: DataConfidence;
+  optionCount: number;
+  recommendedOptionId?: string | null;
+  recommendedOptionName?: string | null;
+  isRecommendedTier: boolean;
+  budgetFit: BudgetFitStatus;
+  isEstimated: boolean;
+  explanation: string;
+  assumptions: string[];
+  bookingLinks: ExternalLink[];
+}
+
 export interface ResearchAccommodation {
   overview: string;
   areas: ResearchAccommodationArea[];
   hotels?: ResearchHotelOption[];
+  tiers?: AccommodationTierSummary[];
+  recommendedTier?: AccommodationTier | null;
+  tierRecommendationReason?: string | null;
 }
 
 export interface ResearchPracticalInfo {
@@ -371,6 +427,8 @@ export interface ResearchPracticalInfo {
 export interface ResearchBudgetItem {
   category: string;
   amount: number | null;
+  amountMin?: number | null;
+  amountMax?: number | null;
   currency?: string | null;
   scope?: PriceScope;
   isMissing?: boolean;
@@ -381,6 +439,8 @@ export interface ResearchBudgetItem {
   rooms?: number | null;
   travellers?: number | null;
   priceSource?: string | null;
+  confidenceStatus?: DataConfidence | null;
+  sourceUrl?: string | null;
   calculationLabel?: string | null;
   assumptionNote?: string | null;
 }
@@ -402,6 +462,17 @@ export interface ResearchBudget {
   completenessStatus?: BudgetCompleteness;
   missingCategories?: string[];
   remainingBudget?: number | null;
+  shortfallAmount?: number | null;
+  accommodationEstimate?: number | null;
+  accommodationEstimateMin?: number | null;
+  accommodationEstimateMax?: number | null;
+  budgetFit?: BudgetFitStatus;
+  budgetFitExplanation?: string | null;
+  adjustmentSuggestions?: string[];
+  assumptions?: string[];
+  nights?: number | null;
+  rooms?: number | null;
+  travellers?: number | null;
   unconvertedCurrencies?: Record<string, number>;
 }
 

@@ -70,9 +70,7 @@ async def recover_pricing_from_evidence(
 
     formatted_findings = format_findings(scoped_items, max_chars=3600)
     if not formatted_findings.strip():
-        return BudgetDraft(), LLMCompletion(
-            data={}, provider=provider.name, model=provider.model
-        )
+        return BudgetDraft(), LLMCompletion(data={}, provider=provider.name, model=provider.model)
 
     source_lines = "\n".join(f"[{src.id}] {src.title[:60]} ({src.domain})" for src in sources[:24])
     stated_budget = (

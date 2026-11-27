@@ -16,8 +16,13 @@ vi.mock('@/lib/auth/client', () => ({
 
 import {
   claimGuestTrips,
+  clearGuestSessionId,
+  createTrip,
+  ensureServerGuestSession,
   listTrips,
   previewGuestTripsForClaim,
+  userFacingApiError,
+  TripApiError,
 } from '@/features/trip-creation/services/trip-api';
 import {
   buildCacheOwnerKey,
@@ -70,6 +75,7 @@ describe('auth API header routing and token refresh', () => {
   beforeEach(() => {
     mockGetAuthenticatedBearerToken.mockReset();
     clearAllTripCaches();
+    clearGuestSessionId();
   });
 
   afterEach(() => {
@@ -131,35 +137,63 @@ describe('auth API header routing and token refresh', () => {
     expect(secondHeaders.Authorization).toBe('Bearer eyJ.fresh.jwt');
   });
 
-  it('falls back to X-Guest-Session-Id when not authenticated', async () => {
+  it('uses credentials: include and attaches X-CSRF-Token without X-Guest-Session-Id for guest writes', async () => {
     mockGetAuthenticatedBearerToken.mockResolvedValue(null);
-    const fetchSpy = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        trips: [],
-        total: 0,
-        active_count: 0,
-        older_count: 0,
-      }),
-    });
+    const fetchSpy = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        headers: new Headers(),
+        json: async () => ({
+          active: false,
+          guest_session_id: null,
+          csrf_token: null,
+          expires_at: null,
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        headers: new Headers({ 'X-CSRF-Token': 'csrf-secret-1' }),
+        json: async () => ({
+          active: true,
+          guest_session_id: 'guest-123',
+          csrf_token: 'csrf-secret-1',
+          expires_at: '2027-01-01T00:00:00Z',
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        headers: new Headers(),
+        json: async () => ({
+          trip: { id: 'trip-1', guest_session_id: 'guest-123' },
+          messages: [],
+          next_question: null,
+        }),
+      });
     global.fetch = fetchSpy;
 
-    await listTrips('guest-123');
+    const session = await ensureServerGuestSession();
+    expect(session.guest_session_id).toBe('guest-123');
 
-    const [, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    await createTrip();
+
+    const [, init] = fetchSpy.mock.calls[2] as [string, RequestInit];
     const headers = init.headers as Record<string, string>;
+    expect(init.credentials).toBe('include');
     expect(headers.Authorization).toBeUndefined();
-    expect(headers['X-Guest-Session-Id']).toBe('guest-123');
+    expect(headers['X-Guest-Session-Id']).toBeUndefined();
+    expect(headers['X-CSRF-Token']).toBe('csrf-secret-1');
+    expect(JSON.parse(String(init.body))).toEqual({});
   });
 
-  it('calls guest trip preview and claim endpoints with Bearer JWT and body payload', async () => {
+  it('calls guest trip preview and claim endpoints with Bearer JWT, credentials: include, and empty body', async () => {
     mockGetAuthenticatedBearerToken.mockResolvedValue('eyJ.user.jwt');
     const fetchSpy = vi
       .fn()
       .mockResolvedValueOnce({
         ok: true,
+        headers: new Headers(),
         json: async () => ({
-          guest_session_id: 'guest-abc',
           claimable_count: 1,
           already_claimed_count: 0,
           trips: [],
@@ -167,6 +201,7 @@ describe('auth API header routing and token refresh', () => {
       })
       .mockResolvedValueOnce({
         ok: true,
+        headers: new Headers(),
         json: async () => ({
           claimed_count: 1,
           already_claimed_or_unavailable: 0,
@@ -188,18 +223,20 @@ describe('auth API header routing and token refresh', () => {
       RequestInit,
     ];
     expect(previewUrl).toContain('/api/v1/auth/guest-trips/preview');
-    expect(JSON.parse(String(previewInit.body))).toEqual({
-      guest_session_id: 'guest-abc',
-    });
+    expect(previewInit.credentials).toBe('include');
+    expect(JSON.parse(String(previewInit.body))).toEqual({});
 
     const [claimUrl, claimInit] = fetchSpy.mock.calls[1] as [
       string,
       RequestInit,
     ];
     expect(claimUrl).toContain('/api/v1/auth/claim-guest-trips');
-    expect(JSON.parse(String(claimInit.body))).toEqual({
-      guest_session_id: 'guest-abc',
-    });
+    expect(claimInit.credentials).toBe('include');
+    expect(JSON.parse(String(claimInit.body))).toEqual({});
+
+    expect(
+      userFacingApiError(new TripApiError('Too fast', 429, 'rate_limit_exceeded'))
+    ).toContain('too quickly');
   });
 });
 

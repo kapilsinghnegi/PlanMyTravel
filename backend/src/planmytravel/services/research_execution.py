@@ -580,15 +580,7 @@ class ResearchExecutor:
                     "category_snapshots": snapshots,
                 }
             )
-            statuses = compute_category_statuses(merged_content, now=now)
-            return merged_content.model_copy(
-                update={
-                    "category_statuses": statuses,
-                    "completeness_status": compute_overall_completeness(
-                        statuses, synthesis_status=merged_content.synthesis_status
-                    ),
-                }
-            )
+            return recompute_pricing_only(merged_content, requirements, now=now)
 
         # General category retry via synthesizer for remaining section-scoped categories
         draft, completion = await self.synthesizer.synthesize(

@@ -93,6 +93,13 @@ class ItineraryExecutor:
                 return
 
             research_data, evidence_items = await self._load_latest_research(session, trip_id)
+            if not research_data:
+                await job_repo.mark_failed(
+                    job_id=job_id,
+                    error="Destination research is required before building an itinerary.",
+                )
+                await session.commit()
+                return
             constraints = _parse_trip_constraints(
                 trip.requirements or {}, research_data=research_data
             )

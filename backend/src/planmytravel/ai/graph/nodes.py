@@ -312,9 +312,7 @@ async def classify_intent_node(
             }
 
         turn_patch = (
-            turn.requirements.model_dump(mode="json", exclude_none=True)
-            if turn is not None
-            else {}
+            turn.requirements.model_dump(mode="json", exclude_none=True) if turn is not None else {}
         )
         if not turn_patch and det.requirements_patch:
             turn_patch = det.requirements_patch.model_dump(mode="json", exclude_none=True)
@@ -382,7 +380,10 @@ def route_after_classification(state: TripGraphState) -> str:
         return "execute_research"
     if intent == AssistantIntent.ATTRACTION_SELECTION.value:
         return "execute_attraction"
-    if intent == AssistantIntent.ITINERARY_MODIFICATION.value:
+    if intent in {
+        AssistantIntent.ITINERARY_GENERATION.value,
+        AssistantIntent.ITINERARY_MODIFICATION.value,
+    }:
         return "execute_itinerary"
     return "answer_or_clarify"
 
@@ -509,9 +510,11 @@ async def execute_research_node(
 
     # Require explicit confirmation before first research when awaiting confirmation
     user_text = state.get("user_message", "")
-    if trip.status == TripStatus.AWAITING_CONFIRMATION and not req_service.is_start_research(
-        user_text
-    ) and not req_service.is_explicit_confirmation(user_text):
+    if (
+        trip.status == TripStatus.AWAITING_CONFIRMATION
+        and not req_service.is_start_research(user_text)
+        and not req_service.is_explicit_confirmation(user_text)
+    ):
         cat = state.get("target_research_category") or "full"
         return {
             "action_kind": "confirmation_required",
@@ -641,6 +644,30 @@ async def execute_itinerary_node(
     config: RunnableConfig,
 ) -> dict[str, Any]:
     runtime = _runtime(config)
+    itinerary_service = ItineraryService(
+        runtime.session,
+        runtime.settings,
+        editor_agent=runtime.editor_agent,
+    )
+    if state.get("intent") == AssistantIntent.ITINERARY_GENERATION.value:
+        try:
+            job = await itinerary_service.start_generation_job(runtime.trip.id, runtime.identity)
+            job_status = job.status.value if hasattr(job.status, "value") else str(job.status)
+            return {
+                "action_kind": "itinerary_generation_started",
+                "operation_result": {
+                    "job_started": True,
+                    "job_id": str(job.id),
+                    "job_status": job_status,
+                },
+            }
+        except AppError as exc:
+            return {
+                "action_kind": "clarification",
+                "clarification_question": exc.message,
+                "operation_result": {"job_started": False, "reason": exc.code},
+            }
+
     if runtime.active_itinerary is None:
         return {
             "action_kind": "clarification",
@@ -648,11 +675,6 @@ async def execute_itinerary_node(
         }
 
     history_payload = list(state.get("history") or [])[-8:]
-    itinerary_service = ItineraryService(
-        runtime.session,
-        runtime.settings,
-        editor_agent=runtime.editor_agent,
-    )
     try:
         proposal = await itinerary_service.create_ai_proposal(
             runtime.trip.id,
@@ -762,7 +784,25 @@ async def answer_or_clarify_node(
             res_budget = raw_research_result.get("budget")
             if isinstance(res_budget, dict):
                 budget_info["research_total"] = res_budget.get("total_estimate")
+                budget_info["research_per_person"] = res_budget.get("per_person_estimate")
                 budget_info["research_currency"] = res_budget.get("currency")
+                budget_info["accommodation_estimate"] = res_budget.get("accommodation_estimate")
+                budget_info["remaining_budget"] = res_budget.get("remaining_budget")
+                budget_info["shortfall_amount"] = res_budget.get("shortfall_amount")
+                budget_info["budget_fit"] = res_budget.get("budget_fit")
+                budget_info["budget_fit_explanation"] = res_budget.get("budget_fit_explanation")
+            res_acc = raw_research_result.get("accommodation")
+            if isinstance(res_acc, dict):
+                budget_info["recommended_tier"] = res_acc.get("recommended_tier")
+                budget_info["tier_reason"] = res_acc.get("tier_recommendation_reason")
+                hotels = res_acc.get("hotels")
+                if isinstance(hotels, list):
+                    selected = next(
+                        (h for h in hotels if isinstance(h, dict) and h.get("is_selected")),
+                        None,
+                    )
+                    if selected and selected.get("name"):
+                        budget_info["selected_hotel"] = str(selected["name"])
         return {
             "action_kind": "answered",
             "operation_result": {"budget_summary": budget_info},
@@ -825,6 +865,10 @@ def _contextual_suggestions(state: TripGraphState) -> list[str]:
         outdated = (state.get("operation_result") or {}).get("outdated_categories") or {}
         if outdated:
             suggestions.insert(0, "Refresh outdated research now")
+        else:
+            suggestions.insert(0, "Generate my itinerary")
+    elif has_itinerary:
+        suggestions.insert(0, "What is my estimated budget?")
 
     return list(dict.fromkeys(suggestions))[:4]
 
@@ -910,17 +954,19 @@ async def compose_response_node(
         name = op.get("attraction_name") or "that attraction"
         state_label = str(op.get("state") or "selected").replace("_", " ")
         final_text = f"Updated **{name}** to **{state_label}** in your attractions list."
+    elif action_kind == "itinerary_generation_started":
+        final_text = (
+            "I've started generating your itinerary from your current trip requirements "
+            "and research. Open the Itinerary view to review your shortlisted attractions "
+            "and finalize the schedule."
+        )
     elif action_kind == "itinerary_proposal_created":
         explanation = op.get("explanation") or "I prepared an updated itinerary draft."
         days = op.get("affected_days") or []
-        days_note = (
-            f"Affected: Day {', '.join(str(d) for d in days)}. " if days else ""
-        )
+        days_note = f"Affected: Day {', '.join(str(d) for d in days)}. " if days else ""
         conflicts = int(op.get("manual_conflicts") or 0)
         conflict_note = (
-            f"Note: {conflicts} manual edit protection(s) kept intact. "
-            if conflicts
-            else ""
+            f"Note: {conflicts} manual edit protection(s) kept intact. " if conflicts else ""
         )
         final_text = (
             f"{explanation}\n\n"
@@ -969,19 +1015,43 @@ async def compose_response_node(
         budget_summary = op.get("budget_summary")
         if isinstance(budget_summary, dict):
             currency = (
-                budget_summary.get("currency")
-                or budget_summary.get("research_currency")
-                or "INR"
+                budget_summary.get("currency") or budget_summary.get("research_currency") or "INR"
             )
             stated = budget_summary.get("stated_amount")
             res_total = budget_summary.get("research_total")
             parts: list[str] = []
             if stated is not None:
-                parts.append(f"Your stated budget is {currency} {stated:,.0f}.")
+                parts.append(f"Your total trip budget is {currency} {stated:,.0f}.")
             if res_total is not None:
-                parts.append(
-                    f"Current research estimates the trip around {currency} {res_total:,.0f}."
+                per_person = budget_summary.get("research_per_person")
+                pp_note = (
+                    f" ({currency} {per_person:,.0f} per-person equivalent)"
+                    if per_person is not None
+                    else ""
                 )
+                parts.append(
+                    "Current research estimates the total trip cost around "
+                    f"{currency} {res_total:,.0f}{pp_note}."
+                )
+            acc_est = budget_summary.get("accommodation_estimate")
+            selected_hotel = budget_summary.get("selected_hotel")
+            if acc_est is not None:
+                hotel_note = f" (using {selected_hotel})" if selected_hotel else ""
+                parts.append(f"Estimated accommodation is {currency} {acc_est:,.0f}{hotel_note}.")
+            rec_tier = budget_summary.get("recommended_tier")
+            if rec_tier:
+                parts.append(f"Recommended hotel tier: {str(rec_tier).title()}.")
+            shortfall = budget_summary.get("shortfall_amount")
+            remaining = budget_summary.get("remaining_budget")
+            if shortfall is not None and shortfall > 0:
+                parts.append(
+                    f"Projected shortfall is {currency} {shortfall:,.0f} above your total budget."
+                )
+            elif remaining is not None:
+                parts.append(f"Estimated remaining budget: {currency} {remaining:,.0f}.")
+            fit_explanation = budget_summary.get("budget_fit_explanation")
+            if fit_explanation:
+                parts.append(str(fit_explanation))
             if parts:
                 parts.append(
                     "Let me know if you'd like to adjust your overall budget or hotel preference."

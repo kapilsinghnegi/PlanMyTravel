@@ -12,8 +12,6 @@ from planmytravel.schemas.requirements import Budget, QuestionField, TravelDates
 class CreateTripRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    guest_session_id: uuid.UUID | None = None
-
 
 class TripLifecycleUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")

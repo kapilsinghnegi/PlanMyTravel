@@ -11,7 +11,7 @@ from planmytravel.api.deps import get_trip_agent
 from planmytravel.core.config import Settings, get_settings
 from planmytravel.db.session import get_session
 from planmytravel.main import create_app
-from tests.conftest import FakeAgent, make_turn
+from tests.conftest import FakeAgent, guest_headers_from_response, make_turn
 
 
 @pytest_asyncio.fixture
@@ -64,6 +64,7 @@ async def test_create_trip_returns_collecting_state(client: AsyncClient) -> None
 async def test_message_endpoints_require_a_guest_session(client: AsyncClient) -> None:
     created = await client.post("/api/v1/trips", json={})
     trip_id = created.json()["trip"]["id"]
+    client.cookies.clear()
 
     response = await client.post(
         f"/api/v1/trips/{trip_id}/messages",
@@ -78,11 +79,11 @@ async def test_sending_a_message_returns_the_conversation(client: AsyncClient) -
     created = await client.post("/api/v1/trips", json={})
     payload = created.json()
     trip_id = payload["trip"]["id"]
-    guest_session_id = payload["trip"]["guest_session_id"]
+    guest_headers = guest_headers_from_response(created)
 
     response = await client.post(
         f"/api/v1/trips/{trip_id}/messages",
-        headers={"X-Guest-Session-Id": guest_session_id},
+        headers=guest_headers,
         json={"content": "Plan a 5 day trip to Japan", "client_message_id": str(uuid.uuid4())},
     )
 
@@ -97,10 +98,15 @@ async def test_sending_a_message_returns_the_conversation(client: AsyncClient) -
 async def test_trips_are_scoped_to_the_guest_session(client: AsyncClient) -> None:
     created = await client.post("/api/v1/trips", json={})
     trip_id = created.json()["trip"]["id"]
+    client.cookies.clear()
+
+    other_session = await client.post("/api/v1/auth/guest-session")
+    other_headers = guest_headers_from_response(other_session)
+    client.cookies.clear()
 
     response = await client.get(
         f"/api/v1/trips/{trip_id}",
-        headers={"X-Guest-Session-Id": str(uuid.uuid4())},
+        headers=other_headers,
     )
 
     assert response.status_code == 404
@@ -111,11 +117,11 @@ async def test_patch_requirements_normalizes_panel_input(client: AsyncClient) ->
     created = await client.post("/api/v1/trips", json={})
     payload = created.json()
     trip_id = payload["trip"]["id"]
-    guest_session_id = payload["trip"]["guest_session_id"]
+    guest_headers = guest_headers_from_response(created)
 
     response = await client.patch(
         f"/api/v1/trips/{trip_id}/requirements",
-        headers={"X-Guest-Session-Id": guest_session_id},
+        headers=guest_headers,
         json={
             "duration_days": "7 days",
             "budget": "2 lakh INR total",
@@ -135,11 +141,11 @@ async def test_invalid_payloads_are_rejected(client: AsyncClient) -> None:
     created = await client.post("/api/v1/trips", json={})
     payload = created.json()
     trip_id = payload["trip"]["id"]
-    guest_session_id = payload["trip"]["guest_session_id"]
+    guest_headers = guest_headers_from_response(created)
 
     response = await client.post(
         f"/api/v1/trips/{trip_id}/messages",
-        headers={"X-Guest-Session-Id": guest_session_id},
+        headers=guest_headers,
         json={"content": ""},
     )
 

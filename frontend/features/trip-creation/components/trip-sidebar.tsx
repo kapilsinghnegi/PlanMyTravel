@@ -433,7 +433,7 @@ export function TripSidebar({
           </div> */}
           <Avatar>
             <AvatarFallback>
-              {user?.name[0] || <User size={15} />}
+              {user?.name?.[0] || <User size={15} />}
             </AvatarFallback>
           </Avatar>
 

@@ -64,7 +64,11 @@ def sanitize_external_url(raw: str | None) -> str | None:
 
 
 def _slug_part(value: str) -> str:
-    return " ".join((value or "").strip().split())
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in (value or ""))
+    # Strip embedded URLs or schemes inside untrusted entity names before URL construction
+    if "://" in cleaned or cleaned.lower().startswith("javascript:"):
+        cleaned = cleaned.split("://", 1)[0].split(":", 1)[0]
+    return " ".join(cleaned.strip().split())
 
 
 @dataclass(frozen=True)
@@ -76,6 +80,18 @@ class BookingLink:
     provider: str
     link_type: str = "search"  # "listing" | "search" | "official" | "map"
     is_external: bool = True
+    is_search_link: bool = False
+    availability_note: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.is_search_link and self.link_type == "search":
+            object.__setattr__(self, "is_search_link", True)
+        if self.availability_note is None and self.link_type == "search":
+            object.__setattr__(
+                self,
+                "availability_note",
+                "Search link — confirm live availability and total price on provider site.",
+            )
 
 
 class BookingLinkBuilder:
@@ -130,6 +146,7 @@ class BookingLinkBuilder:
         rooms: int = 1,
         listing_url: str | None = None,
         provider_name: str | None = None,
+        tier: str | None = None,
     ) -> list[BookingLink]:
         """Build targeted hotel listing or search comparison URLs."""
         links: list[BookingLink] = []
@@ -141,11 +158,24 @@ class BookingLinkBuilder:
                     url=valid_listing,
                     provider=provider_name or "Provider",
                     link_type="listing",
+                    is_search_link=False,
+                    availability_note="Source listing link — confirm live availability and rates.",
                 )
             )
 
         dest_clean = _slug_part(destination)
-        query_parts = [_slug_part(hotel_name or ""), _slug_part(area or ""), dest_clean]
+        tier_labels = {
+            "budget": "budget hotels",
+            "midrange": "midrange hotels",
+            "premium": "luxury hotels",
+        }
+        tier_hint = tier_labels.get(tier or "", "")
+        query_parts = [
+            _slug_part(hotel_name or ""),
+            _slug_part(area or ""),
+            tier_hint if not hotel_name else "",
+            dest_clean,
+        ]
         query = " ".join(p for p in query_parts if p) or dest_clean or "hotels"
 
         booking_params: dict[str, str | int] = {
@@ -157,28 +187,36 @@ class BookingLinkBuilder:
             booking_params["checkin"] = checkin.isoformat()
         if checkout:
             booking_params["checkout"] = checkout.isoformat()
-        links.append(
-            BookingLink(
-                label="Search Booking.com",
-                url=_PROVIDER_TEMPLATES["booking_hotels"].format(params=urlencode(booking_params)),
-                provider="Booking.com",
-                link_type="search",
-            )
+        booking_url = sanitize_external_url(
+            _PROVIDER_TEMPLATES["booking_hotels"].format(params=urlencode(booking_params))
         )
+        if booking_url:
+            links.append(
+                BookingLink(
+                    label="Search Booking.com",
+                    url=booking_url,
+                    provider="Booking.com",
+                    link_type="search",
+                )
+            )
 
         gh_params: dict[str, str] = {"q": f"hotels in {query}" if not hotel_name else query}
         if checkin:
             gh_params["checkin"] = checkin.isoformat()
         if checkout:
             gh_params["checkout"] = checkout.isoformat()
-        links.append(
-            BookingLink(
-                label="Compare on Google Hotels",
-                url=_PROVIDER_TEMPLATES["google_hotels"].format(params=urlencode(gh_params)),
-                provider="Google Hotels",
-                link_type="search",
-            )
+        gh_url = sanitize_external_url(
+            _PROVIDER_TEMPLATES["google_hotels"].format(params=urlencode(gh_params))
         )
+        if gh_url:
+            links.append(
+                BookingLink(
+                    label="Search Google Hotels",
+                    url=gh_url,
+                    provider="Google Hotels",
+                    link_type="search",
+                )
+            )
 
         agoda_params: dict[str, str | int] = {
             "text": query,
@@ -189,33 +227,50 @@ class BookingLinkBuilder:
             agoda_params["checkIn"] = checkin.isoformat()
         if checkin and checkout and checkout > checkin:
             agoda_params["los"] = (checkout - checkin).days
-        links.append(
-            BookingLink(
-                label="Compare on Agoda",
-                url=_PROVIDER_TEMPLATES["agoda_hotels"].format(params=urlencode(agoda_params)),
-                provider="Agoda",
-                link_type="search",
-            )
+        agoda_url = sanitize_external_url(
+            _PROVIDER_TEMPLATES["agoda_hotels"].format(params=urlencode(agoda_params))
         )
+        if agoda_url:
+            links.append(
+                BookingLink(
+                    label="Search Agoda",
+                    url=agoda_url,
+                    provider="Agoda",
+                    link_type="search",
+                )
+            )
 
-        links.append(
-            BookingLink(
-                label="Check reviews on Tripadvisor",
-                url=_PROVIDER_TEMPLATES["tripadvisor_search"].format(query=quote_plus(query)),
-                provider="Tripadvisor",
-                link_type="search",
-            )
+        ta_url = sanitize_external_url(
+            _PROVIDER_TEMPLATES["tripadvisor_search"].format(query=quote_plus(query))
         )
+        if ta_url:
+            links.append(
+                BookingLink(
+                    label="Search reviews on Tripadvisor",
+                    url=ta_url,
+                    provider="Tripadvisor",
+                    link_type="search",
+                )
+            )
 
-        mmt_params = {"searchText": query}
-        links.append(
-            BookingLink(
-                label="Search MakeMyTrip",
-                url=_PROVIDER_TEMPLATES["makemytrip_hotels"].format(params=urlencode(mmt_params)),
-                provider="MakeMyTrip",
-                link_type="search",
-            )
+        mmt_params: dict[str, str] = {"searchText": query}
+        if checkin:
+            mmt_params["checkin"] = checkin.strftime("%m%d%Y")
+        if checkout:
+            mmt_params["checkout"] = checkout.strftime("%m%d%Y")
+        mmt_params["roomStayQualifier"] = f"{max(1, guests)}e0e"
+        mmt_url = sanitize_external_url(
+            _PROVIDER_TEMPLATES["makemytrip_hotels"].format(params=urlencode(mmt_params))
         )
+        if mmt_url:
+            links.append(
+                BookingLink(
+                    label="Search MakeMyTrip",
+                    url=mmt_url,
+                    provider="MakeMyTrip",
+                    link_type="search",
+                )
+            )
         return links
 
     @classmethod

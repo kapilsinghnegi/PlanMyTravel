@@ -250,12 +250,25 @@ export interface ApiCategoryResearchStatus {
   last_error?: string | null;
 }
 
+export type ApiAccommodationTier = 'budget' | 'midrange' | 'premium';
+
+export type ApiBudgetFitStatus =
+  | 'within_budget'
+  | 'near_budget'
+  | 'over_budget'
+  | 'incomplete_estimate'
+  | 'insufficient_evidence';
+
+export type ApiTaxesStatus = 'included' | 'excluded' | 'unknown';
+
 export interface ApiExternalLink {
   label: string;
   url: string;
   provider: string;
   link_type?: string;
   is_external?: boolean;
+  is_search_link?: boolean;
+  availability_note?: string | null;
 }
 
 export interface ApiImageMetadata {
@@ -480,17 +493,33 @@ export interface ApiResearchHotelOption {
   price_per_night?: number | null;
   currency?: string | null;
   price_scope?: ApiPriceScope;
+  pricing_unit?: string | null;
+  source_amount?: number | null;
+  source_currency?: string | null;
+  price_range_min?: number | null;
+  price_range_max?: number | null;
+  total_stay_price?: number | null;
+  total_stay_price_min?: number | null;
+  total_stay_price_max?: number | null;
+  nights?: number | null;
   price_status?: ApiBookingPriceStatus;
   price_note?: string | null;
   taxes_note?: string | null;
+  taxes_included?: boolean | null;
+  taxes_status?: ApiTaxesStatus;
+  is_starting_price?: boolean;
   checkin_date?: string | null;
   checkout_date?: string | null;
   guests?: number | null;
   rooms?: number | null;
+  tier?: ApiAccommodationTier | null;
+  budget_fit?: ApiBudgetFitStatus | null;
+  budget_fit_note?: string | null;
   rating?: number | null;
   review_count?: number | null;
   rating_source?: string | null;
   provider?: string | null;
+  source_name?: string | null;
   listing_url?: string | null;
   booking_links?: ApiExternalLink[];
   image?: ApiImageMetadata | null;
@@ -504,10 +533,37 @@ export interface ApiResearchHotelOption {
   source_urls?: string[];
 }
 
+export interface ApiAccommodationTierSummary {
+  tier: ApiAccommodationTier;
+  label: string;
+  nightly_min?: number | null;
+  nightly_max?: number | null;
+  total_stay_min?: number | null;
+  total_stay_max?: number | null;
+  currency?: string | null;
+  nights: number;
+  rooms: number;
+  guests: number;
+  price_status: ApiBookingPriceStatus;
+  confidence_status: ApiDataConfidence;
+  option_count: number;
+  recommended_option_id?: string | null;
+  recommended_option_name?: string | null;
+  is_recommended_tier: boolean;
+  budget_fit: ApiBudgetFitStatus;
+  is_estimated: boolean;
+  explanation: string;
+  assumptions: string[];
+  booking_links?: ApiExternalLink[];
+}
+
 export interface ApiResearchAccommodation {
   overview: string;
   areas: ApiResearchAccommodationArea[];
   hotels?: ApiResearchHotelOption[];
+  tiers?: ApiAccommodationTierSummary[];
+  recommended_tier?: ApiAccommodationTier | null;
+  tier_recommendation_reason?: string | null;
 }
 
 export interface ApiResearchPracticalInfo {
@@ -525,6 +581,8 @@ export interface ApiResearchPracticalInfo {
 export interface ApiResearchBudgetItem {
   category: string;
   amount: number | null;
+  amount_min?: number | null;
+  amount_max?: number | null;
   currency?: string | null;
   scope?: ApiPriceScope;
   is_missing?: boolean;
@@ -535,6 +593,8 @@ export interface ApiResearchBudgetItem {
   rooms?: number | null;
   travellers?: number | null;
   price_source?: string | null;
+  confidence_status?: ApiDataConfidence | null;
+  source_url?: string | null;
   calculation_label?: string | null;
   assumption_note?: string | null;
 }
@@ -556,6 +616,17 @@ export interface ApiResearchBudget {
   completeness_status?: ApiBudgetCompleteness;
   missing_categories?: string[];
   remaining_budget?: number | null;
+  shortfall_amount?: number | null;
+  accommodation_estimate?: number | null;
+  accommodation_estimate_min?: number | null;
+  accommodation_estimate_max?: number | null;
+  budget_fit?: ApiBudgetFitStatus;
+  budget_fit_explanation?: string | null;
+  adjustment_suggestions?: string[];
+  assumptions?: string[];
+  nights?: number | null;
+  rooms?: number | null;
+  travellers?: number | null;
   unconverted_currencies?: Record<string, number>;
 }
 

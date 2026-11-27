@@ -31,7 +31,7 @@ import { clearAllTripCaches } from '@/features/trip-creation/services/trip-cache
 import { sanitizePostLoginRedirect } from '@/features/trip-creation/types';
 import { clearOperationNotificationsForSession } from '@/features/trip-creation/services/operation-notifications';
 import { authClient, clearAuthTokenCache } from '@/lib/auth/client';
-import { ensureGuestSessionId } from '@/features/trip-creation/services/trip-api';
+import { ensureServerGuestSession } from '@/features/trip-creation/services/trip-api';
 
 function LoginForm() {
   const router = useRouter();
@@ -149,10 +149,10 @@ function LoginForm() {
     }
   }
 
-  function handleContinueGuest() {
+  async function handleContinueGuest() {
     clearAuthTokenCache();
     clearAllTripCaches();
-    ensureGuestSessionId();
+    await ensureServerGuestSession().catch(() => null);
     router.replace(nextPath);
   }
 

@@ -6,6 +6,7 @@ import asyncio
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
@@ -19,7 +20,7 @@ from langgraph.checkpoint.base import (
     get_checkpoint_id,
     get_checkpoint_metadata,
 )
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from planmytravel.core.auth import RequestIdentity
@@ -38,6 +39,176 @@ def build_owner_scope(identity: RequestIdentity) -> str:
 def build_trip_thread_id(trip_id: uuid.UUID | str, identity: RequestIdentity) -> str:
     """Build an owner-bound thread identifier that cannot alias across users or trips."""
     return f"trip:{trip_id}:{build_owner_scope(identity)}"
+
+
+def _as_aware(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+async def migrate_trip_checkpoints(
+    session: AsyncSession,
+    *,
+    trip_ids: Sequence[uuid.UUID],
+    old_owner_scope: str,
+    new_owner_scope: str,
+) -> int:
+    """Atomically migrate LangGraph checkpoint threads when guest trips are claimed.
+
+    Updates both ``langgraph_checkpoints`` and ``langgraph_checkpoint_writes`` in the
+    caller's active transaction so no stale guest checkpoints remain and pending
+    conversation state transitions cleanly to the authenticated owner.
+    """
+    if not trip_ids or old_owner_scope == new_owner_scope:
+        return 0
+
+    migrated = 0
+    for trip_id in trip_ids:
+        old_thread_id = f"trip:{trip_id}:{old_owner_scope}"
+        new_thread_id = f"trip:{trip_id}:{new_owner_scope}"
+
+        existing_old = (
+            await session.execute(
+                select(LangGraphCheckpoint.checkpoint_id)
+                .where(
+                    LangGraphCheckpoint.trip_id == trip_id,
+                    LangGraphCheckpoint.owner_scope == old_owner_scope,
+                    LangGraphCheckpoint.thread_id == old_thread_id,
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if existing_old is None:
+            continue
+
+        # Clear any pre-existing target rows defensively before moving guest state.
+        await session.execute(
+            delete(LangGraphCheckpointWrite).where(
+                LangGraphCheckpointWrite.trip_id == trip_id,
+                LangGraphCheckpointWrite.thread_id == new_thread_id,
+            )
+        )
+        await session.execute(
+            delete(LangGraphCheckpoint).where(
+                LangGraphCheckpoint.trip_id == trip_id,
+                LangGraphCheckpoint.thread_id == new_thread_id,
+            )
+        )
+        await session.execute(
+            update(LangGraphCheckpoint)
+            .where(
+                LangGraphCheckpoint.trip_id == trip_id,
+                LangGraphCheckpoint.owner_scope == old_owner_scope,
+                LangGraphCheckpoint.thread_id == old_thread_id,
+            )
+            .values(thread_id=new_thread_id, owner_scope=new_owner_scope)
+        )
+        await session.execute(
+            update(LangGraphCheckpointWrite)
+            .where(
+                LangGraphCheckpointWrite.trip_id == trip_id,
+                LangGraphCheckpointWrite.owner_scope == old_owner_scope,
+                LangGraphCheckpointWrite.thread_id == old_thread_id,
+            )
+            .values(thread_id=new_thread_id, owner_scope=new_owner_scope)
+        )
+        migrated += 1
+
+    await session.flush()
+    return migrated
+
+
+async def prune_checkpoints(
+    session: AsyncSession,
+    *,
+    keep_latest: int = 10,
+    max_age_days: int = 30,
+    active_grace_seconds: int = 300,
+    now: datetime | None = None,
+) -> int:
+    """Safely prune obsolete LangGraph checkpoints and their pending writes.
+
+    Guarantees:
+    - Always preserves at least the latest usable checkpoint per (thread_id, checkpoint_ns).
+    - Skips any thread with activity inside ``active_grace_seconds`` to protect active runs.
+    - Clears dangling ``parent_checkpoint_id`` references on retained rows before deleting.
+    - Deletes ``langgraph_checkpoint_writes`` alongside pruned checkpoints.
+    """
+    keep_n = max(1, keep_latest)
+    current_time = _as_aware(now or datetime.now(UTC))
+    grace_cutoff = current_time - timedelta(seconds=max(0, active_grace_seconds))
+    age_cutoff = current_time - timedelta(days=max(1, max_age_days))
+
+    thread_pairs = (
+        await session.execute(
+            select(LangGraphCheckpoint.thread_id, LangGraphCheckpoint.checkpoint_ns).distinct()
+        )
+    ).all()
+
+    deleted_total = 0
+    for thread_id, checkpoint_ns in thread_pairs:
+        rows = list(
+            (
+                await session.execute(
+                    select(LangGraphCheckpoint)
+                    .where(
+                        LangGraphCheckpoint.thread_id == thread_id,
+                        LangGraphCheckpoint.checkpoint_ns == checkpoint_ns,
+                    )
+                    .order_by(
+                        LangGraphCheckpoint.created_at.desc(),
+                        LangGraphCheckpoint.checkpoint_id.desc(),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if len(rows) <= 1:
+            continue
+
+        newest_created = _as_aware(rows[0].created_at)
+        if active_grace_seconds > 0 and newest_created >= grace_cutoff:
+            continue
+
+        pruned_ids: list[str] = []
+        retained_rows: list[LangGraphCheckpoint] = []
+        for idx, row in enumerate(rows):
+            if idx == 0:
+                retained_rows.append(row)
+                continue
+            row_created = _as_aware(row.created_at)
+            if idx >= keep_n or row_created < age_cutoff:
+                pruned_ids.append(row.checkpoint_id)
+            else:
+                retained_rows.append(row)
+
+        if not pruned_ids:
+            continue
+
+        pruned_set = set(pruned_ids)
+        for retained in retained_rows:
+            if retained.parent_checkpoint_id in pruned_set:
+                retained.parent_checkpoint_id = None
+        await session.flush()
+
+        await session.execute(
+            delete(LangGraphCheckpointWrite).where(
+                LangGraphCheckpointWrite.thread_id == thread_id,
+                LangGraphCheckpointWrite.checkpoint_ns == checkpoint_ns,
+                LangGraphCheckpointWrite.checkpoint_id.in_(pruned_ids),
+            )
+        )
+        await session.execute(
+            delete(LangGraphCheckpoint).where(
+                LangGraphCheckpoint.thread_id == thread_id,
+                LangGraphCheckpoint.checkpoint_ns == checkpoint_ns,
+                LangGraphCheckpoint.checkpoint_id.in_(pruned_ids),
+            )
+        )
+        deleted_total += len(pruned_ids)
+
+    await session.flush()
+    return deleted_total
 
 
 class SQLAlchemyCheckpointSaver(BaseCheckpointSaver[str]):

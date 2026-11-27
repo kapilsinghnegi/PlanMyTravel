@@ -15,7 +15,7 @@ from planmytravel.ai.agents.trip_assistant import TripAssistantAgent
 from planmytravel.ai.graph import GraphRuntimeContext, run_conversational_turn
 from planmytravel.core.auth import RequestIdentity, coerce_identity
 from planmytravel.core.config import Settings
-from planmytravel.core.exceptions import NotFoundError
+from planmytravel.core.exceptions import SAFE_STREAM_ERROR_MESSAGE, AppError, NotFoundError
 from planmytravel.models.message import Message, MessageRole
 from planmytravel.models.trip import Trip, TripLifecycleStatus, TripStatus
 from planmytravel.repositories.conversations import ConversationRepository
@@ -436,15 +436,27 @@ class TripService:
                     "trip_state": state_response.model_dump(mode="json"),
                 },
             }
-        except Exception as exc:
+        except AppError as exc:
             if not committed:
                 await self.session.rollback()
-            logger.exception("Error during message streaming for trip %s", trip_id)
-            code = getattr(exc, "public_code", "stream_error")
-            msg = getattr(exc, "public_message", str(exc))
+            logger.warning(
+                "Application error during message streaming for trip %s: %s",
+                trip_id,
+                exc.code,
+            )
+            code = getattr(exc, "public_code", exc.code)
+            msg = getattr(exc, "public_message", exc.message)
             yield {
                 "event": "message.error",
                 "data": {"error": msg, "code": code},
+            }
+        except Exception:
+            if not committed:
+                await self.session.rollback()
+            logger.exception("Error during message streaming for trip %s", trip_id)
+            yield {
+                "event": "message.error",
+                "data": {"error": SAFE_STREAM_ERROR_MESSAGE, "code": "stream_error"},
             }
         finally:
             if not committed:

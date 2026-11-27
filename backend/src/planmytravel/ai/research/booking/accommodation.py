@@ -5,9 +5,13 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from typing import Any
 
+from planmytravel.ai.research.booking.accommodation_pricing import (
+    classify_and_summarize_tiers,
+    normalize_hotel_pricing,
+)
 from planmytravel.ai.research.brief import ResearchBrief
 from planmytravel.ai.research.sources import normalize_url
 from planmytravel.ai.research.visual import image_metadata_from_enriched
@@ -20,15 +24,12 @@ from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import (
     AccommodationArea,
     BookingCategoryState,
-    BookingPriceStatus,
     CategoryResearchStatus,
     DataConfidence,
     ExternalLinkSchema,
     HotelOption,
-    PriceScope,
     ResearchSource,
     SourceCategory,
-    VerificationStatus,
 )
 
 _KNOWN_AMENITIES = (
@@ -120,19 +121,15 @@ def build_accommodation_search_queries(
     requirements: TripRequirements,
     settings: Settings,
 ) -> list[tuple[str, str]]:
-    """Build targeted hotel listing and area queries using real trip criteria."""
+    """Build targeted hotel listing queries spanning budget, midrange, and premium tiers."""
     criteria = derive_accommodation_criteria(requirements)
-    depth = settings.tavily_search_depth or "basic"
+    _ = settings.tavily_search_depth or "basic"
     year = date.today().year
-    budget_str = (
-        f"under {criteria.currency} {int(criteria.max_nightly_budget)} per night"
-        if criteria.max_nightly_budget and criteria.currency
-        else ""
-    )
-    pref_str = criteria.preferred_area or criteria.accommodation_type or "mid-range hotels"
+    pref_str = criteria.preferred_area or criteria.accommodation_type or ""
     date_str = (
         criteria.checkin_date.isoformat() if criteria.checkin_date else (brief.travel_dates or "")
     )
+    occupancy = f"for {criteria.guests} guests {criteria.rooms} room"
 
     queries: list[tuple[str, str]] = [
         (
@@ -140,14 +137,12 @@ def build_accommodation_search_queries(
             " ".join(
                 p
                 for p in (
-                    "best",
-                    pref_str,
-                    "and areas to stay in",
+                    "budget midrange luxury hotels hostels guesthouses in",
                     criteria.destination,
-                    f"for {criteria.guests} guests",
-                    budget_str,
+                    pref_str,
+                    occupancy,
                     date_str,
-                    "nightly rates",
+                    "price per night",
                 )
                 if p
             ),
@@ -158,16 +153,13 @@ def build_accommodation_search_queries(
                 p
                 for p in (
                     criteria.destination,
-                    pref_str,
-                    "hotels prices reviews booking",
-                    budget_str,
+                    "best areas to stay budget and premium hotels nightly room rates reviews",
                     str(year),
                 )
                 if p
             ),
         ),
     ]
-    _ = depth  # kept symmetric with query builder callers
     return queries
 
 
@@ -200,30 +192,19 @@ def _extract_grounded_amenities(
     return found[:6]
 
 
-def _compute_price_status(
-    hotel: HotelOption,
-    *,
-    matched_sources: list[ResearchSource],
-    listing_url: str | None,
-) -> BookingPriceStatus:
-    if hotel.price_per_night is None:
-        return BookingPriceStatus.UNAVAILABLE
-    has_booking_source = any(
-        s.category
-        in (SourceCategory.BOOKING, SourceCategory.ACCOMMODATION, SourceCategory.OFFICIAL)
-        for s in matched_sources
-    )
-    if (
-        has_booking_source
-        and listing_url
-        and hotel.checkin_date
-        and hotel.checkout_date
-        and any(s.verification == VerificationStatus.VERIFIED for s in matched_sources)
-    ):
-        return BookingPriceStatus.VERIFIED_OFFER
-    if matched_sources:
-        return BookingPriceStatus.SOURCED_INDICATIVE
-    return BookingPriceStatus.ESTIMATED
+def _to_external_links(links: list[Any]) -> list[ExternalLinkSchema]:
+    return [
+        ExternalLinkSchema(
+            label=link.label,
+            url=link.url,
+            provider=link.provider,
+            link_type=link.link_type,
+            is_external=True,
+            is_search_link=getattr(link, "is_search_link", link.link_type == "search"),
+            availability_note=getattr(link, "availability_note", None),
+        )
+        for link in links
+    ][:6]
 
 
 def _score_hotel(
@@ -291,9 +272,19 @@ def rank_and_enrich_hotels(
     evidence: list[dict[str, Any]] | None,
     now: datetime,
     enricher: ImageEnricher,
+    other_expenses_total: float = 0.0,
+    core_other_complete: bool = False,
 ) -> tuple[list[HotelOption], list[AccommodationArea], CategoryResearchStatus]:
-    """Deduplicate, score, rank, label, and link hotels and fallback areas."""
+    """Deduplicate, normalize units/freshness, score, rank, label, and link hotels and areas."""
     criteria = derive_accommodation_criteria(requirements)
+    stay = resolve_stay_parameters(
+        days=requirements.duration_days,
+        start_date=criteria.checkin_date,
+        end_date=criteria.checkout_date,
+        explicit_nights=requirements.duration_nights,
+        travellers=requirements.travellers,
+        explicit_rooms=requirements.rooms,
+    )
     enriched: list[HotelOption] = []
     seen: set[str] = set()
 
@@ -326,6 +317,8 @@ def rank_and_enrich_hotels(
                 provider=link.provider,
                 link_type=link.link_type,
                 is_external=True,
+                is_search_link=link.is_search_link,
+                availability_note=link.availability_note,
             )
             for link in BookingLinkBuilder.hotel_search_links(
                 destination=criteria.destination,
@@ -352,41 +345,6 @@ def rank_and_enrich_hotels(
             )
             img_meta = image_metadata_from_enriched(img)
 
-        matches_budget: bool | None = None
-        if (
-            hotel.price_per_night is not None
-            and criteria.max_nightly_budget is not None
-            and hotel.currency
-            and criteria.currency
-            and hotel.currency.upper() == criteria.currency.upper()
-        ):
-            matches_budget = hotel.price_per_night <= criteria.max_nightly_budget
-
-        confidence = DataConfidence.UNKNOWN
-        if matched_sources:
-            oldest_days = max(
-                (
-                    now
-                    - (
-                        src.retrieved_at.replace(tzinfo=UTC)
-                        if src.retrieved_at.tzinfo is None
-                        else src.retrieved_at
-                    )
-                ).days
-                for src in matched_sources
-            )
-            if oldest_days > 90:
-                confidence = DataConfidence.OUTDATED_POSSIBLE
-            elif any(
-                src.verification == VerificationStatus.VERIFIED
-                or src.category
-                in (SourceCategory.OFFICIAL, SourceCategory.TOURISM, SourceCategory.BOOKING)
-                for src in matched_sources
-            ):
-                confidence = DataConfidence.VERIFIED
-            else:
-                confidence = DataConfidence.ESTIMATED
-
         amenities = _extract_grounded_amenities(hotel, evidence)
         checkin_str = hotel.checkin_date or (
             criteria.checkin_date.isoformat() if criteria.checkin_date else None
@@ -394,7 +352,7 @@ def rank_and_enrich_hotels(
         checkout_str = hotel.checkout_date or (
             criteria.checkout_date.isoformat() if criteria.checkout_date else None
         )
-        candidate = hotel.model_copy(
+        pre_norm = hotel.model_copy(
             update={
                 "id": hotel.id or _stable_hotel_id(norm),
                 "amenities": amenities,
@@ -402,33 +360,52 @@ def rank_and_enrich_hotels(
                 "checkout_date": checkout_str,
                 "guests": hotel.guests or criteria.guests,
                 "rooms": hotel.rooms or criteria.rooms,
-                "price_scope": hotel.price_scope or PriceScope.PER_ROOM_PER_NIGHT,
                 "rating_source": rating_source,
                 "listing_url": listing_url,
                 "booking_links": links,
                 "image": img_meta,
                 "last_checked_at": hotel.last_checked_at or now,
-                "matches_budget": matches_budget,
-                "confidence_status": confidence,
                 "source_urls": [
                     u for u in (normalize_url(src.url) for src in matched_sources) if u
                 ][:4],
             }
         )
-        price_status = _compute_price_status(
-            candidate,
+        normalized_hotel = normalize_hotel_pricing(
+            pre_norm,
+            stay=stay,
+            trip_currency=criteria.currency,
             matched_sources=matched_sources,
             listing_url=listing_url,
+            now=now,
         )
-        rank_score = _score_hotel(candidate, criteria=criteria, confidence=confidence)
-        enriched.append(
-            candidate.model_copy(
-                update={
-                    "price_status": price_status,
-                    "rank_score": rank_score,
-                }
-            )
+        matches_budget: bool | None = normalized_hotel.matches_budget
+        if (
+            matches_budget is None
+            and normalized_hotel.price_per_night is not None
+            and criteria.max_nightly_budget is not None
+            and normalized_hotel.currency
+            and criteria.currency
+            and normalized_hotel.currency.upper() == criteria.currency.upper()
+        ):
+            matches_budget = normalized_hotel.price_per_night <= criteria.max_nightly_budget
+
+        candidate = normalized_hotel.model_copy(update={"matches_budget": matches_budget})
+        rank_score = _score_hotel(
+            candidate,
+            criteria=criteria,
+            confidence=candidate.confidence_status,
         )
+        enriched.append(candidate.model_copy(update={"rank_score": rank_score}))
+
+    # Classify tiers and compute total-trip fit early so sorting & recommendations reflect fit
+    enriched, _, _, _ = classify_and_summarize_tiers(
+        enriched,
+        areas=areas,
+        requirements=requirements,
+        stay=stay,
+        other_expenses_total=other_expenses_total,
+        core_other_complete=core_other_complete,
+    )
 
     enriched.sort(
         key=lambda h: (
@@ -486,15 +463,8 @@ def rank_and_enrich_hotels(
 
     out_areas: list[AccommodationArea] = []
     for area in areas:
-        area_links = [
-            ExternalLinkSchema(
-                label=link.label,
-                url=link.url,
-                provider=link.provider,
-                link_type=link.link_type,
-                is_external=True,
-            )
-            for link in BookingLinkBuilder.hotel_search_links(
+        area_links = _to_external_links(
+            BookingLinkBuilder.hotel_search_links(
                 destination=criteria.destination,
                 area=area.name,
                 checkin=criteria.checkin_date,
@@ -502,21 +472,14 @@ def rank_and_enrich_hotels(
                 guests=criteria.guests,
                 rooms=criteria.rooms,
             )
-        ][:6]
+        )
         out_areas.append(area.model_copy(update={"booking_links": area_links}))
 
     # Fallback area search card when neither named hotels nor areas were discovered
     if not enriched and not out_areas:
         area_name = criteria.preferred_area or f"Central {criteria.destination}"
-        area_links = [
-            ExternalLinkSchema(
-                label=link.label,
-                url=link.url,
-                provider=link.provider,
-                link_type=link.link_type,
-                is_external=True,
-            )
-            for link in BookingLinkBuilder.hotel_search_links(
+        area_links = _to_external_links(
+            BookingLinkBuilder.hotel_search_links(
                 destination=criteria.destination,
                 area=criteria.preferred_area,
                 checkin=criteria.checkin_date,
@@ -524,7 +487,7 @@ def rank_and_enrich_hotels(
                 guests=criteria.guests,
                 rooms=criteria.rooms,
             )
-        ][:6]
+        )
         out_areas.append(
             AccommodationArea(
                 name=area_name,

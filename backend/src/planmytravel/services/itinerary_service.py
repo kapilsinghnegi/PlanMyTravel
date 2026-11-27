@@ -35,7 +35,7 @@ from planmytravel.models.itinerary import (
     ProposalStatus,
 )
 from planmytravel.models.research import ResearchResult
-from planmytravel.models.trip import Trip
+from planmytravel.models.trip import Trip, TripStatus
 from planmytravel.planning.editor import (
     apply_operations_to_snapshot,
     compare_snapshots,
@@ -77,6 +77,8 @@ from planmytravel.schemas.itinerary import (
     TravelTimeImpactSchema,
     ValidationSummarySchema,
 )
+from planmytravel.schemas.requirements import TripRequirements
+from planmytravel.services import requirements as req_service
 from planmytravel.services.access import ensure_guest_session_active
 
 _EDITABLE_STATUSES = {ItineraryStatus.DRAFT, ItineraryStatus.REOPENED}
@@ -1465,12 +1467,37 @@ class ItineraryService:
         )
 
     async def start_generation_job(
-        self, trip_id: uuid.UUID, guest_session_id: uuid.UUID
+        self, trip_id: uuid.UUID, guest_session_id: uuid.UUID | RequestIdentity
     ) -> ItineraryJobResponse:
-        await self._ensure_trip_access(trip_id, guest_session_id)
+        trip = await self._ensure_trip_access(trip_id, guest_session_id)
         active_job = await self.job_repo.get_active_for_trip(trip_id)
         if active_job is not None:
             return self._job_to_response(active_job)
+
+        requirements = TripRequirements.model_validate(trip.requirements or {})
+        if req_service.missing_required_fields(requirements):
+            raise InvalidStateTransitionError(
+                "Complete all required trip details before generating an itinerary."
+            )
+        if trip.status in {TripStatus.COLLECTING, TripStatus.AWAITING_CONFIRMATION}:
+            raise InvalidStateTransitionError(
+                "Confirm your trip details before generating an itinerary."
+            )
+        research_data = await self._load_latest_research_data(trip_id)
+        if not research_data:
+            raise InvalidStateTransitionError(
+                "Complete destination research before generating an itinerary."
+            )
+        has_places = bool(
+            research_data.get("attractions")
+            or research_data.get("local_experiences")
+            or research_data.get("day_trips")
+        )
+        if research_data.get("synthesis_status") == "incomplete" and not has_places:
+            raise InvalidStateTransitionError(
+                "Destination research is incomplete and has no attractions yet. "
+                "Retry research before generating an itinerary."
+            )
 
         job = await self.job_repo.create(trip_id=trip_id)
         await self.session.commit()

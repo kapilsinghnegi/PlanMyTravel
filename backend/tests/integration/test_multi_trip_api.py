@@ -34,7 +34,7 @@ from planmytravel.models.research import (
     ResearchResult,
 )
 from planmytravel.models.trip import Trip, TripLifecycleStatus, TripStatus
-from tests.conftest import FakeAgent, make_turn
+from tests.conftest import FakeAgent, guest_headers_from_response, make_turn
 
 
 @pytest_asyncio.fixture
@@ -63,15 +63,24 @@ async def multi_trip_client(
     app.dependency_overrides.clear()
 
 
+async def _new_guest(client: AsyncClient) -> dict[str, str]:
+    res = await client.post("/api/v1/auth/guest-session")
+    assert res.status_code == 200
+    headers = guest_headers_from_response(res)
+    client.cookies.clear()
+    return headers
+
+
 async def _create_trip(
     client: AsyncClient,
-    guest_session_id: uuid.UUID | None = None,
-) -> tuple[uuid.UUID, uuid.UUID]:
-    payload = {"guest_session_id": str(guest_session_id)} if guest_session_id else {}
-    res = await client.post("/api/v1/trips", json=payload)
+    guest_headers: dict[str, str] | None = None,
+) -> tuple[uuid.UUID, dict[str, str]]:
+    res = await client.post("/api/v1/trips", headers=guest_headers or {}, json={})
     assert res.status_code == 201
     data = res.json()["trip"]
-    return uuid.UUID(data["id"]), uuid.UUID(data["guest_session_id"])
+    resolved_headers = guest_headers or guest_headers_from_response(res)
+    client.cookies.clear()
+    return uuid.UUID(data["id"]), resolved_headers
 
 
 async def test_list_trips_requires_guest_session(multi_trip_client: AsyncClient) -> None:
@@ -84,14 +93,14 @@ async def test_list_trips_filters_sorts_paginates_and_derives_display_names(
     multi_trip_client: AsyncClient,
     db_session: AsyncSession,
 ) -> None:
-    session_a = uuid.uuid4()
-    session_b = uuid.uuid4()
+    headers_a = await _new_guest(multi_trip_client)
+    headers_b = await _new_guest(multi_trip_client)
 
-    trip_draft_id, _ = await _create_trip(multi_trip_client, session_a)
-    trip_active_id, _ = await _create_trip(multi_trip_client, session_a)
-    trip_completed_id, _ = await _create_trip(multi_trip_client, session_a)
-    trip_archived_id, _ = await _create_trip(multi_trip_client, session_a)
-    other_session_trip_id, _ = await _create_trip(multi_trip_client, session_b)
+    trip_draft_id, _ = await _create_trip(multi_trip_client, headers_a)
+    trip_active_id, _ = await _create_trip(multi_trip_client, headers_a)
+    trip_completed_id, _ = await _create_trip(multi_trip_client, headers_a)
+    trip_archived_id, _ = await _create_trip(multi_trip_client, headers_a)
+    other_session_trip_id, _ = await _create_trip(multi_trip_client, headers_b)
 
     now = datetime.now(UTC)
 
@@ -134,8 +143,6 @@ async def test_list_trips_filters_sorts_paginates_and_derives_display_names(
     other.requirements = {"departure_location": "London", "destination": "Paris"}
 
     await db_session.commit()
-
-    headers_a = {"X-Guest-Session-Id": str(session_a)}
 
     # All trips for session A only (4 trips, session B trip excluded)
     all_res = await multi_trip_client.get("/api/v1/trips", headers=headers_a)
@@ -193,14 +200,14 @@ async def test_list_trips_filters_sorts_paginates_and_derives_display_names(
 async def test_update_lifecycle_validates_and_enforces_ownership(
     multi_trip_client: AsyncClient,
 ) -> None:
-    session_owner = uuid.uuid4()
-    session_other = uuid.uuid4()
-    trip_id, _ = await _create_trip(multi_trip_client, session_owner)
+    owner_headers = await _new_guest(multi_trip_client)
+    other_headers = await _new_guest(multi_trip_client)
+    trip_id, _ = await _create_trip(multi_trip_client, owner_headers)
 
     # Mark completed
     completed_res = await multi_trip_client.patch(
         f"/api/v1/trips/{trip_id}/lifecycle",
-        headers={"X-Guest-Session-Id": str(session_owner)},
+        headers=owner_headers,
         json={"lifecycle_status": "completed"},
     )
     assert completed_res.status_code == 200
@@ -209,7 +216,7 @@ async def test_update_lifecycle_validates_and_enforces_ownership(
     # Reopen back to active
     reopen_res = await multi_trip_client.patch(
         f"/api/v1/trips/{trip_id}/lifecycle",
-        headers={"X-Guest-Session-Id": str(session_owner)},
+        headers=owner_headers,
         json={"lifecycle_status": "active"},
     )
     assert reopen_res.status_code == 200
@@ -218,7 +225,7 @@ async def test_update_lifecycle_validates_and_enforces_ownership(
     # Cross-session access hides trip existence (404)
     forbidden_res = await multi_trip_client.patch(
         f"/api/v1/trips/{trip_id}/lifecycle",
-        headers={"X-Guest-Session-Id": str(session_other)},
+        headers=other_headers,
         json={"lifecycle_status": "archived"},
     )
     assert forbidden_res.status_code == 404
@@ -226,7 +233,7 @@ async def test_update_lifecycle_validates_and_enforces_ownership(
     # Invalid lifecycle value -> 422
     invalid_res = await multi_trip_client.patch(
         f"/api/v1/trips/{trip_id}/lifecycle",
-        headers={"X-Guest-Session-Id": str(session_owner)},
+        headers=owner_headers,
         json={"lifecycle_status": "deleted"},
     )
     assert invalid_res.status_code == 422
@@ -236,9 +243,9 @@ async def test_delete_trip_removes_all_related_data_safely_without_touching_sibl
     multi_trip_client: AsyncClient,
     db_session: AsyncSession,
 ) -> None:
-    session_id = uuid.uuid4()
-    target_trip_id, _ = await _create_trip(multi_trip_client, session_id)
-    sibling_trip_id, _ = await _create_trip(multi_trip_client, session_id)
+    headers = await _new_guest(multi_trip_client)
+    target_trip_id, _ = await _create_trip(multi_trip_client, headers)
+    sibling_trip_id, _ = await _create_trip(multi_trip_client, headers)
 
     target_trip = await db_session.get(Trip, target_trip_id)
     assert target_trip is not None
@@ -347,7 +354,6 @@ async def test_delete_trip_removes_all_related_data_safely_without_touching_sibl
     target_trip.finalized_itinerary_id = v1.id
     await db_session.commit()
 
-    headers = {"X-Guest-Session-Id": str(session_id)}
     del_res = await multi_trip_client.delete(f"/api/v1/trips/{target_trip_id}", headers=headers)
     assert del_res.status_code == 200
     assert del_res.json() == {"deleted": True, "trip_id": str(target_trip_id)}
@@ -383,10 +389,9 @@ async def test_delete_trip_removes_all_related_data_safely_without_touching_sibl
 async def test_cross_session_ownership_isolation_across_trip_scoped_endpoints(
     multi_trip_client: AsyncClient,
 ) -> None:
-    owner = uuid.uuid4()
-    stranger = uuid.uuid4()
-    trip_id, _ = await _create_trip(multi_trip_client, owner)
-    stranger_headers = {"X-Guest-Session-Id": str(stranger)}
+    owner_headers = await _new_guest(multi_trip_client)
+    stranger_headers = await _new_guest(multi_trip_client)
+    trip_id, _ = await _create_trip(multi_trip_client, owner_headers)
 
     # Trip GET & DELETE
     assert (

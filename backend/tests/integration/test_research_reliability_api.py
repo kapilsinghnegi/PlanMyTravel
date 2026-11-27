@@ -25,6 +25,7 @@ from planmytravel.schemas.requirements import (
     TripRequirements,
 )
 from planmytravel.schemas.research import Attraction
+from tests.conftest import issue_test_guest_headers
 from tests.unit.test_research_engine import make_draft, make_source
 
 
@@ -56,10 +57,13 @@ def _req() -> TripRequirements:
     )
 
 
-async def _make_completed_trip(session: AsyncSession) -> tuple[Trip, uuid.UUID]:
+async def _make_completed_trip(
+    session: AsyncSession, settings: Settings
+) -> tuple[Trip, uuid.UUID, dict[str, str]]:
     req = _req()
+    gid, hdrs = await issue_test_guest_headers(session, settings)
     trip = Trip(
-        guest_session_id=uuid.uuid4(),
+        guest_session_id=gid,
         status=TripStatus.READY_FOR_RESEARCH,
         requirements=req.model_dump(mode="json"),
     )
@@ -105,22 +109,18 @@ async def _make_completed_trip(session: AsyncSession) -> tuple[Trip, uuid.UUID]:
         completeness_status=content.completeness_status.value,
     )
     await session.commit()
-    return trip, record.id
-
-
-def _headers(guest_id: uuid.UUID) -> dict[str, str]:
-    return {"X-Guest-Session-Id": str(guest_id)}
+    return trip, record.id, hdrs
 
 
 async def test_refresh_preserves_active_result_during_run_and_failure(
-    client: AsyncClient, db_session: AsyncSession
+    client: AsyncClient, db_session: AsyncSession, settings: Settings
 ) -> None:
-    trip, initial_result_id = await _make_completed_trip(db_session)
+    trip, initial_result_id, hdrs = await _make_completed_trip(db_session, settings)
 
     # Refresh triggers a new job even after completed research
     refresh_res = await client.post(
         f"/api/v1/trips/{trip.id}/research/refresh",
-        headers=_headers(trip.guest_session_id),
+        headers=hdrs,
         json={"idempotency_key": "refresh-1"},
     )
     assert refresh_res.status_code == 202
@@ -131,7 +131,7 @@ async def test_refresh_preserves_active_result_during_run_and_failure(
     # Idempotency key returns the exact same job
     dup_res = await client.post(
         f"/api/v1/trips/{trip.id}/research/refresh",
-        headers=_headers(trip.guest_session_id),
+        headers=hdrs,
         json={"idempotency_key": "refresh-1"},
     )
     assert dup_res.status_code == 202
@@ -140,7 +140,7 @@ async def test_refresh_preserves_active_result_during_run_and_failure(
     # While running, GET /research continues returning the previous active result
     latest_running = await client.get(
         f"/api/v1/trips/{trip.id}/research",
-        headers=_headers(trip.guest_session_id),
+        headers=hdrs,
     )
     assert latest_running.status_code == 200
     body = latest_running.json()
@@ -160,7 +160,7 @@ async def test_refresh_preserves_active_result_during_run_and_failure(
 
     latest_failed = await client.get(
         f"/api/v1/trips/{trip.id}/research",
-        headers=_headers(trip.guest_session_id),
+        headers=hdrs,
     )
     assert latest_failed.status_code == 200
     failed_body = latest_failed.json()
@@ -171,14 +171,14 @@ async def test_refresh_preserves_active_result_during_run_and_failure(
 
 
 async def test_category_retry_and_ownership_protection(
-    client: AsyncClient, db_session: AsyncSession
+    client: AsyncClient, db_session: AsyncSession, settings: Settings
 ) -> None:
-    trip, _ = await _make_completed_trip(db_session)
+    trip, _, hdrs = await _make_completed_trip(db_session, settings)
 
     # Category retry creates category_retry job
     cat_res = await client.post(
         f"/api/v1/trips/{trip.id}/research/categories/attractions/retry",
-        headers=_headers(trip.guest_session_id),
+        headers=hdrs,
     )
     assert cat_res.status_code == 202
     assert cat_res.json()["run_type"] == "category_retry"
@@ -187,7 +187,7 @@ async def test_category_retry_and_ownership_protection(
     # Second concurrent category on different section succeeds independently
     cat2_res = await client.post(
         f"/api/v1/trips/{trip.id}/research/categories/accommodation/retry",
-        headers=_headers(trip.guest_session_id),
+        headers=hdrs,
     )
     assert cat2_res.status_code == 202
     assert cat2_res.json()["id"] != cat_res.json()["id"]
@@ -195,28 +195,29 @@ async def test_category_retry_and_ownership_protection(
     # Invalid category returns 409/400 error
     bad_res = await client.post(
         f"/api/v1/trips/{trip.id}/research/categories/unknown_section/retry",
-        headers=_headers(trip.guest_session_id),
+        headers=hdrs,
     )
     assert bad_res.status_code in {400, 409}
 
     # Wrong guest session blocked cleanly
-    other_guest = uuid.uuid4()
+    _, other_hdrs = await issue_test_guest_headers(db_session, settings)
+    await db_session.commit()
     forbidden = await client.post(
         f"/api/v1/trips/{trip.id}/research/refresh",
-        headers=_headers(other_guest),
+        headers=other_hdrs,
     )
     assert forbidden.status_code == 404
 
 
 async def test_attraction_selection_persistence_and_unconfirmed_flag_across_refresh(
-    client: AsyncClient, db_session: AsyncSession
+    client: AsyncClient, db_session: AsyncSession, settings: Settings
 ) -> None:
-    trip, _ = await _make_completed_trip(db_session)
+    trip, _, hdrs = await _make_completed_trip(db_session, settings)
 
     # Save must_visit selection
     sel_res = await client.patch(
         f"/api/v1/trips/{trip.id}/research/attractions/selection",
-        headers=_headers(trip.guest_session_id),
+        headers=hdrs,
         json={
             "attraction_id": "att-fushimi",
             "name": "Fushimi Inari Shrine",
@@ -265,7 +266,7 @@ async def test_attraction_selection_persistence_and_unconfirmed_flag_across_refr
 
     after = await client.get(
         f"/api/v1/trips/{trip.id}/research",
-        headers=_headers(trip.guest_session_id),
+        headers=hdrs,
     )
     assert after.status_code == 200
     after_sels = after.json()["attraction_selections"]
@@ -277,19 +278,19 @@ async def test_attraction_selection_persistence_and_unconfirmed_flag_across_refr
 
 
 async def test_budget_edit_only_marks_budget_related_categories_outdated(
-    client: AsyncClient, db_session: AsyncSession
+    client: AsyncClient, db_session: AsyncSession, settings: Settings
 ) -> None:
-    trip, _ = await _make_completed_trip(db_session)
+    trip, _, hdrs = await _make_completed_trip(db_session, settings)
     patch_res = await client.patch(
         f"/api/v1/trips/{trip.id}/requirements",
-        headers=_headers(trip.guest_session_id),
+        headers=hdrs,
         json={"budget": {"amount": 4500, "currency": "USD", "basis": "total"}},
     )
     assert patch_res.status_code == 200
 
     latest = await client.get(
         f"/api/v1/trips/{trip.id}/research",
-        headers=_headers(trip.guest_session_id),
+        headers=hdrs,
     )
     assert latest.status_code == 200
     outdated = latest.json()["outdated_categories"]
@@ -302,7 +303,7 @@ async def test_budget_edit_only_marks_budget_related_categories_outdated(
     # User can immediately retry an outdated category from Research View even after edit
     retry_pricing = await client.post(
         f"/api/v1/trips/{trip.id}/research/categories/pricing/retry",
-        headers=_headers(trip.guest_session_id),
+        headers=hdrs,
     )
     assert retry_pricing.status_code == 202
     assert retry_pricing.json()["target_category"] == "pricing"

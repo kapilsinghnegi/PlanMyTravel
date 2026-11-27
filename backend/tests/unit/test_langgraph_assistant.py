@@ -270,9 +270,7 @@ async def test_preference_update_persists_and_invalidates_only_affected_categori
             }
         ]
     )
-    service, trip, identity = await _seed_ready_trip(
-        db_session, settings, llm, with_research=True
-    )
+    service, trip, identity = await _seed_ready_trip(db_session, settings, llm, with_research=True)
 
     state = await service.send_message(
         trip.id,
@@ -320,27 +318,28 @@ async def test_preference_change_vs_explicit_research_request(
             },
         ]
     )
-    service, trip, identity = await _seed_ready_trip(
-        db_session, settings, llm, with_research=True
-    )
+    service, trip, identity = await _seed_ready_trip(db_session, settings, llm, with_research=True)
 
     pref_res = await service.send_message(trip.id, identity, "I prefer cheaper hotels", None)
     assert pref_res.trip.requirements.accommodation_preference == "budget-friendly"
 
     jobs_after_pref = (
-        await db_session.execute(select(ResearchJob).where(ResearchJob.trip_id == trip.id))
-    ).scalars().all()
+        (await db_session.execute(select(ResearchJob).where(ResearchJob.trip_id == trip.id)))
+        .scalars()
+        .all()
+    )
     assert len(jobs_after_pref) == 1  # Still only the seeded completed job
 
     action_res = await service.send_message(trip.id, identity, "Find cheaper hotels now", None)
     assert (
-        "started refreshing your accommodation research"
-        in action_res.messages[-1].content.lower()
+        "started refreshing your accommodation research" in action_res.messages[-1].content.lower()
     )
 
     jobs_after_action = (
-        await db_session.execute(select(ResearchJob).where(ResearchJob.trip_id == trip.id))
-    ).scalars().all()
+        (await db_session.execute(select(ResearchJob).where(ResearchJob.trip_id == trip.id)))
+        .scalars()
+        .all()
+    )
     assert len(jobs_after_action) == 2
     retry_job = next(j for j in jobs_after_action if j.run_type == ResearchRunType.CATEGORY_RETRY)
     assert retry_job.target_category == "accommodation"
@@ -470,9 +469,13 @@ async def test_checkpoint_persistence_resumption_and_owner_isolation(
         )
 
     rows = (
-        await db_session.execute(
-            select(LangGraphCheckpoint).where(LangGraphCheckpoint.trip_id == trip.id)
+        (
+            await db_session.execute(
+                select(LangGraphCheckpoint).where(LangGraphCheckpoint.trip_id == trip.id)
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     assert len(rows) >= 2
     assert all("groq_api_key" not in str(row.checkpoint) for row in rows)

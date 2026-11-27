@@ -22,6 +22,13 @@ class UserRepository:
         return result.scalar_one_or_none()
 
     async def get_or_create_from_claims(self, claims: AuthenticatedTokenClaims) -> User:
+        user, _ = await self.resolve_or_upsert_from_claims(claims)
+        return user
+
+    async def resolve_or_upsert_from_claims(
+        self, claims: AuthenticatedTokenClaims
+    ) -> tuple[User, bool]:
+        """Resolve user by verified auth_subject, returning ``(user, mutated)``."""
         user = await self.get_by_subject(claims.auth_subject)
         if user is not None:
             updated = False
@@ -36,7 +43,7 @@ class UserRepository:
                 updated = True
             if updated:
                 await self.session.flush()
-            return user
+            return user, updated
 
         try:
             async with self.session.begin_nested():
@@ -48,9 +55,9 @@ class UserRepository:
                 )
                 self.session.add(created)
                 await self.session.flush()
-                return created
+                return created, True
         except IntegrityError:
             existing = await self.get_by_subject(claims.auth_subject)
             if existing is None:
                 raise
-            return existing
+            return existing, False

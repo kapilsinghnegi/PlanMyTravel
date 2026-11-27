@@ -214,7 +214,7 @@ export function EntityImage({
 }
 
 interface ExternalLinksBarProps {
-  links?: ExternalLink[] | Array<{ label: string; url: string; provider: string }>;
+  links?: ExternalLink[] | Array<{ label: string; url: string; provider: string; availabilityNote?: string | null; isSearchLink?: boolean }>;
   imageSearchUrl?: string | null;
   className?: string;
 }
@@ -256,7 +256,12 @@ export function ExternalLinksBar({
           href={link.url}
           target="_blank"
           rel="noopener noreferrer"
-          title="Opens external provider website in a new tab"
+          title={
+            link.availabilityNote ??
+            (link.isSearchLink
+              ? 'Search link — confirm live availability and rates on provider site'
+              : 'Opens external provider website in a new tab')
+          }
           className="border-border bg-background hover:bg-muted text-muted-foreground hover:text-foreground inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition-colors"
         >
           <ExternalLinkIcon className="size-3" />

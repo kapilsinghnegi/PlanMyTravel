@@ -90,9 +90,7 @@ async def run_conversational_turn(
         }
     }
 
-    history_payload = [
-        {"role": msg.role.value, "content": msg.content} for msg in history
-    ]
+    history_payload = [{"role": msg.role.value, "content": msg.content} for msg in history]
     initial_input: TripGraphState = {
         "trip_id": str(runtime.trip.id),
         "owner_scope": owner_scope,
@@ -109,16 +107,10 @@ async def run_conversational_turn(
 
     next_q_raw = final_state.get("next_question")
     next_question = (
-        NextQuestion.model_validate(next_q_raw)
-        if isinstance(next_q_raw, dict)
-        else None
+        NextQuestion.model_validate(next_q_raw) if isinstance(next_q_raw, dict) else None
     )
     notice_raw = final_state.get("ai_notice")
-    ai_notice = (
-        AINotice.model_validate(notice_raw)
-        if isinstance(notice_raw, dict)
-        else None
-    )
+    ai_notice = AINotice.model_validate(notice_raw) if isinstance(notice_raw, dict) else None
     suggestions = [
         str(item)
         for item in (final_state.get("suggested_replies") or [])

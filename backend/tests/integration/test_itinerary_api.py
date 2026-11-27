@@ -11,7 +11,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from planmytravel.core.config import Settings, get_settings
 from planmytravel.db.session import get_session
 from planmytravel.main import create_app
+from planmytravel.models.research import ResearchJob, ResearchJobStatus, ResearchResult
 from planmytravel.models.trip import Trip, TripStatus
+from tests.conftest import issue_test_guest_headers
 
 
 @pytest_asyncio.fixture
@@ -25,32 +27,31 @@ async def client(db_session: AsyncSession, settings: Settings) -> AsyncIterator[
         yield async_client
 
 
-async def make_test_trip(session: AsyncSession) -> Trip:
+async def make_test_trip(
+    session: AsyncSession, settings: Settings
+) -> tuple[Trip, dict[str, str]]:
+    guest_id, hdrs = await issue_test_guest_headers(session, settings)
     trip = Trip(
-        guest_session_id=uuid.uuid4(),
+        guest_session_id=guest_id,
         status=TripStatus.CONFIRMED,
         requirements={"destination": "Tokyo", "duration_days": 3},
     )
     session.add(trip)
     await session.flush()
-    return trip
-
-
-def headers(guest_session_id: uuid.UUID) -> dict[str, str]:
-    return {"X-Guest-Session-Id": str(guest_session_id)}
+    return trip, hdrs
 
 
 @pytest.mark.asyncio
 async def test_itinerary_endpoints_full_lifecycle(
-    client: AsyncClient, db_session: AsyncSession
+    client: AsyncClient, db_session: AsyncSession, settings: Settings
 ) -> None:
-    trip = await make_test_trip(db_session)
+    trip, hdrs = await make_test_trip(db_session, settings)
     await db_session.commit()
 
     # 1. Initially active itinerary is null
     res = await client.get(
         f"/api/v1/trips/{trip.id}/itineraries/active",
-        headers=headers(trip.guest_session_id),
+        headers=hdrs,
     )
     assert res.status_code == 200
     assert res.json() is None
@@ -91,7 +92,7 @@ async def test_itinerary_endpoints_full_lifecycle(
 
     create_res = await client.post(
         f"/api/v1/trips/{trip.id}/itineraries",
-        headers=headers(trip.guest_session_id),
+        headers=hdrs,
         json=payload,
     )
     assert create_res.status_code == 201
@@ -105,7 +106,7 @@ async def test_itinerary_endpoints_full_lifecycle(
     # 3. Get active itinerary
     active_res = await client.get(
         f"/api/v1/trips/{trip.id}/itineraries/active",
-        headers=headers(trip.guest_session_id),
+        headers=hdrs,
     )
     assert active_res.status_code == 200
     assert active_res.json()["id"] == itinerary_id
@@ -113,7 +114,7 @@ async def test_itinerary_endpoints_full_lifecycle(
     # 4. List versions
     versions_res = await client.get(
         f"/api/v1/trips/{trip.id}/itineraries",
-        headers=headers(trip.guest_session_id),
+        headers=hdrs,
     )
     assert versions_res.status_code == 200
     versions = versions_res.json()
@@ -123,7 +124,7 @@ async def test_itinerary_endpoints_full_lifecycle(
     # 5. Get day 1 details
     day_res = await client.get(
         f"/api/v1/trips/{trip.id}/itineraries/{itinerary_id}/days/1",
-        headers=headers(trip.guest_session_id),
+        headers=hdrs,
     )
     assert day_res.status_code == 200
     day_data = day_res.json()
@@ -135,7 +136,7 @@ async def test_itinerary_endpoints_full_lifecycle(
     # 6. Add custom activity to day 1
     add_act_res = await client.post(
         f"/api/v1/trips/{trip.id}/itineraries/{itinerary_id}/days/1/activities",
-        headers=headers(trip.guest_session_id),
+        headers=hdrs,
         json={
             "title": "Evening Ramen",
             "activity_type": "meal",
@@ -152,7 +153,7 @@ async def test_itinerary_endpoints_full_lifecycle(
     # 7. Edit an activity
     patch_act_res = await client.patch(
         f"/api/v1/trips/{trip.id}/itineraries/{itinerary_id}/activities/{act_3_id}",
-        headers=headers(trip.guest_session_id),
+        headers=hdrs,
         json={"title": "Special Ramen Feast", "cost_amount": 20.0},
     )
     assert patch_act_res.status_code == 200
@@ -162,7 +163,7 @@ async def test_itinerary_endpoints_full_lifecycle(
     # 8. Reorder activities
     reorder_res = await client.post(
         f"/api/v1/trips/{trip.id}/itineraries/{itinerary_id}/days/1/reorder",
-        headers=headers(trip.guest_session_id),
+        headers=hdrs,
         json={"activity_ids": [act_3_id, act_1_id, act_2_id]},
     )
     assert reorder_res.status_code == 200
@@ -173,27 +174,72 @@ async def test_itinerary_endpoints_full_lifecycle(
     # 9. Delete an activity
     delete_res = await client.delete(
         f"/api/v1/trips/{trip.id}/itineraries/{itinerary_id}/activities/{act_3_id}",
-        headers=headers(trip.guest_session_id),
+        headers=hdrs,
     )
     assert delete_res.status_code == 204
 
     # 10. Verify remaining activities after deletion
     refreshed_day_res = await client.get(
         f"/api/v1/trips/{trip.id}/itineraries/{itinerary_id}/days/1",
-        headers=headers(trip.guest_session_id),
+        headers=hdrs,
     )
     assert len(refreshed_day_res.json()["activities"]) == 2
 
 
 @pytest.mark.asyncio
-async def test_itinerary_jobs_api_lifecycle(client: AsyncClient, db_session: AsyncSession) -> None:
-    trip = await make_test_trip(db_session)
+async def test_itinerary_jobs_api_lifecycle(
+    client: AsyncClient, db_session: AsyncSession, settings: Settings
+) -> None:
+    trip, hdrs = await make_test_trip(db_session, settings)
+    trip.status = TripStatus.READY_FOR_RESEARCH
+    trip.requirements = {
+        "departure_location": "Delhi",
+        "destination": "Tokyo",
+        "duration_days": 3,
+        "duration_nights": 2,
+        "travellers": 2,
+        "rooms": 1,
+        "travel_dates": {
+            "precision": "exact",
+            "start_date": "2027-04-01",
+            "end_date": "2027-04-03",
+        },
+        "budget": {"amount": 50000, "currency": "INR", "basis": "total"},
+    }
+    r_job = ResearchJob(
+        trip_id=trip.id,
+        status=ResearchJobStatus.COMPLETED,
+        requirements_snapshot=dict(trip.requirements),
+    )
+    db_session.add(r_job)
+    await db_session.flush()
+    db_session.add(
+        ResearchResult(
+            trip_id=trip.id,
+            job_id=r_job.id,
+            result={
+                "destination": "Tokyo",
+                "synthesis_status": "complete",
+                "attractions": [
+                    {
+                        "id": "c1",
+                        "name": "Temple",
+                        "category": "Culture",
+                        "description": "Historic temple",
+                    }
+                ],
+            },
+            sources=[],
+            schema_version="5.4",
+            is_active=True,
+        )
+    )
     await db_session.commit()
 
     # 1. Start generation job
     start_res = await client.post(
         f"/api/v1/trips/{trip.id}/itinerary-jobs",
-        headers=headers(trip.guest_session_id),
+        headers=hdrs,
     )
     assert start_res.status_code == 202
     job_data = start_res.json()
@@ -203,7 +249,7 @@ async def test_itinerary_jobs_api_lifecycle(client: AsyncClient, db_session: Asy
     # 2. Start again is idempotent
     second_start_res = await client.post(
         f"/api/v1/trips/{trip.id}/itinerary-jobs",
-        headers=headers(trip.guest_session_id),
+        headers=hdrs,
     )
     assert second_start_res.status_code == 202
     assert second_start_res.json()["id"] == job_id
@@ -211,7 +257,7 @@ async def test_itinerary_jobs_api_lifecycle(client: AsyncClient, db_session: Asy
     # 3. Get latest job
     latest_res = await client.get(
         f"/api/v1/trips/{trip.id}/itinerary-jobs/latest",
-        headers=headers(trip.guest_session_id),
+        headers=hdrs,
     )
     assert latest_res.status_code == 200
     assert latest_res.json()["id"] == job_id
@@ -245,7 +291,7 @@ async def test_itinerary_jobs_api_lifecycle(client: AsyncClient, db_session: Asy
 
     paused_latest = await client.get(
         f"/api/v1/trips/{trip.id}/itinerary-jobs/latest",
-        headers=headers(trip.guest_session_id),
+        headers=hdrs,
     )
     assert paused_latest.status_code == 200
     assert paused_latest.json()["shortlist"][0]["booking_links"][0]["is_external"] is True
@@ -253,7 +299,7 @@ async def test_itinerary_jobs_api_lifecycle(client: AsyncClient, db_session: Asy
     # 5. Submit review
     review_res = await client.post(
         f"/api/v1/trips/{trip.id}/itinerary-jobs/{job_id}/review",
-        headers=headers(trip.guest_session_id),
+        headers=hdrs,
         json={"selections": {"c1": "must_visit"}},
     )
     assert review_res.status_code == 200

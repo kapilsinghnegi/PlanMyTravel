@@ -88,6 +88,33 @@ class Settings(BaseSettings):
 
     secret_key: SecretStr = SecretStr("")
     guest_session_expire_days: int = Field(default=30, ge=1, le=365)
+    guest_cookie_name: str = "pmt_guest"
+    guest_csrf_cookie_name: str = "pmt_csrf"
+    guest_cookie_domain: str = ""
+    guest_cookie_samesite: str = "lax"
+    guest_cookie_secure: bool | None = None
+    legacy_guest_migration_enabled: bool = False
+    legacy_guest_migration_until: str = ""
+
+    # Rate limiting (shared across API workers via PostgreSQL or Redis)
+    rate_limit_enabled: bool = True
+    rate_limit_backend: str = "postgres"
+    redis_url: str = ""
+    trusted_proxy_headers: bool = False
+    rate_limit_chat_limit: int = Field(default=30, ge=1)
+    rate_limit_chat_window_seconds: int = Field(default=60, ge=1)
+    rate_limit_research_limit: int = Field(default=6, ge=1)
+    rate_limit_research_window_seconds: int = Field(default=60, ge=1)
+    rate_limit_itinerary_limit: int = Field(default=10, ge=1)
+    rate_limit_itinerary_window_seconds: int = Field(default=60, ge=1)
+    rate_limit_auth_limit: int = Field(default=20, ge=1)
+    rate_limit_auth_window_seconds: int = Field(default=60, ge=1)
+
+    # LangGraph checkpoint retention
+    checkpoint_retention_keep_latest: int = Field(default=10, ge=1)
+    checkpoint_retention_max_age_days: int = Field(default=30, ge=1)
+    checkpoint_active_grace_seconds: int = Field(default=300, ge=0)
+    checkpoint_prune_interval_seconds: float = Field(default=3600.0, ge=0)
 
     # Neon Managed Better Auth JWT / JWKS verification
     jwks_url: str = ""
@@ -106,6 +133,8 @@ class Settings(BaseSettings):
         "fallback_llm_base_url",
         "tavily_search_depth",
         "research_search_provider",
+        "rate_limit_backend",
+        "guest_cookie_samesite",
     )
     @classmethod
     def _strip(cls, value: str) -> str:
@@ -118,11 +147,7 @@ class Settings(BaseSettings):
 
     @property
     def resolved_jwt_issuers(self) -> list[str]:
-        explicit = [
-            item.strip().rstrip("/")
-            for item in self.jwt_issuer.split(",")
-            if item.strip()
-        ]
+        explicit = [item.strip().rstrip("/") for item in self.jwt_issuer.split(",") if item.strip()]
         if explicit:
             return explicit
         candidates: list[str] = []
@@ -159,6 +184,12 @@ class Settings(BaseSettings):
         return self.app_env.lower() == "production"
 
     @property
+    def resolved_guest_cookie_secure(self) -> bool:
+        if self.guest_cookie_secure is not None:
+            return self.guest_cookie_secure
+        return self.is_production
+
+    @property
     def fallback_llm_configured(self) -> bool:
         return bool(
             self.fallback_llm_provider
@@ -193,6 +224,28 @@ class Settings(BaseSettings):
             missing.append("DATABASE_URL")
         if not self.direct_database_url:
             missing.append("DIRECT_DATABASE_URL")
+        if self.is_production:
+            if not self.jwks_url.strip():
+                missing.append("JWKS_URL")
+            if not self.jwt_issuer.strip():
+                missing.append("JWT_ISSUER")
+            if not self.jwt_audience.strip():
+                missing.append("JWT_AUDIENCE")
+            if len(self.secret_key.get_secret_value().strip()) < 16:
+                missing.append("SECRET_KEY (min 16 chars in production)")
+            origins = self.cors_origin_list
+            if not origins or "*" in origins:
+                missing.append(
+                    "CORS_ORIGINS (explicit non-wildcard origins required in production)"
+                )
+            if self.rate_limit_enabled:
+                backend = self.rate_limit_backend.lower()
+                if backend not in {"postgres", "redis"}:
+                    missing.append(
+                        "RATE_LIMIT_BACKEND (must be 'postgres' or 'redis' in production)"
+                    )
+                elif backend == "redis" and not self.redis_url.strip():
+                    missing.append("REDIS_URL")
         if require_ai or require_research:
             has_primary = bool(self.groq_api_key.get_secret_value())
             has_fallback = bool(

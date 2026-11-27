@@ -26,6 +26,7 @@ import {
   claimGuestTrips,
   clearGuestSessionId,
   clearStoredTripId,
+  getGuestSessionStatus,
   getStoredGuestSessionId,
   previewGuestTripsForClaim,
   userFacingApiError,
@@ -88,9 +89,19 @@ export function GuestClaimPrompt({
     const loadPreview = async () => {
       await Promise.resolve();
       if (cancelled) return;
+      if (!userId) {
+        setGuestSessionId(null);
+        setPreview(null);
+        return;
+      }
 
-      const storedGuestId = getStoredGuestSessionId();
-      if (!userId || !storedGuestId) {
+      let storedGuestId = getStoredGuestSessionId();
+      if (!storedGuestId) {
+        const status = await getGuestSessionStatus();
+        if (cancelled) return;
+        storedGuestId = status.active ? status.guest_session_id : null;
+      }
+      if (!storedGuestId) {
         setGuestSessionId(null);
         setPreview(null);
         return;

@@ -34,7 +34,7 @@ from planmytravel.models.research import (
     ResearchResult,
 )
 from planmytravel.models.trip import Trip, TripStatus
-from tests.conftest import FakeAgent, make_turn
+from tests.conftest import FakeAgent, guest_headers_from_response, make_turn
 
 TEST_JWKS_URL = "https://ep-test-auth.neonauth.ap-southeast-1.aws.neon.tech/planmytravel/auth/.well-known/jwks.json"
 TEST_ISSUER = "https://ep-test-auth.neonauth.ap-southeast-1.aws.neon.tech/planmytravel/auth"
@@ -261,16 +261,17 @@ async def test_invalid_bearer_does_not_fall_back_to_guest_header(
     auth_env: tuple[AsyncClient, RotatingKeyState, NeonJWTVerifier],
 ) -> None:
     client, _keys, _verifier = auth_env
-    guest_id = str(uuid.uuid4())
-    created = await client.post("/api/v1/trips", json={"guest_session_id": guest_id})
+    created = await client.post("/api/v1/trips", json={})
     assert created.status_code == 201
     trip_id = created.json()["trip"]["id"]
+    guest_headers = guest_headers_from_response(created)
+    client.cookies.clear()
 
     res = await client.get(
         f"/api/v1/trips/{trip_id}",
         headers={
             "Authorization": "Bearer bogus.token.value",
-            "X-Guest-Session-Id": guest_id,
+            **guest_headers,
         },
     )
     assert res.status_code == 401
@@ -288,7 +289,9 @@ async def test_authenticated_ownership_isolation_across_trip_research_itinerary_
 
     headers_a = {"Authorization": f"Bearer {tok_a}"}
     headers_b = {"Authorization": f"Bearer {tok_b}"}
-    guest_headers = {"X-Guest-Session-Id": str(uuid.uuid4())}
+    guest_res = await client.post("/api/v1/auth/guest-session")
+    guest_headers = guest_headers_from_response(guest_res)
+    client.cookies.clear()
 
     # User A creates an authenticated trip
     create_res = await client.post("/api/v1/trips", headers=headers_a)
@@ -417,12 +420,14 @@ async def test_guest_trip_claiming_is_atomic_idempotent_and_isolated(
     db_session: AsyncSession,
 ) -> None:
     client, keys, _verifier = auth_env
-    guest_id = str(uuid.uuid4())
-    guest_headers = {"X-Guest-Session-Id": guest_id}
+    guest_res = await client.post("/api/v1/auth/guest-session")
+    assert guest_res.status_code == 200
+    guest_headers = guest_headers_from_response(guest_res)
+    client.cookies.clear()
 
     # Guest creates 2 trips + research job
-    t1 = (await client.post("/api/v1/trips", json={"guest_session_id": guest_id})).json()["trip"]
-    t2 = (await client.post("/api/v1/trips", json={"guest_session_id": guest_id})).json()["trip"]
+    t1 = (await client.post("/api/v1/trips", headers=guest_headers, json={})).json()["trip"]
+    t2 = (await client.post("/api/v1/trips", headers=guest_headers, json={})).json()["trip"]
     await client.post(
         f"/api/v1/trips/{t1['id']}/messages",
         headers=guest_headers,
@@ -436,11 +441,11 @@ async def test_guest_trip_claiming_is_atomic_idempotent_and_isolated(
     headers_a = {"Authorization": f"Bearer {tok_claim_a}"}
     headers_b = {"Authorization": f"Bearer {tok_claim_b}"}
 
-    # Preview unclaimed guest trips as authenticated User A
+    # Preview unclaimed guest trips as authenticated User A (requires verified guest cookie)
     preview_res = await client.post(
         "/api/v1/auth/guest-trips/preview",
-        headers=headers_a,
-        json={"guest_session_id": guest_id},
+        headers={**headers_a, "Cookie": guest_headers["Cookie"]},
+        json={},
     )
     assert preview_res.status_code == 200
     assert preview_res.json()["claimable_count"] == 2
@@ -458,13 +463,13 @@ async def test_guest_trip_claiming_is_atomic_idempotent_and_isolated(
     claim1, claim2 = await asyncio.gather(
         client.post(
             "/api/v1/auth/claim-guest-trips",
-            headers=headers_a,
-            json={"guest_session_id": guest_id},
+            headers={**headers_a, "Cookie": guest_headers["Cookie"]},
+            json={},
         ),
         client.post(
             "/api/v1/auth/claim-guest-trips",
-            headers=headers_a,
-            json={"guest_session_id": guest_id},
+            headers={**headers_a, "Cookie": guest_headers["Cookie"]},
+            json={},
         ),
     )
     client._transport.app.dependency_overrides[get_session] = lambda: db_session  # type: ignore[attr-defined]
@@ -476,8 +481,8 @@ async def test_guest_trip_claiming_is_atomic_idempotent_and_isolated(
     # Idempotent third call reports 0 newly claimed and 2 already linked
     claim3 = await client.post(
         "/api/v1/auth/claim-guest-trips",
-        headers=headers_a,
-        json={"guest_session_id": guest_id},
+        headers={**headers_a, "Cookie": guest_headers["Cookie"]},
+        json={},
     )
     assert claim3.status_code == 200
     assert claim3.json()["claimed_count"] == 0
@@ -492,16 +497,16 @@ async def test_guest_trip_claiming_is_atomic_idempotent_and_isolated(
     assert t1_state.json()["trip"]["ownership_mode"] == "user"
     assert len(t1_state.json()["messages"]) == 2
 
-    # Original guest session can no longer list or access claimed trips
-    assert (await client.get("/api/v1/trips", headers=guest_headers)).json()["total"] == 0
-    assert (await client.get(f"/api/v1/trips/{t1['id']}", headers=guest_headers)).status_code == 404
-    assert (await client.get(f"/api/v1/trips/{t2['id']}", headers=guest_headers)).status_code == 404
+    # Original guest credential can no longer access claimed trips (revoked/rejected with 401)
+    assert (await client.get("/api/v1/trips", headers=guest_headers)).status_code == 401
+    assert (await client.get(f"/api/v1/trips/{t1['id']}", headers=guest_headers)).status_code == 401
+    assert (await client.get(f"/api/v1/trips/{t2['id']}", headers=guest_headers)).status_code == 401
 
     # Another user B cannot claim User A's already-claimed guest session -> 403
     claim_b = await client.post(
         "/api/v1/auth/claim-guest-trips",
-        headers=headers_b,
-        json={"guest_session_id": guest_id},
+        headers={**headers_b, "Cookie": guest_headers["Cookie"]},
+        json={},
     )
     assert claim_b.status_code == 403
 
