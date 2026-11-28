@@ -49,7 +49,11 @@ from planmytravel.ai.research.sources import normalize_url, sources_from_evidenc
 from planmytravel.ai.research.synthesis import ResearchSynthesizer
 from planmytravel.ai.research.visual import enrich_research_images
 from planmytravel.ai.research.web.provider import WebResearchProvider
-from planmytravel.ai.research.web.types import WebResearchFailure, WebSearchResponse
+from planmytravel.ai.research.web.types import (
+    WebErrorCategory,
+    WebResearchFailure,
+    WebSearchResponse,
+)
 from planmytravel.core.config import Settings
 from planmytravel.core.exceptions import AIProviderNotConfiguredError, ResearchUnavailableError
 from planmytravel.planning.images import ImageEnricher
@@ -95,12 +99,16 @@ class ResearchExecutor:
         web: WebResearchProvider,
         llm: LLMProvider,
         usage: UsageRecorder | None = None,
+        groq_credential_source: str = "admin",
+        tavily_credential_source: str = "admin",
     ) -> None:
         self.settings = settings
         self.session_factory = session_factory
         self.web = web
         self.llm = llm
         self.usage = usage
+        self.groq_credential_source = groq_credential_source
+        self.tavily_credential_source = tavily_credential_source
         self.synthesizer = ResearchSynthesizer(llm, settings)
 
     async def run(
@@ -128,6 +136,13 @@ class ResearchExecutor:
         pending = [query for query in queries if query.query not in completed]
 
         failures = await self._collect(job_id, pending)
+        if self.tavily_credential_source == "user":
+            auth_failure = next(
+                (f for f in failures if f.category is WebErrorCategory.AUTH),
+                None,
+            )
+            if auth_failure is not None:
+                raise auth_failure
 
         evidence = await self._load_evidence(job_id)
         if not evidence:
@@ -166,7 +181,7 @@ class ResearchExecutor:
                     operation="research_synthesis",
                     failure=exc,
                 )
-            if exc.category in _PERMANENT_LLM_CATEGORIES:
+            if self.groq_credential_source != "user" and exc.category in _PERMANENT_LLM_CATEGORIES:
                 logger.warning(
                     "Synthesis unavailable for job %s (%s); persisting source-only research",
                     job_id,
@@ -409,6 +424,13 @@ class ResearchExecutor:
         completed = {str(getattr(item, "query", "") or "") for item in existing}
         pending = [query for query in deduped if query.query not in completed]
         failures = await self._collect(job_id, pending)
+        if self.tavily_credential_source == "user":
+            auth_failure = next(
+                (f for f in failures if f.category is WebErrorCategory.AUTH),
+                None,
+            )
+            if auth_failure is not None:
+                raise auth_failure
         evidence = await self._load_evidence(job_id)
         if not evidence:
             if failures:

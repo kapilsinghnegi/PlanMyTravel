@@ -16,6 +16,12 @@ from planmytravel.models.itinerary import (
     ProposalStatus,
 )
 from planmytravel.models.message import Message, MessageRole
+from planmytravel.models.provider_credential import (
+    SUPPORTED_BYOK_PROVIDERS,
+    BYOKProvider,
+    ProviderCredentialStatus,
+    UserProviderCredential,
+)
 from planmytravel.models.research import (
     ACTIVE_RESEARCH_JOB_STATUSES,
     CLAIMABLE_RESEARCH_JOB_STATUSES,
@@ -35,8 +41,10 @@ __all__ = [
     "ACTIVE_RESEARCH_JOB_STATUSES",
     "CLAIMABLE_ITINERARY_JOB_STATUSES",
     "CLAIMABLE_RESEARCH_JOB_STATUSES",
+    "SUPPORTED_BYOK_PROVIDERS",
     "AIUsageLog",
     "ActivityType",
+    "BYOKProvider",
     "CheckpointSourceType",
     "Conversation",
     "EditOperationType",
@@ -53,6 +61,7 @@ __all__ = [
     "Message",
     "MessageRole",
     "ProposalStatus",
+    "ProviderCredentialStatus",
     "RateLimitCounter",
     "ResearchEvidence",
     "ResearchJob",
@@ -62,4 +71,5 @@ __all__ = [
     "TripShareLink",
     "TripStatus",
     "User",
+    "UserProviderCredential",
 ]

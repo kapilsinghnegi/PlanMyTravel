@@ -18,6 +18,7 @@ import {
   CheckCircle2,
   Compass,
   FolderKanban,
+  KeyRound,
   LogIn,
   LogOut,
   MapPin,
@@ -1262,34 +1263,54 @@ export function MyTripsDashboard({
               Customize your theme preference across My Trips and workspaces.
             </DialogDescription>
           </DialogHeader>
-          <div className="grid grid-cols-3 gap-2">
-            <Button
-              type="button"
-              variant={mounted && theme === 'light' ? 'default' : 'outline'}
-              size="sm"
-              onClick={() => setTheme('light')}
-            >
-              <Sun size={14} />
-              Light
-            </Button>
-            <Button
-              type="button"
-              variant={mounted && theme === 'dark' ? 'default' : 'outline'}
-              size="sm"
-              onClick={() => setTheme('dark')}
-            >
-              <Moon size={14} />
-              Dark
-            </Button>
-            <Button
-              type="button"
-              variant={mounted && theme === 'system' ? 'default' : 'outline'}
-              size="sm"
-              onClick={() => setTheme('system')}
-            >
-              <Monitor size={14} />
-              System
-            </Button>
+          <div className="space-y-4">
+            <div className="grid grid-cols-3 gap-2">
+              <Button
+                type="button"
+                variant={mounted && theme === 'light' ? 'default' : 'outline'}
+                size="sm"
+                onClick={() => setTheme('light')}
+              >
+                <Sun size={14} />
+                Light
+              </Button>
+              <Button
+                type="button"
+                variant={mounted && theme === 'dark' ? 'default' : 'outline'}
+                size="sm"
+                onClick={() => setTheme('dark')}
+              >
+                <Moon size={14} />
+                Dark
+              </Button>
+              <Button
+                type="button"
+                variant={mounted && theme === 'system' ? 'default' : 'outline'}
+                size="sm"
+                onClick={() => setTheme('system')}
+              >
+                <Monitor size={14} />
+                System
+              </Button>
+            </div>
+            <div className="border-border space-y-2 border-t pt-3">
+              <p className="text-xs font-semibold tracking-wider uppercase">
+                AI Providers (BYOK)
+              </p>
+              <p className="text-muted-foreground text-xs">
+                {isAuthenticated
+                  ? 'Manage your own Groq and Tavily API keys.'
+                  : 'Sign in to configure personal Groq and Tavily API keys.'}
+              </p>
+              <Link
+                href="/settings/providers"
+                onClick={() => setSettingsOpen(false)}
+                className="border-border hover:bg-muted inline-flex h-9 items-center gap-2 rounded-xl border px-3 text-sm font-medium transition-colors"
+              >
+                <KeyRound size={14} />
+                AI Provider Settings
+              </Link>
+            </div>
           </div>
           <DialogFooter showCloseButton />
         </DialogContent>
@@ -1333,7 +1354,16 @@ export function MyTripsDashboard({
             )}
           </div>
           <DialogFooter className="flex-row flex-wrap justify-between gap-2 sm:justify-between">
-            {!isAuthenticated && (
+            {isAuthenticated ? (
+              <Link
+                href="/settings/providers"
+                onClick={() => setAccountOpen(false)}
+                className="border-border hover:bg-muted inline-flex h-9 items-center justify-center gap-1.5 rounded-xl border px-3 text-sm font-medium"
+              >
+                <KeyRound size={14} />
+                AI Provider Settings
+              </Link>
+            ) : (
               <Link
                 href="/login?next=%2Fmy-trips"
                 onClick={() => setAccountOpen(false)}

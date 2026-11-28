@@ -146,6 +146,9 @@ def test_production_runtime_validation_enforces_jwt_issuer_audience_secret_and_c
         "jwt_issuer": TEST_ISSUER,
         "jwt_audience": TEST_AUDIENCE,
         "secret_key": "0123456789abcdef0123456789abcdef",
+        "provider_encryption_key": (
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        ),
         "cors_origins": "https://app.planmytravel.test",
         "rate_limit_backend": "postgres",
     }
@@ -155,6 +158,7 @@ def test_production_runtime_validation_enforces_jwt_issuer_audience_secret_and_c
         ("JWT_ISSUER", {"jwt_issuer": ""}),
         ("JWT_AUDIENCE", {"jwt_audience": ""}),
         ("SECRET_KEY", {"secret_key": ""}),
+        ("PROVIDER_ENCRYPTION_KEY", {"provider_encryption_key": ""}),
         ("CORS_ORIGINS", {"cors_origins": "*"}),
         ("RATE_LIMIT_BACKEND", {"rate_limit_backend": "memory"}),
     ]:

@@ -33,6 +33,7 @@ from planmytravel.repositories.users import UserRepository
 from planmytravel.services.auth_service import AuthService
 from planmytravel.services.itinerary_service import ItineraryService
 from planmytravel.services.pdf_export_service import TripPdfExportService
+from planmytravel.services.provider_settings_service import ProviderSettingsService
 from planmytravel.services.research_service import ResearchService
 from planmytravel.services.sharing_service import TripSharingService
 from planmytravel.services.trip_service import TripService
@@ -257,6 +258,13 @@ def get_sharing_service(
     return TripSharingService(session=session, settings=settings)
 
 
+def get_provider_settings_service(
+    session: Annotated[AsyncSession, Depends(get_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ProviderSettingsService:
+    return ProviderSettingsService(session=session, settings=settings)
+
+
 def get_rate_limiter(
     request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
@@ -284,3 +292,6 @@ ResearchServiceDep = Annotated[ResearchService, Depends(get_research_service)]
 ItineraryServiceDep = Annotated[ItineraryService, Depends(get_itinerary_service)]
 PdfExportServiceDep = Annotated[TripPdfExportService, Depends(get_pdf_export_service)]
 TripSharingServiceDep = Annotated[TripSharingService, Depends(get_sharing_service)]
+ProviderSettingsServiceDep = Annotated[
+    ProviderSettingsService, Depends(get_provider_settings_service)
+]

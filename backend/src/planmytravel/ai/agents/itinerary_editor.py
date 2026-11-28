@@ -61,10 +61,13 @@ def _load_prompt() -> str:
     return PROMPT_PATH.read_text(encoding="utf-8")
 
 
+def _compact_dict(data: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in data.items() if v is not None and v != [] and v is not False}
+
+
 def _serialize_itinerary_context(snap: WorkingItinerary) -> dict[str, Any]:
     return {
-        "itinerary_id": str(snap.id),
-        "version_number": snap.version_number,
+        "version": snap.version_number,
         "title": snap.title,
         "currency": snap.currency,
         "total_cost": snap.total_cost,
@@ -74,21 +77,23 @@ def _serialize_itinerary_context(snap: WorkingItinerary) -> dict[str, Any]:
                 "date": d.date.isoformat() if d.date else None,
                 "title": d.title,
                 "activities": [
-                    {
-                        "activity_id": str(a.id),
-                        "order_index": a.order_index,
-                        "title": a.title,
-                        "activity_type": a.activity_type.value,
-                        "start_time": a.start_time,
-                        "end_time": a.end_time,
-                        "duration_minutes": a.duration_minutes,
-                        "location_name": a.location_name,
-                        "cost_amount": a.cost_amount,
-                        "currency": a.currency,
-                        "is_custom": a.is_custom,
-                        "is_must_visit": a.is_must_visit,
-                        "manually_edited_fields": a.manually_edited_fields,
-                    }
+                    _compact_dict(
+                        {
+                            "activity_id": str(a.id),
+                            "order_index": a.order_index,
+                            "title": a.title,
+                            "activity_type": a.activity_type.value,
+                            "start_time": a.start_time,
+                            "end_time": a.end_time,
+                            "duration_minutes": a.duration_minutes,
+                            "location_name": a.location_name,
+                            "cost_amount": a.cost_amount,
+                            "currency": a.currency if a.currency != snap.currency else None,
+                            "is_custom": a.is_custom,
+                            "is_must_visit": a.is_must_visit,
+                            "manually_edited_fields": a.manually_edited_fields,
+                        }
+                    )
                     for a in d.activities
                 ],
             }
@@ -100,46 +105,70 @@ def _serialize_itinerary_context(snap: WorkingItinerary) -> dict[str, Any]:
 def _summarize_research(research_data: dict[str, Any] | None) -> dict[str, Any]:
     if not research_data:
         return {}
-    return {
-        "attractions": [
-            {
-                "name": item.get("name"),
-                "category": item.get("category"),
-                "location": item.get("location"),
-                "price_amount": item.get("price_amount"),
-                "estimated_duration": item.get("estimated_duration"),
-                "source_ids": item.get("source_ids", [])[:2],
-            }
-            for item in (research_data.get("attractions") or [])[:10]
-        ],
-        "restaurants": [
-            {
-                "name": item.get("name"),
-                "cuisine": item.get("cuisine"),
-                "area": item.get("area"),
-                "price_note": item.get("price_note"),
-                "source_ids": item.get("source_ids", [])[:2],
-            }
-            for item in (research_data.get("restaurants") or [])[:8]
-        ],
-        "day_trips": [
-            {
-                "name": item.get("name"),
-                "region": item.get("region"),
-                "source_ids": item.get("source_ids", [])[:2],
-            }
-            for item in (research_data.get("day_trips") or [])[:4]
-        ],
-        "hotels": [
-            {
-                "name": item.get("name"),
-                "area": item.get("area"),
-                "price_per_night": item.get("price_per_night"),
-                "currency": item.get("currency"),
-            }
-            for item in ((research_data.get("accommodation") or {}).get("hotels") or [])[:5]
-        ],
-    }
+    return _compact_dict(
+        {
+            "attractions": [
+                _compact_dict(
+                    {
+                        "name": item.get("name"),
+                        "category": item.get("category"),
+                        "location": item.get("location"),
+                        "price": item.get("price_amount"),
+                        "source_ids": (item.get("source_ids") or [])[:1],
+                    }
+                )
+                for item in (research_data.get("attractions") or [])[:6]
+            ],
+            "restaurants": [
+                _compact_dict(
+                    {
+                        "name": item.get("name"),
+                        "cuisine": item.get("cuisine"),
+                        "area": item.get("area"),
+                        "price_note": item.get("price_note"),
+                        "source_ids": (item.get("source_ids") or [])[:1],
+                    }
+                )
+                for item in (research_data.get("restaurants") or [])[:5]
+            ],
+            "day_trips": [
+                _compact_dict(
+                    {
+                        "name": item.get("name"),
+                        "region": item.get("region"),
+                        "source_ids": (item.get("source_ids") or [])[:1],
+                    }
+                )
+                for item in (research_data.get("day_trips") or [])[:3]
+            ],
+            "hotels": [
+                _compact_dict(
+                    {
+                        "name": item.get("name"),
+                        "area": item.get("area"),
+                        "price_per_night": item.get("price_per_night"),
+                    }
+                )
+                for item in ((research_data.get("accommodation") or {}).get("hotels") or [])[:3]
+            ],
+        }
+    )
+
+
+def _summarize_requirements(requirements: dict[str, Any] | None) -> dict[str, Any]:
+    if not requirements:
+        return {}
+    keys = (
+        "destination",
+        "duration_days",
+        "travellers",
+        "budget",
+        "travel_style",
+        "interests",
+        "accommodation_preference",
+        "special_requirements",
+    )
+    return _compact_dict({k: requirements.get(k) for k in keys})
 
 
 class ItineraryEditorAgent:
@@ -166,20 +195,41 @@ class ItineraryEditorAgent:
             _load_prompt()
             .replace("__CURRENT_DATE__", date.today().isoformat())
             .replace("__CURRENCY__", snapshot.currency or "USD")
-            .replace("__TRIP_REQUIREMENTS__", json.dumps(requirements or {}, ensure_ascii=False))
+            .replace(
+                "__TRIP_REQUIREMENTS__",
+                json.dumps(
+                    _summarize_requirements(requirements),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+            )
             .replace(
                 "__RESEARCH_OPTIONS__",
-                json.dumps(_summarize_research(research_data), ensure_ascii=False),
+                json.dumps(
+                    _summarize_research(research_data),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
             )
             .replace(
                 "__CURRENT_ITINERARY__",
-                json.dumps(_serialize_itinerary_context(snapshot), ensure_ascii=False),
+                json.dumps(
+                    _serialize_itinerary_context(snapshot),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
             )
         )
 
         messages: list[dict[str, str]] = []
         if history:
-            messages.extend(history[-6:])
+            for msg in history[-4:]:
+                messages.append(
+                    {
+                        "role": msg.get("role", "user"),
+                        "content": str(msg.get("content", ""))[:300],
+                    }
+                )
 
         prompt_content = user_request.strip()
         if revision_feedback:
@@ -196,7 +246,7 @@ class ItineraryEditorAgent:
             messages=messages,
             schema=_AIProposalDraft.model_json_schema(),
             schema_name="itinerary_edit_proposal",
-            max_completion_tokens=2200,
+            max_completion_tokens=1200,
         )
         try:
             draft = _AIProposalDraft.model_validate(completion.data)

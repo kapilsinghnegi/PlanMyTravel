@@ -950,3 +950,52 @@ export interface ApiSharedTripResponse {
   last_researched_at: string | null;
   pricing_disclaimer: string;
 }
+
+export type ApiProviderName = 'groq' | 'tavily';
+
+export type ApiCredentialSource = 'user' | 'admin' | 'unavailable';
+
+export interface ApiProviderMetadata {
+  provider: ApiProviderName;
+  display_name: string;
+  purpose: string;
+  configured: boolean;
+  credential_source: ApiCredentialSource;
+  admin_fallback_available: boolean;
+  effective_ready: boolean;
+  masked_key: string | null;
+  status: string | null;
+  last_validated_at: string | null;
+  last_error_code: string | null;
+  last_error_message: string | null;
+  updated_at: string | null;
+}
+
+export interface ApiProviderSettingsListResponse {
+  providers: ApiProviderMetadata[];
+}
+
+export interface ApiSaveProviderKeyRequest {
+  api_key: string;
+  verify?: boolean;
+}
+
+export interface ApiValidateProviderKeyRequest {
+  api_key?: string;
+}
+
+export interface ApiProviderValidationResponse {
+  provider: ApiProviderName;
+  valid: boolean;
+  status: 'valid' | 'invalid' | 'quota_exceeded' | 'rate_limited' | 'unavailable';
+  message: string;
+  error_code: string | null;
+  validated_at: string;
+}
+
+export interface ApiDeleteProviderKeyResponse {
+  provider: ApiProviderName;
+  deleted: boolean;
+  credential_source: 'admin' | 'unavailable';
+  admin_fallback_available: boolean;
+}

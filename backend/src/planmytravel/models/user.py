@@ -9,6 +9,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from planmytravel.db.base import Base, TimestampMixin
 
 if TYPE_CHECKING:
+    from planmytravel.models.provider_credential import UserProviderCredential
     from planmytravel.models.trip import Trip
 
 
@@ -30,5 +31,9 @@ class User(TimestampMixin, Base):
 
     trips: Mapped[list[Trip]] = relationship(
         back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    provider_credentials: Mapped[list[UserProviderCredential]] = relationship(
+        back_populates="user",
         cascade="all, delete-orphan",
     )

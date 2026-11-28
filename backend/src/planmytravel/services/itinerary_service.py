@@ -9,14 +9,19 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from planmytravel.ai.agents.itinerary_editor import ItineraryEditorAgent
-from planmytravel.core.auth import RequestIdentity
+from planmytravel.ai.llm.errors import LLMErrorCategory, LLMProviderFailure
+from planmytravel.ai.llm.router import LLMRouter
+from planmytravel.core.auth import RequestIdentity, coerce_identity
 from planmytravel.core.config import Settings
+from planmytravel.core.encryption import CredentialEncryptionError
 from planmytravel.core.exceptions import (
+    AIProviderNotConfiguredError,
     AppError,
     InvalidStateTransitionError,
     ItineraryActivityNotFoundError,
     ItineraryDayNotFoundError,
     ItineraryNotFoundError,
+    LLMProviderError,
     ProposalNotFoundError,
     StaleProposalError,
     TripNotFoundError,
@@ -80,6 +85,7 @@ from planmytravel.schemas.itinerary import (
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.services import requirements as req_service
 from planmytravel.services.access import ensure_guest_session_active
+from planmytravel.services.provider_resolver import ProviderCredentialResolver
 
 _EDITABLE_STATUSES = {ItineraryStatus.DRAFT, ItineraryStatus.REOPENED}
 
@@ -1140,23 +1146,75 @@ class ItineraryService:
             raise InvalidStateTransitionError(
                 "Only the current itinerary version can receive AI edit proposals."
             )
-        if self.editor_agent is None:
-            from planmytravel.core.exceptions import AIProviderNotConfiguredError
-
-            raise AIProviderNotConfiguredError()
 
         research_data = await self._load_latest_research_data(trip_id)
         snap = snapshot_from_itinerary(active)
 
-        explanation, operations = await self.editor_agent.propose(
-            snapshot=snap,
-            requirements=trip.requirements or {},
-            research_data=research_data,
-            user_request=prompt,
-            history=history,
-            revision_feedback=revision_feedback,
-            previous_explanation=previous_explanation,
+        ident = coerce_identity(guest_session_id)
+        owner_user_id = (
+            trip.owner_user_id
+            if (ident.is_authenticated and trip.owner_user_id == ident.user_id)
+            else None
         )
+        proposal_router: LLMRouter | None = None
+        active_editor = self.editor_agent
+        groq_source = "admin"
+        resolver = ProviderCredentialResolver(self.session, self.settings)
+
+        editor_provider = getattr(self.editor_agent, "provider", None)
+        if self.editor_agent is None or (
+            isinstance(self.editor_agent, ItineraryEditorAgent)
+            and (editor_provider is None or isinstance(editor_provider, LLMRouter))
+        ):
+            try:
+                resolved = await resolver.resolve_provider("groq", user_id=owner_user_id)
+                groq_source = resolved.credential_source
+                proposal_router = resolver.build_llm_router(resolved)
+                active_editor = ItineraryEditorAgent(proposal_router)
+            except CredentialEncryptionError as exc:
+                raise LLMProviderError(
+                    "Your saved Groq API key could not be unlocked. "
+                    "Please update or remove it in AI Provider Settings.",
+                    code="user_groq_invalid",
+                ) from exc
+
+        if active_editor is None:
+            raise AIProviderNotConfiguredError()
+
+        try:
+            explanation, operations = await active_editor.propose(
+                snapshot=snap,
+                requirements=trip.requirements or {},
+                research_data=research_data,
+                user_request=prompt,
+                history=history,
+                revision_feedback=revision_feedback,
+                previous_explanation=previous_explanation,
+            )
+        except LLMProviderFailure as exc:
+            if groq_source == "user" and owner_user_id is not None:
+                await resolver.mark_user_credential_failure(
+                    user_id=owner_user_id,
+                    provider="groq",
+                    error=exc,
+                )
+                await self.session.commit()
+                if exc.category is LLMErrorCategory.AUTH:
+                    raise LLMProviderError(
+                        "Your configured Groq API key was rejected. "
+                        "Update or remove it in AI Provider Settings.",
+                        code="user_groq_auth_failed",
+                    ) from exc
+                if exc.daily_quota:
+                    raise LLMProviderError(
+                        "Your configured Groq API key exceeded its daily quota. "
+                        "Update it in AI Provider Settings or wait for the reset.",
+                        code="user_groq_quota_exceeded",
+                    ) from exc
+            raise
+        finally:
+            if proposal_router is not None:
+                await proposal_router.aclose()
 
         return await self.build_and_store_proposal(
             trip=trip,

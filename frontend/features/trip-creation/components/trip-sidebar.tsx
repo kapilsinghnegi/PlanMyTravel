@@ -9,6 +9,7 @@ import {
   ChevronsUpDown,
   Compass,
   FolderKanban,
+  KeyRound,
   Layout,
   LogOut,
   MapPin,
@@ -496,6 +497,24 @@ export function TripSidebar({
                 </Button>
               </div>
             </div>
+            <div className="border-border space-y-2 border-t pt-3">
+              <p className="text-xs font-semibold tracking-wider uppercase">
+                AI Providers (BYOK)
+              </p>
+              <p className="text-muted-foreground text-xs">
+                {isAuthenticated
+                  ? 'Manage your own Groq and Tavily API keys for planning and research.'
+                  : 'Sign in to configure personal Groq and Tavily API keys.'}
+              </p>
+              <Link
+                href="/settings/providers"
+                onClick={() => setSettingsOpen(false)}
+                className="border-border hover:bg-muted inline-flex h-9 items-center gap-2 rounded-xl border px-3 text-sm font-medium transition-colors"
+              >
+                <KeyRound size={14} />
+                AI Provider Settings
+              </Link>
+            </div>
           </div>
           <DialogFooter showCloseButton />
         </DialogContent>
@@ -549,6 +568,16 @@ export function TripSidebar({
               >
                 Go to My Trips
               </Link>
+              {isAuthenticated && (
+                <Link
+                  href="/settings/providers"
+                  onClick={() => setAccountOpen(false)}
+                  className="border-border hover:bg-muted inline-flex h-9 items-center justify-center gap-1.5 rounded-xl border px-3 text-sm font-medium"
+                >
+                  <KeyRound size={14} />
+                  AI Keys
+                </Link>
+              )}
               {!isAuthenticated && (
                 <Link
                   href="/login?next=%2Fmy-trips"

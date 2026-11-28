@@ -6,11 +6,17 @@ import type {
   ApiClaimGuestTripsResponse,
   ApiCreateShareLinkResponse,
   ApiCreateTripResponse,
+  ApiDeleteProviderKeyResponse,
   ApiDeleteTripResponse,
   ApiGuestTripsPreviewResponse,
   ApiMessage,
+  ApiProviderMetadata,
+  ApiProviderName,
+  ApiProviderSettingsListResponse,
+  ApiProviderValidationResponse,
   ApiResearchJob,
   ApiResearchResponse,
+  ApiSaveProviderKeyRequest,
   ApiShareLink,
   ApiShareLinkListResponse,
   ApiSharedTripResponse,
@@ -19,6 +25,7 @@ import type {
   ApiTripState,
   ApiTripSummary,
   ApiUserProfile,
+  ApiValidateProviderKeyRequest,
   RequirementsPatchPayload,
 } from '../types/api';
 import type {
@@ -188,7 +195,7 @@ async function parseError(response: Response): Promise<TripApiError> {
 }
 
 interface RequestOptions {
-  method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+  method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
   body?: unknown;
   guestSessionId?: string | null;
   authMode?: 'auto' | 'user' | 'guest';
@@ -1437,6 +1444,56 @@ export async function getSharedTrip(
   return (await response.json()) as ApiSharedTripResponse;
 }
 
+export async function getProviderSettings(
+  signal?: AbortSignal
+): Promise<ApiProviderSettingsListResponse> {
+  return request<ApiProviderSettingsListResponse>('/settings/providers', {
+    method: 'GET',
+    authMode: 'user',
+    signal,
+  });
+}
+
+export async function saveProviderKey(
+  provider: ApiProviderName,
+  payload: ApiSaveProviderKeyRequest
+): Promise<ApiProviderMetadata> {
+  return request<ApiProviderMetadata>(
+    `/settings/providers/${encodeURIComponent(provider)}`,
+    {
+      method: 'PUT',
+      authMode: 'user',
+      body: payload,
+    }
+  );
+}
+
+export async function validateProviderKey(
+  provider: ApiProviderName,
+  payload?: ApiValidateProviderKeyRequest
+): Promise<ApiProviderValidationResponse> {
+  return request<ApiProviderValidationResponse>(
+    `/settings/providers/${encodeURIComponent(provider)}/validate`,
+    {
+      method: 'POST',
+      authMode: 'user',
+      body: payload ?? undefined,
+    }
+  );
+}
+
+export async function deleteProviderKey(
+  provider: ApiProviderName
+): Promise<ApiDeleteProviderKeyResponse> {
+  return request<ApiDeleteProviderKeyResponse>(
+    `/settings/providers/${encodeURIComponent(provider)}`,
+    {
+      method: 'DELETE',
+      authMode: 'user',
+    }
+  );
+}
+
 const SAFE_ERROR_MESSAGES: Record<string, string> = {
   ai_provider_not_configured:
     'The AI assistant is not configured yet. Add an AI provider API key in AI Provider Settings to enable it.',
@@ -1456,8 +1513,24 @@ const SAFE_ERROR_MESSAGES: Record<string, string> = {
     'Research is temporarily unavailable. Your trip details are saved — please try again shortly.',
   configuration_error:
     'The service is not fully configured yet. Please try again later.',
+  credential_encryption_error:
+    'Personal API key storage is not configured on this server yet.',
   database_error:
     'The service is temporarily unavailable. Please try again shortly.',
+  invalid_provider_key:
+    'The submitted API key was rejected by the provider. Please verify it and try again.',
+  provider_quota_exceeded:
+    'This API key has reached its quota or billing limit.',
+  provider_rate_limited:
+    'The provider is temporarily rate-limiting verification requests. Please wait a moment and try again.',
+  provider_validation_unavailable:
+    'Could not reach the provider to verify this key right now. Please try again shortly.',
+  user_groq_auth_failed:
+    'Your configured Groq API key was rejected. Please update or remove it in AI Provider Settings.',
+  user_groq_quota_exceeded:
+    'Your configured Groq API key exceeded its daily quota. Update it in AI Provider Settings or wait for the reset.',
+  user_groq_rate_limited:
+    'Your configured Groq API key is temporarily rate-limited. Please try again shortly.',
 };
 
 export function userFacingApiError(error: unknown): string {

@@ -9,9 +9,16 @@ from dataclasses import dataclass
 from planmytravel.ai.research.web.types import WebSearchResponse
 
 
-def cache_key(*, provider: str, query: str, max_results: int, search_depth: str) -> str:
+def cache_key(
+    *,
+    provider: str,
+    query: str,
+    max_results: int,
+    search_depth: str,
+    cache_scope: str = "admin",
+) -> str:
     normalized = " ".join(query.lower().split())
-    return f"{provider}|{search_depth}|{max_results}|{normalized}"
+    return f"{cache_scope}|{provider}|{search_depth}|{max_results}|{normalized}"
 
 
 @dataclass

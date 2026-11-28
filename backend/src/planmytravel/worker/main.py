@@ -8,57 +8,69 @@ from contextlib import suppress
 from planmytravel.ai.graph.checkpointer import prune_checkpoints
 from planmytravel.ai.llm.factory import build_llm_router
 from planmytravel.ai.research.web.cache import SearchCache
-from planmytravel.ai.research.web.cached import CachedWebResearchProvider
-from planmytravel.ai.research.web.factory import build_web_research_provider
 from planmytravel.core.config import get_settings
 from planmytravel.core.logging import configure_logging
 from planmytravel.db.session import create_engine, create_session_factory
 from planmytravel.services.itinerary_execution import ItineraryExecutor
 from planmytravel.services.research_execution import ResearchExecutor
-from planmytravel.services.usage import UsageRecorder
 from planmytravel.worker.runner import ItineraryWorker, ResearchWorker
 
 
 async def run_worker(*, check_only: bool = False, run_once: bool = False) -> None:
     settings = get_settings()
     configure_logging(settings)
-    settings.validate_runtime(require_ai=True, require_research=True)
+    settings.validate_runtime(require_ai=False, require_research=False)
 
     engine = create_engine(settings)
     session_factory = create_session_factory(engine)
-    web = CachedWebResearchProvider(
-        build_web_research_provider(settings),
-        SearchCache(
-            ttl_seconds=settings.tavily_cache_ttl_seconds,
-            max_entries=settings.tavily_cache_max_entries,
-        ),
+    search_cache = SearchCache(
+        ttl_seconds=settings.tavily_cache_ttl_seconds,
+        max_entries=settings.tavily_cache_max_entries,
     )
-    router = build_llm_router(settings)
-    executor = ResearchExecutor(
-        settings=settings,
-        session_factory=session_factory,
-        web=web,
-        llm=router,
-        usage=UsageRecorder(session_factory),
-    )
+    executor: ResearchExecutor | None = None
 
     try:
         if check_only:
-            issues = [*web.validate_configuration()]
-            issues.extend(router.validate_configuration())
-            if issues:
-                for issue in issues:
-                    print(f"configuration error: {issue}")
+            has_admin_ai = bool(
+                settings.groq_api_key.get_secret_value().strip()
+                or (
+                    settings.fallback_llm_configured
+                    and settings.fallback_llm_is_complete()
+                    and settings.fallback_llm_api_key.get_secret_value().strip()
+                )
+            )
+            has_admin_web = bool(settings.tavily_api_key.get_secret_value().strip())
+            has_byok_encryption = bool(settings.provider_encryption_key.get_secret_value().strip())
+            if not (has_admin_ai and has_admin_web) and not has_byok_encryption:
+                print(
+                    "configuration error: neither complete admin keys nor "
+                    "PROVIDER_ENCRYPTION_KEY for BYOK are configured."
+                )
                 raise SystemExit(1)
-            print("Research configuration OK")
-            print(f"LLM providers: {router.provider_summary()}")
-            print(f"Web research provider: {web.name}")
+
+            print("Research worker configuration OK")
+            if has_admin_ai:
+                router = build_llm_router(settings)
+                try:
+                    print(f"Admin LLM providers: {router.provider_summary()}")
+                finally:
+                    await router.aclose()
+            else:
+                print("Admin LLM providers: not configured (BYOK user keys required)")
+            print(
+                f"Admin Web search ({settings.research_search_provider}): "
+                f"{'configured' if has_admin_web else 'not configured (BYOK user keys required)'}"
+            )
+            print(
+                f"BYOK key encryption: {'configured' if has_byok_encryption else 'not configured'}"
+            )
             return
 
         worker = ResearchWorker(
             settings=settings,
             session_factory=session_factory,
-            executor=executor,
+            search_cache=search_cache,
+            use_dynamic_providers=True,
         )
         itinerary_executor = ItineraryExecutor(session_factory=session_factory)
         itinerary_worker = ItineraryWorker(
@@ -92,7 +104,8 @@ async def run_worker(*, check_only: bool = False, run_once: bool = False) -> Non
                 ),
             )
     finally:
-        await executor.aclose()
+        if executor is not None:
+            await executor.aclose()
         await engine.dispose()
 
 

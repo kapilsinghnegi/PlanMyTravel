@@ -40,6 +40,7 @@ class LLMRouter:
         self.fallback = fallback
         self.model = primary.model
         self._cooldown_until: dict[str, float] = {}
+        self.last_failure: LLMProviderFailure | None = None
 
     @property
     def providers(self) -> list[LLMProvider]:
@@ -68,6 +69,7 @@ class LLMRouter:
         operation: str = "synthesis",
     ) -> LLMCompletion:
         failures: list[LLMProviderFailure] = []
+        self.last_failure = None
 
         for provider in self.providers:
             if self._is_cooling(provider):
@@ -111,9 +113,12 @@ class LLMRouter:
                     category=LLMErrorCategory.CONFIGURATION,
                 )
             last = self._best_failure([])
+            self.last_failure = last
             raise last
 
-        raise self._best_failure(failures)
+        best = self._best_failure(failures)
+        self.last_failure = best
+        raise best
 
     async def stream_text(
         self,
@@ -124,6 +129,7 @@ class LLMRouter:
         temperature: float | None = None,
     ) -> AsyncIterator[str]:
         failures: list[LLMProviderFailure] = []
+        self.last_failure = None
 
         for provider in self.providers:
             if self._is_cooling(provider):
@@ -184,9 +190,13 @@ class LLMRouter:
                     model="none",
                     category=LLMErrorCategory.CONFIGURATION,
                 )
-            raise self._best_failure([])
+            best = self._best_failure([])
+            self.last_failure = best
+            raise best
 
-        raise self._best_failure(failures)
+        best = self._best_failure(failures)
+        self.last_failure = best
+        raise best
 
     @staticmethod
     def _best_failure(failures: list[LLMProviderFailure]) -> LLMProviderFailure:

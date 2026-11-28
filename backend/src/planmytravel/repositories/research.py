@@ -34,6 +34,7 @@ class ResearchJobRepository:
         *,
         trip_id: uuid.UUID,
         max_attempts: int,
+        owner_user_id: uuid.UUID | None = None,
         run_type: ResearchRunType | str = ResearchRunType.FULL,
         target_category: str | None = None,
         idempotency_key: str | None = None,
@@ -44,6 +45,7 @@ class ResearchJobRepository:
         run_type_value = run_type.value if isinstance(run_type, ResearchRunType) else str(run_type)
         job = ResearchJob(
             trip_id=trip_id,
+            owner_user_id=owner_user_id,
             status=ResearchJobStatus.PENDING,
             run_type=run_type_value,
             target_category=target_category,

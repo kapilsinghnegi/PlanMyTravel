@@ -16,12 +16,16 @@ from planmytravel.core.exceptions import ConfigurationError
 
 SUPPORTED_WEB_PROVIDERS: tuple[str, ...] = ("tavily",)
 
-_PROVIDERS: dict[str, Callable[[Settings], WebResearchProvider]] = {
+_PROVIDERS: dict[str, Callable[..., WebResearchProvider]] = {
     "tavily": TavilyProvider,
 }
 
 
-def build_web_research_provider(settings: Settings) -> WebResearchProvider:
+def build_web_research_provider(
+    settings: Settings,
+    *,
+    api_key: str | None = None,
+) -> WebResearchProvider:
     name = settings.research_search_provider.strip().lower() or "tavily"
     builder = _PROVIDERS.get(name)
     if builder is None:
@@ -29,6 +33,8 @@ def build_web_research_provider(settings: Settings) -> WebResearchProvider:
         raise ConfigurationError(
             f"Unsupported research search provider '{name}'. Supported providers: {supported}."
         )
+    if name == "tavily" and api_key is not None:
+        return TavilyProvider(settings, api_key=api_key)
     return builder(settings)
 
 

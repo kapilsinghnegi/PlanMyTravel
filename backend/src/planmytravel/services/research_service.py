@@ -166,6 +166,7 @@ class ResearchService:
         if job is None:
             job = await self.jobs.create(
                 trip_id=trip_id,
+                owner_user_id=trip.owner_user_id,
                 max_attempts=self.settings.research_max_attempts,
                 run_type=ModelRunType.FULL,
                 idempotency_key=idempotency_key,
@@ -234,6 +235,7 @@ class ResearchService:
 
         job = await self.jobs.create(
             trip_id=trip_id,
+            owner_user_id=trip.owner_user_id,
             max_attempts=self.settings.research_max_attempts,
             run_type=ModelRunType.CATEGORY_RETRY,
             target_category=normalized_category,

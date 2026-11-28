@@ -25,11 +25,18 @@ class LLMCredentials:
 
     groq_api_key: str | None = None
     fallback_api_key: str | None = None
+    allow_admin_fallback: bool = True
 
 
 def resolve_credentials(
     settings: Settings, credentials: LLMCredentials | None = None
 ) -> LLMCredentials:
+    if credentials is not None and not credentials.allow_admin_fallback:
+        return LLMCredentials(
+            groq_api_key=credentials.groq_api_key,
+            fallback_api_key=None,
+            allow_admin_fallback=False,
+        )
     return LLMCredentials(
         groq_api_key=(
             credentials.groq_api_key
@@ -41,13 +48,15 @@ def resolve_credentials(
             if credentials and credentials.fallback_api_key
             else settings.fallback_llm_api_key.get_secret_value()
         ),
+        allow_admin_fallback=True,
     )
 
 
 def build_llm_router(settings: Settings, credentials: LLMCredentials | None = None) -> LLMRouter:
     resolved = resolve_credentials(settings, credentials)
     fallback_ready = bool(
-        settings.fallback_llm_configured
+        resolved.allow_admin_fallback
+        and settings.fallback_llm_configured
         and settings.fallback_llm_is_complete()
         and resolved.fallback_api_key
     )
@@ -55,7 +64,7 @@ def build_llm_router(settings: Settings, credentials: LLMCredentials | None = No
     if not resolved.groq_api_key and not fallback_ready:
         raise AIProviderNotConfiguredError()
 
-    if unresolved_fallback(settings, resolved):
+    if resolved.allow_admin_fallback and unresolved_fallback(settings, resolved):
         raise ConfigurationError("The fallback AI provider configuration is incomplete")
 
     primary: LLMProvider

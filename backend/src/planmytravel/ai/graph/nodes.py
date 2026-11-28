@@ -707,18 +707,26 @@ async def execute_itinerary_node(
             "operation_result": {"proposal_created": False},
         }
     except (LLMProviderError, AIResponseValidationError) as exc:
+        default_code = (
+            exc.code
+            if isinstance(exc, LLMProviderError) and exc.code.startswith("user_")
+            else "ai_provider_unavailable"
+        )
+        default_msg = (
+            exc.message
+            if isinstance(exc, LLMProviderError) and exc.code.startswith("user_")
+            else "The AI assistant had trouble preparing that itinerary edit. Please try again."
+        )
         return {
             "action_kind": "error",
             "ai_notice": {
-                "code": getattr(exc, "public_code", "ai_provider_unavailable"),
-                "message": getattr(
-                    exc,
-                    "public_message",
-                    "The AI assistant had trouble preparing that itinerary edit. Please try again.",
-                ),
+                "code": getattr(exc, "public_code", default_code),
+                "message": getattr(exc, "public_message", default_msg),
             },
             "error": (
-                "I couldn't prepare a valid schedule change for that request — "
+                default_msg
+                if default_code.startswith("user_")
+                else "I couldn't prepare a valid schedule change for that request — "
                 "try specifying which day or activity you'd like adjusted."
             ),
             "operation_result": {"proposal_created": False},

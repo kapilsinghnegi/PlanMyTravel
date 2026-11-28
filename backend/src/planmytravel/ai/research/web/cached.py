@@ -8,9 +8,16 @@ from planmytravel.ai.research.web.types import WebSearchResponse
 class CachedWebResearchProvider:
     """Transparent cache around any web-research provider."""
 
-    def __init__(self, provider: WebResearchProvider, cache: SearchCache) -> None:
+    def __init__(
+        self,
+        provider: WebResearchProvider,
+        cache: SearchCache,
+        *,
+        cache_scope: str = "admin",
+    ) -> None:
         self.provider = provider
         self.cache = cache
+        self.cache_scope = cache_scope
         self.hits = 0
         self.misses = 0
 
@@ -30,6 +37,7 @@ class CachedWebResearchProvider:
             query=query,
             max_results=max_results or 0,
             search_depth=search_depth or "",
+            cache_scope=self.cache_scope,
         )
         cached = self.cache.get(key)
         if cached is not None:

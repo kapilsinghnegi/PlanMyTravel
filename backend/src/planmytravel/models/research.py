@@ -70,6 +70,12 @@ class ResearchJob(TimestampMixin, Base):
         nullable=False,
         index=True,
     )
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     status: Mapped[ResearchJobStatus] = mapped_column(
         SAEnum(
             ResearchJobStatus,

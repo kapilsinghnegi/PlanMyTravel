@@ -13,11 +13,19 @@ from datetime import UTC, datetime
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from planmytravel.ai.llm.errors import LLMProviderFailure
+from planmytravel.ai.llm.errors import LLMErrorCategory, LLMProviderFailure
 from planmytravel.ai.research.engine import build_incomplete_research
 from planmytravel.ai.research.sources import sources_from_evidence
-from planmytravel.ai.research.web.types import WebResearchFailure
+from planmytravel.ai.research.web.cache import SearchCache
+from planmytravel.ai.research.web.types import WebErrorCategory, WebResearchFailure
 from planmytravel.core.config import Settings
+from planmytravel.core.encryption import CredentialEncryptionError
+from planmytravel.core.exceptions import (
+    AIProviderNotConfiguredError,
+    ConfigurationError,
+    ForbiddenError,
+    ResearchUnavailableError,
+)
 from planmytravel.models.itinerary import ItineraryGenerationJob
 from planmytravel.models.message import MessageRole
 from planmytravel.models.research import ResearchJob, ResearchJobStatus
@@ -33,7 +41,9 @@ from planmytravel.repositories.research import (
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import ResearchContent, SynthesisStatus
 from planmytravel.services.itinerary_execution import ItineraryExecutor
+from planmytravel.services.provider_resolver import ProviderCredentialResolver
 from planmytravel.services.research_execution import ResearchExecutor
+from planmytravel.services.usage import UsageRecorder
 
 logger = logging.getLogger(__name__)
 
@@ -66,11 +76,60 @@ def _user_safe_error(error: BaseException) -> str:
     """Return a clean user-facing failure message without exposing internal tools or keys."""
     if isinstance(error, TimeoutError):
         return "Research timed out before finishing. Please try again."
+    if isinstance(error, ForbiddenError):
+        return "Research could not be started because job ownership verification failed."
+    if isinstance(error, CredentialEncryptionError):
+        return (
+            "Your saved provider API key could not be unlocked. "
+            "Please update or remove it in AI Provider Settings."
+        )
+    if isinstance(error, AIProviderNotConfiguredError):
+        return (
+            "AI research requires a Groq API key. "
+            "Configure your Groq key in AI Provider Settings to run research."
+        )
+    if isinstance(error, ResearchUnavailableError):
+        return (
+            "Destination search requires a Tavily API key. "
+            "Configure your Tavily key in AI Provider Settings or try again."
+        )
     if isinstance(error, LLMProviderFailure):
+        if getattr(error, "_byok_user_managed", False):
+            if error.category is LLMErrorCategory.AUTH:
+                return (
+                    "Your configured Groq API key was rejected. "
+                    "Please update or remove it in AI Provider Settings."
+                )
+            if error.daily_quota:
+                return (
+                    "Your configured Groq API key exceeded its daily quota. "
+                    "Update it in AI Provider Settings or wait for the quota reset."
+                )
+            if error.is_rate_limit:
+                return (
+                    "Your configured Groq API key is temporarily rate-limited. "
+                    "Please retry shortly."
+                )
         if error.is_rate_limit:
             return "Research service is temporarily busy. Please retry in a moment."
         return "Unable to synthesize research details right now. Please try again."
     if isinstance(error, WebResearchFailure):
+        if getattr(error, "_byok_user_managed", False):
+            if error.category is WebErrorCategory.AUTH:
+                return (
+                    "Your configured Tavily API key was rejected. "
+                    "Please update or remove it in AI Provider Settings."
+                )
+            if error.category is WebErrorCategory.QUOTA:
+                return (
+                    "Your configured Tavily API key exceeded its quota or credit limit. "
+                    "Update it in AI Provider Settings or wait for renewal."
+                )
+            if error.category is WebErrorCategory.RATE_LIMIT:
+                return (
+                    "Your configured Tavily API key is temporarily rate-limited. "
+                    "Please retry shortly."
+                )
         if error.is_rate_limit:
             return "Search capacity is temporarily busy. Please try again shortly."
         return "Unable to retrieve destination sources right now. Please try again."
@@ -89,12 +148,16 @@ class ResearchWorker:
         *,
         settings: Settings,
         session_factory: async_sessionmaker[AsyncSession],
-        executor: ResearchExecutor,
+        executor: ResearchExecutor | None = None,
+        search_cache: SearchCache | None = None,
+        use_dynamic_providers: bool = False,
         worker_id: str | None = None,
     ) -> None:
         self.settings = settings
         self.session_factory = session_factory
         self.executor = executor
+        self.search_cache = search_cache
+        self.use_dynamic_providers = use_dynamic_providers
         self.worker_id = worker_id or self._default_worker_id()
         self._stop = asyncio.Event()
 
@@ -224,13 +287,66 @@ class ResearchWorker:
                 await asyncio.gather(work, return_exceptions=True)
 
     async def _execute(self, job: ResearchJob) -> ResearchContent:
-        requirements, active_content = await self._load_execution_context(job.id)
+        requirements, active_content, trip_owner_user_id, job_owner_user_id = (
+            await self._load_execution_context(job.id)
+        )
+        if not self.use_dynamic_providers and self.executor is not None:
+            try:
+                if getattr(job, "run_type", "full") == "category_retry" and getattr(
+                    job, "target_category", None
+                ):
+                    return await asyncio.wait_for(
+                        self.executor.run(
+                            job.id,
+                            requirements,
+                            run_type=job.run_type,
+                            target_category=job.target_category,
+                            active_content=active_content,
+                        ),
+                        timeout=self.settings.research_job_timeout_seconds,
+                    )
+                return await asyncio.wait_for(
+                    self.executor.run(job.id, requirements),
+                    timeout=self.settings.research_job_timeout_seconds,
+                )
+            except TimeoutError as exc:
+                raise ResearchJobTimeoutError("Research timed out") from exc
+
+        async with self.session_factory() as session:
+            resolver = ProviderCredentialResolver(session, self.settings)
+            resolved_groq = await resolver.resolve_for_trip_owner(
+                "groq",
+                trip_owner_user_id=trip_owner_user_id,
+                job_owner_user_id=job_owner_user_id,
+            )
+            resolved_tavily = await resolver.resolve_for_trip_owner(
+                "tavily",
+                trip_owner_user_id=trip_owner_user_id,
+                job_owner_user_id=job_owner_user_id,
+            )
+
+        web = resolver.build_web_provider(resolved_tavily, cache=self.search_cache)
+        try:
+            llm = resolver.build_llm_router(resolved_groq)
+        except Exception:
+            await web.aclose()
+            raise
+
+        executor = ResearchExecutor(
+            settings=self.settings,
+            session_factory=self.session_factory,
+            web=web,
+            llm=llm,
+            usage=UsageRecorder(self.session_factory),
+            groq_credential_source=resolved_groq.credential_source,
+            tavily_credential_source=resolved_tavily.credential_source,
+        )
         try:
             if getattr(job, "run_type", "full") == "category_retry" and getattr(
                 job, "target_category", None
             ):
                 return await asyncio.wait_for(
-                    self.executor.run(
+                    executor.run(
                         job.id,
                         requirements,
                         run_type=job.run_type,
@@ -240,19 +356,47 @@ class ResearchWorker:
                     timeout=self.settings.research_job_timeout_seconds,
                 )
             return await asyncio.wait_for(
-                self.executor.run(job.id, requirements),
+                executor.run(job.id, requirements),
                 timeout=self.settings.research_job_timeout_seconds,
             )
         except TimeoutError as exc:
             raise ResearchJobTimeoutError("Research timed out") from exc
+        except LLMProviderFailure as exc:
+            if resolved_groq.credential_source == "user" and trip_owner_user_id is not None:
+                exc._byok_user_managed = True  # type: ignore[attr-defined]
+                async with self.session_factory() as session:
+                    await ProviderCredentialResolver(
+                        session, self.settings
+                    ).mark_user_credential_failure(
+                        user_id=trip_owner_user_id,
+                        provider="groq",
+                        error=exc,
+                    )
+                    await session.commit()
+            raise
+        except WebResearchFailure as exc:
+            if resolved_tavily.credential_source == "user" and trip_owner_user_id is not None:
+                exc._byok_user_managed = True  # type: ignore[attr-defined]
+                async with self.session_factory() as session:
+                    await ProviderCredentialResolver(
+                        session, self.settings
+                    ).mark_user_credential_failure(
+                        user_id=trip_owner_user_id,
+                        provider="tavily",
+                        error=exc,
+                    )
+                    await session.commit()
+            raise
+        finally:
+            await executor.aclose()
 
     async def _load_requirements(self, job_id: uuid.UUID) -> TripRequirements:
-        requirements, _ = await self._load_execution_context(job_id)
+        requirements, _, _, _ = await self._load_execution_context(job_id)
         return requirements
 
     async def _load_execution_context(
         self, job_id: uuid.UUID
-    ) -> tuple[TripRequirements, ResearchContent | None]:
+    ) -> tuple[TripRequirements, ResearchContent | None, uuid.UUID | None, uuid.UUID | None]:
         async with self.session_factory() as session:
             job = await session.get(ResearchJob, job_id)
             if job is None:
@@ -269,7 +413,12 @@ class ResearchWorker:
                 payload.setdefault("schema_version", active_record.schema_version)
                 with suppress(ValidationError):
                     active_content = ResearchContent.model_validate(payload)
-            return requirements, active_content
+            return (
+                requirements,
+                active_content,
+                trip.owner_user_id,
+                getattr(job, "owner_user_id", None),
+            )
 
     async def _renew_lease_loop(self, job_id: uuid.UUID) -> None:
         interval = max(self.settings.research_lease_seconds / 3, 1.0)
@@ -346,9 +495,23 @@ class ResearchWorker:
             assert job is not None
             status, delay, refund = self._retry_plan(job, error)
             if status is None or (not refund and job.attempts >= job.max_attempts):
+                # Do not mask user-BYOK failures or ownership/config blocks cleanly.
+                suppress_salvage = bool(
+                    getattr(error, "_byok_user_managed", False)
+                    or isinstance(
+                        error,
+                        (
+                            ForbiddenError,
+                            CredentialEncryptionError,
+                            AIProviderNotConfiguredError,
+                            ResearchUnavailableError,
+                            ConfigurationError,
+                        ),
+                    )
+                )
                 # If evidence was gathered but synthesis failed, complete with source-only research
                 evidence_repo = ResearchEvidenceRepository(session)
-                evidence = await evidence_repo.list_for_job(job_id)
+                evidence = [] if suppress_salvage else await evidence_repo.list_for_job(job_id)
                 if evidence:
                     try:
                         requirements = await self._load_requirements(job_id)
@@ -451,26 +614,44 @@ class ResearchWorker:
         """Decide whether to retry, rate-limit wait, or fail.
 
         Daily quotas and temporary throttles are refunded so a provider outage
-        cannot burn the job's attempt budget. Other failures use bounded
-        exponential backoff with jitter.
+        cannot burn the job's attempt budget. Permanent configuration, auth, or
+        ownership failures stop immediately without wasting retries.
         """
-        if isinstance(error, LLMProviderFailure) and error.is_rate_limit:
-            if error.daily_quota:
-                wait = error.retry_after or self.settings.research_daily_quota_max_wait_seconds
-                wait = min(wait, self.settings.research_daily_quota_max_wait_seconds)
-            else:
-                wait = error.retry_after or self._backoff(job)
-                wait = min(wait, self.settings.research_rate_limit_max_wait_seconds)
-            return ResearchJobStatus.RATE_LIMITED, max(wait, 1.0), True
+        if isinstance(
+            error,
+            (
+                ForbiddenError,
+                CredentialEncryptionError,
+                ConfigurationError,
+                AIProviderNotConfiguredError,
+                ResearchUnavailableError,
+            ),
+        ):
+            return None, 0.0, False
 
-        if isinstance(error, WebResearchFailure) and error.is_rate_limit:
-            if error.is_quota:
-                wait = error.retry_after or self.settings.research_daily_quota_max_wait_seconds
-                wait = min(wait, self.settings.research_daily_quota_max_wait_seconds)
-            else:
-                wait = error.retry_after or self._backoff(job)
-                wait = min(wait, self.settings.research_rate_limit_max_wait_seconds)
-            return ResearchJobStatus.RATE_LIMITED, max(wait, 1.0), True
+        if isinstance(error, LLMProviderFailure):
+            if error.category in {LLMErrorCategory.AUTH, LLMErrorCategory.CONFIGURATION}:
+                return None, 0.0, False
+            if error.is_rate_limit:
+                if error.daily_quota:
+                    wait = error.retry_after or self.settings.research_daily_quota_max_wait_seconds
+                    wait = min(wait, self.settings.research_daily_quota_max_wait_seconds)
+                else:
+                    wait = error.retry_after or self._backoff(job)
+                    wait = min(wait, self.settings.research_rate_limit_max_wait_seconds)
+                return ResearchJobStatus.RATE_LIMITED, max(wait, 1.0), True
+
+        if isinstance(error, WebResearchFailure):
+            if error.category is WebErrorCategory.AUTH:
+                return None, 0.0, False
+            if error.is_rate_limit:
+                if error.is_quota:
+                    wait = error.retry_after or self.settings.research_daily_quota_max_wait_seconds
+                    wait = min(wait, self.settings.research_daily_quota_max_wait_seconds)
+                else:
+                    wait = error.retry_after or self._backoff(job)
+                    wait = min(wait, self.settings.research_rate_limit_max_wait_seconds)
+                return ResearchJobStatus.RATE_LIMITED, max(wait, 1.0), True
 
         return ResearchJobStatus.RETRY_SCHEDULED, self._backoff(job), False
 

@@ -13,9 +13,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from planmytravel.ai.agents.itinerary_editor import ItineraryEditorAgent
 from planmytravel.ai.agents.trip_assistant import TripAssistantAgent
 from planmytravel.ai.graph import GraphRuntimeContext, run_conversational_turn
+from planmytravel.ai.llm.errors import LLMErrorCategory, LLMProviderFailure
+from planmytravel.ai.llm.router import LLMRouter
 from planmytravel.core.auth import RequestIdentity, coerce_identity
 from planmytravel.core.config import Settings
-from planmytravel.core.exceptions import SAFE_STREAM_ERROR_MESSAGE, AppError, NotFoundError
+from planmytravel.core.encryption import CredentialEncryptionError
+from planmytravel.core.exceptions import (
+    SAFE_STREAM_ERROR_MESSAGE,
+    AIProviderNotConfiguredError,
+    AppError,
+    ConfigurationError,
+    NotFoundError,
+)
 from planmytravel.models.message import Message, MessageRole
 from planmytravel.models.trip import Trip, TripLifecycleStatus, TripStatus
 from planmytravel.repositories.conversations import ConversationRepository
@@ -40,6 +49,7 @@ from planmytravel.schemas.trip import (
 )
 from planmytravel.services import requirements as req_service
 from planmytravel.services.access import ensure_guest_session_active, guest_session_expires_at
+from planmytravel.services.provider_resolver import ProviderCredentialResolver
 
 logger = logging.getLogger(__name__)
 
@@ -521,23 +531,85 @@ class TripService:
     ) -> tuple[str, NextQuestion | None]:
         active_research = await self.research_results.get_active_for_trip(trip.id)
         active_itinerary = await self.itineraries.get_active_for_trip(trip.id)
+
+        turn_agent = self.agent
+        turn_editor = self.editor_agent
+        turn_router: LLMRouter | None = None
+        preset_notice: AINotice | None = None
+        groq_source: str = "admin"
+        owner_user_id = (
+            trip.owner_user_id
+            if (identity.is_authenticated and trip.owner_user_id == identity.user_id)
+            else None
+        )
+        resolver = ProviderCredentialResolver(self.session, self.settings)
+
+        agent_provider = getattr(self.agent, "provider", None)
+        if isinstance(self.agent, TripAssistantAgent) and (
+            agent_provider is None or isinstance(agent_provider, LLMRouter)
+        ):
+            try:
+                resolved = await resolver.resolve_provider("groq", user_id=owner_user_id)
+                groq_source = resolved.credential_source
+                turn_router = resolver.build_llm_router(resolved)
+                turn_agent = TripAssistantAgent(turn_router)
+                if self.editor_agent is None or isinstance(self.editor_agent, ItineraryEditorAgent):
+                    turn_editor = ItineraryEditorAgent(turn_router)
+            except CredentialEncryptionError:
+                groq_source = "user"
+                turn_agent = TripAssistantAgent(None)
+                if self.editor_agent is None or isinstance(self.editor_agent, ItineraryEditorAgent):
+                    turn_editor = ItineraryEditorAgent(None)
+                preset_notice = AINotice(
+                    code="user_groq_invalid",
+                    message=(
+                        "Your saved Groq API key could not be unlocked. "
+                        "Please update or remove it in AI Provider Settings."
+                    ),
+                )
+            except (AIProviderNotConfiguredError, ConfigurationError):
+                turn_agent = TripAssistantAgent(None)
+                if self.editor_agent is None or isinstance(self.editor_agent, ItineraryEditorAgent):
+                    turn_editor = ItineraryEditorAgent(None)
+
         runtime = GraphRuntimeContext(
             session=self.session,
             trip=trip,
             identity=identity,
-            agent=self.agent,
-            editor_agent=self.editor_agent,
+            agent=turn_agent,
+            editor_agent=turn_editor,
             settings=self.settings,
             previous_assistant=previous_assistant,
             active_research=active_research,
             active_itinerary=active_itinerary,
         )
-        result = await run_conversational_turn(
-            runtime=runtime,
-            history=history,
-            user_text=user_text,
-        )
-        self.ai_notice = result.ai_notice
+        try:
+            result = await run_conversational_turn(
+                runtime=runtime,
+                history=history,
+                user_text=user_text,
+            )
+        finally:
+            if turn_router is not None:
+                await turn_router.aclose()
+
+        notice = preset_notice or result.ai_notice
+        if (
+            groq_source == "user"
+            and owner_user_id is not None
+            and turn_router is not None
+            and turn_router.last_failure is not None
+        ):
+            failure = turn_router.last_failure
+            await resolver.mark_user_credential_failure(
+                user_id=owner_user_id,
+                provider="groq",
+                error=failure,
+            )
+            if notice is not None:
+                notice = _user_groq_failure_notice(failure)
+
+        self.ai_notice = notice
         self._active_proposal = result.active_proposal
         self._suggested_replies = result.suggested_replies
         return result.assistant_text, result.next_question
@@ -628,3 +700,37 @@ class TripService:
 
     def _ensure_not_expired(self, trip: Trip) -> None:
         ensure_guest_session_active(trip, self.settings)
+
+
+def _user_groq_failure_notice(failure: LLMProviderFailure) -> AINotice:
+    if failure.category is LLMErrorCategory.AUTH:
+        return AINotice(
+            code="user_groq_auth_failed",
+            message=(
+                "Your configured Groq API key was rejected. "
+                "Please update or remove it in AI Provider Settings."
+            ),
+        )
+    if failure.daily_quota:
+        return AINotice(
+            code="user_groq_quota_exceeded",
+            message=(
+                "Your configured Groq API key exceeded its daily quota. "
+                "Update it in AI Provider Settings or wait for the quota reset."
+            ),
+        )
+    if failure.is_rate_limit:
+        return AINotice(
+            code="user_groq_rate_limited",
+            message=(
+                "Your configured Groq API key is temporarily rate-limited. "
+                "Please try again shortly."
+            ),
+        )
+    return AINotice(
+        code="ai_provider_unavailable",
+        message=(
+            "The AI assistant is temporarily unavailable using your Groq key. "
+            "Please try again shortly."
+        ),
+    )

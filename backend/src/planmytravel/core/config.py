@@ -87,6 +87,9 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:3000"
 
     secret_key: SecretStr = SecretStr("")
+    provider_encryption_key: SecretStr = SecretStr("")
+    provider_encryption_key_version: int = Field(default=1, ge=1)
+    provider_encryption_fallback_keys: SecretStr = SecretStr("")
     guest_session_expire_days: int = Field(default=30, ge=1, le=365)
     guest_cookie_name: str = "pmt_guest"
     guest_csrf_cookie_name: str = "pmt_csrf"
@@ -113,6 +116,8 @@ class Settings(BaseSettings):
     rate_limit_export_window_seconds: int = Field(default=60, ge=1)
     rate_limit_shared_trip_limit: int = Field(default=30, ge=1)
     rate_limit_shared_trip_window_seconds: int = Field(default=60, ge=1)
+    rate_limit_provider_settings_limit: int = Field(default=15, ge=1)
+    rate_limit_provider_settings_window_seconds: int = Field(default=60, ge=1)
     share_links_max_per_trip: int = Field(default=25, ge=1, le=200)
 
     # LangGraph checkpoint retention
@@ -238,6 +243,8 @@ class Settings(BaseSettings):
                 missing.append("JWT_AUDIENCE")
             if len(self.secret_key.get_secret_value().strip()) < 16:
                 missing.append("SECRET_KEY (min 16 chars in production)")
+            if not self.provider_encryption_key.get_secret_value().strip():
+                missing.append("PROVIDER_ENCRYPTION_KEY (32-byte key required in production)")
             origins = self.cors_origin_list
             if not origins or "*" in origins:
                 missing.append(
@@ -276,6 +283,16 @@ class Settings(BaseSettings):
                     "FALLBACK_LLM_PROVIDER, FALLBACK_LLM_MODEL, FALLBACK_LLM_API_KEY"
                     " and FALLBACK_LLM_BASE_URL"
                 )
+        if (
+            self.provider_encryption_key.get_secret_value().strip()
+            or self.provider_encryption_fallback_keys.get_secret_value().strip()
+        ):
+            from planmytravel.core.encryption import load_encryption_keyring
+
+            try:
+                load_encryption_keyring(self)
+            except Exception as exc:
+                missing.append(f"PROVIDER_ENCRYPTION_KEY ({exc})")
         if missing:
             joined = ", ".join(missing)
             raise RuntimeError(f"Missing required environment variables: {joined}")
