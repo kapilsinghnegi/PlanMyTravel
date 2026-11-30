@@ -4,6 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from planmytravel.planning.geo.hierarchy import DestinationScopeMode
+
 
 class TravelDatePrecision(enum.StrEnum):
     EXACT = "exact"
@@ -57,6 +59,8 @@ class TripRequirements(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     destination: str | None = Field(default=None, max_length=160)
+    confirmed_destinations: list[str] | None = None
+    destination_scope_mode: DestinationScopeMode | None = None
     duration_days: int | None = Field(default=None, ge=1, le=365)
     duration_nights: int | None = Field(default=None, ge=1, le=365)
     travel_dates: TravelDates | None = None
@@ -82,7 +86,7 @@ class TripRequirements(BaseModel):
         cleaned = " ".join(value.split())
         return cleaned or None
 
-    @field_validator("interests", "special_requirements")
+    @field_validator("interests", "special_requirements", "confirmed_destinations")
     @classmethod
     def _clean_lists(cls, value: list[str] | None) -> list[str] | None:
         if value is None:
@@ -140,6 +144,8 @@ class RequirementsPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     destination: str | None = None
+    confirmed_destinations: list[str] | str | None = None
+    destination_scope_mode: DestinationScopeMode | None = None
     duration_days: int | str | None = None
     duration_nights: int | str | None = None
     travel_dates: TravelDates | str | None = None

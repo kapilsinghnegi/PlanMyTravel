@@ -13,7 +13,8 @@ describe('workspace navigation', () => {
     expect(workspaceHref('attractions')).toBe('/trips/new?view=attractions');
     expect(workspaceHref('itinerary')).toBe('/trips/new?view=itinerary');
     expect(workspaceHref('budget')).toBe('/trips/new?view=budget');
-    expect(WORKSPACE_VIEWS).toHaveLength(5);
+    expect(workspaceHref('bookings')).toBe('/trips/new?view=bookings');
+    expect(WORKSPACE_VIEWS).toHaveLength(6);
   });
 
   it('restores the requested section from the URL', () => {

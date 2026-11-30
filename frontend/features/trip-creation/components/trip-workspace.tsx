@@ -18,6 +18,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { TripSidebar } from '@/features/trip-creation/components/trip-sidebar';
 import { TripShareDialog } from '@/features/trip-creation/components/trip-share-dialog';
 import { AssistantChat } from '@/features/trip-creation/components/assistant-chat';
+import { BookingView } from '@/features/trip-creation/components/booking-view';
 import { TripContextPanel } from '@/features/trip-creation/components/trip-context-panel';
 import {
   AttractionsView,
@@ -1587,6 +1588,15 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
               profile={profile}
               loading={isLoading}
               onRetryResearch={handleRetryResearch}
+              onGoToChat={() => selectView('overview')}
+            />
+          ) : activeView === 'bookings' ? (
+            <BookingView
+              key={`bookings-${tripId}`}
+              tripId={tripId}
+              guestSessionId={guestSessionId}
+              isAuthenticated={isAuthenticated}
+              loading={isLoading}
               onGoToChat={() => selectView('overview')}
             />
           ) : (

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 
 @dataclass(frozen=True)
@@ -25,6 +25,7 @@ class AttractionCandidate:
     cost_estimate: float | None = None
     currency: str = "USD"
     source_ids: list[str] = field(default_factory=list)
+    evidence_refs: list[dict[str, Any]] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     location_name: str | None = None
     geographic_zone: str | None = None
@@ -69,6 +70,7 @@ class ScheduledActivity:
     cost_amount: float | None = None
     currency: str | None = "USD"
     source_evidence_ids: list[str] = field(default_factory=list)
+    evidence_refs: list[dict[str, Any]] = field(default_factory=list)
     travel_from_prev_duration_minutes: int | None = None
     travel_from_prev_distance_km: float | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -95,6 +97,7 @@ class PlannedDay:
     image_license: str | None = None
     image_license_url: str | None = None
     image_alt_text: str | None = None
+    accommodation_anchor: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -116,8 +119,14 @@ class PlanningConstraints:
     rooms: int | None = None
     special_requirements: list[str] = field(default_factory=list)
     preferred_area: str | None = None
+    confirmed_destinations: list[str] = field(default_factory=list)
+    destination_scope_mode: Literal["auto", "multi_region", "country_wide"] = "auto"
     restaurants: list[dict[str, Any]] = field(default_factory=list)
     day_trips: list[dict[str, Any]] = field(default_factory=list)
+    selected_accommodation: dict[str, Any] | None = None
+    accommodations: list[dict[str, Any]] = field(default_factory=list)
+    food_budget_amount: float | None = None
+    fx_rates: Any = None
     research_data: dict[str, Any] | None = None
 
 

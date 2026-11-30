@@ -25,6 +25,9 @@ export interface ActivityFormPayload {
   start_time: string | null;
   end_time: string | null;
   location_name: string | null;
+  location_address: string | null;
+  latitude: number | null;
+  longitude: number | null;
   cost_amount: number | null;
   currency: string;
   description: string | null;
@@ -80,6 +83,16 @@ function ActivityEditorForm({
   const [locationName, setLocationName] = useState(
     isEdit ? (activity.locationName ?? '') : ''
   );
+  const [locationAddress, setLocationAddress] = useState(
+    isEdit ? (activity.locationAddress ?? '') : ''
+  );
+  const [latitudeText, setLatitudeText] = useState(
+    isEdit && activity.latitude != null ? String(activity.latitude) : ''
+  );
+  const [longitudeText, setLongitudeText] = useState(
+    isEdit && activity.longitude != null ? String(activity.longitude) : ''
+  );
+  const [coordError, setCoordError] = useState<string | null>(null);
   const [costAmount, setCostAmount] = useState(
     isEdit && activity.costAmount != null ? String(activity.costAmount) : ''
   );
@@ -97,6 +110,35 @@ function ActivityEditorForm({
   const handleSubmit = async () => {
     const trimmedTitle = title.trim();
     if (!trimmedTitle) return;
+    const rawLat = latitudeText.trim();
+    const rawLon = longitudeText.trim();
+    let parsedLat: number | null = null;
+    let parsedLon: number | null = null;
+    if (rawLat !== '' || rawLon !== '') {
+      if (rawLat === '' || rawLon === '') {
+        setCoordError('Enter both latitude and longitude, or leave both blank.');
+        return;
+      }
+      const latNum = Number(rawLat);
+      const lonNum = Number(rawLon);
+      if (
+        !Number.isFinite(latNum) ||
+        !Number.isFinite(lonNum) ||
+        latNum < -90 ||
+        latNum > 90 ||
+        lonNum < -180 ||
+        lonNum > 180 ||
+        (latNum === 0 && lonNum === 0)
+      ) {
+        setCoordError(
+          'Coordinates must be finite lat (-90..90) and lon (-180..180), not (0, 0).'
+        );
+        return;
+      }
+      parsedLat = latNum;
+      parsedLon = lonNum;
+    }
+    setCoordError(null);
     const parsedCost =
       costAmount.trim() === '' ? null : Number.parseFloat(costAmount.trim());
     await onSave({
@@ -105,6 +147,9 @@ function ActivityEditorForm({
       start_time: startTime.trim() || null,
       end_time: endTime.trim() || null,
       location_name: locationName.trim() || null,
+      location_address: locationAddress.trim() || null,
+      latitude: parsedLat,
+      longitude: parsedLon,
       cost_amount:
         parsedCost !== null && !Number.isNaN(parsedCost) ? parsedCost : null,
       currency,
@@ -231,6 +276,56 @@ function ActivityEditorForm({
             />
           </div>
         </div>
+
+        <div className="flex flex-col gap-1">
+          <label htmlFor="activity-address" className="text-xs font-medium">
+            Address (optional)
+          </label>
+          <Input
+            id="activity-address"
+            placeholder="Street address or landmark location"
+            value={locationAddress}
+            onChange={(e) => setLocationAddress(e.target.value)}
+          />
+        </div>
+
+        <div className="grid grid-cols-2 gap-3">
+          <div className="flex flex-col gap-1">
+            <label htmlFor="activity-lat" className="text-xs font-medium">
+              Latitude (optional)
+            </label>
+            <Input
+              id="activity-lat"
+              type="number"
+              step="any"
+              placeholder="e.g. 35.6762"
+              value={latitudeText}
+              onChange={(e) => {
+                setLatitudeText(e.target.value);
+                if (coordError) setCoordError(null);
+              }}
+            />
+          </div>
+          <div className="flex flex-col gap-1">
+            <label htmlFor="activity-lon" className="text-xs font-medium">
+              Longitude (optional)
+            </label>
+            <Input
+              id="activity-lon"
+              type="number"
+              step="any"
+              placeholder="e.g. 139.6503"
+              value={longitudeText}
+              onChange={(e) => {
+                setLongitudeText(e.target.value);
+                if (coordError) setCoordError(null);
+              }}
+            />
+          </div>
+        </div>
+        {coordError && (
+          <p className="text-destructive text-xs">{coordError}</p>
+        )}
 
         <div className="flex flex-col gap-1">
           <label htmlFor="activity-desc" className="text-xs font-medium">

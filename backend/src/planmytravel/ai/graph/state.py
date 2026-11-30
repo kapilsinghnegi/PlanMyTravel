@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from planmytravel.schemas.evidence import EvidenceRef, EvidenceSource
 from planmytravel.schemas.itinerary import ItineraryEditProposalResponse
 from planmytravel.schemas.requirements import RequirementUpdate
 from planmytravel.schemas.trip import AINotice, NextQuestion
@@ -91,6 +92,8 @@ class TripGraphState(TypedDict, total=False):
     next_question: dict[str, Any] | None
     suggested_replies: list[str]
     final_response: str
+    sources: list[dict[str, Any]]
+    evidence_refs: list[dict[str, Any]]
     ai_notice: dict[str, str] | None
     error: str | None
 
@@ -121,3 +124,5 @@ class GraphTurnResult:
     active_proposal: ItineraryEditProposalResponse | None = None
     suggested_replies: list[str] = field(default_factory=list)
     operation_result: dict[str, Any] = field(default_factory=dict)
+    sources: list[EvidenceSource] = field(default_factory=list)
+    evidence_refs: list[EvidenceRef] = field(default_factory=list)

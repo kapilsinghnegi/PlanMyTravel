@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
   AlertTriangle,
@@ -39,8 +39,14 @@ import {
   formatResearchDate,
   formatResearchMoney,
   isResearchActive,
+  mapEvidenceRefs,
   researchViewState,
 } from '@/features/trip-creation/services/research-mapping';
+import {
+  buildSourceContext,
+  EntityCitations,
+} from './inline-citation';
+import type { ApiEvidenceRef } from '@/features/trip-creation/types/api';
 import { mapItineraryResponse } from '@/features/trip-creation/services/itinerary-mapping';
 import { getActiveItinerary } from '@/features/trip-creation/services/trip-api';
 import type {
@@ -501,12 +507,18 @@ export function AttractionsView({
               selectionsById={selectionsById}
               onUpdateSelection={onUpdateAttractionSelection}
               updatingAttractionId={updatingAttractionId}
+              sources={research.result?.sources}
             />
             <ResearchLocalExperiences
               experiences={experiences}
               destination={destination}
+              sources={research.result?.sources}
             />
-            <ResearchDayTrips dayTrips={dayTrips} destination={destination} />
+            <ResearchDayTrips
+              dayTrips={dayTrips}
+              destination={destination}
+              sources={research.result?.sources}
+            />
           </CardContent>
         </Card>
       ) : (
@@ -573,6 +585,13 @@ export function BudgetView({
     null
   );
   const canAccessTrip = Boolean(tripId && (isAuthenticated || guestSessionId));
+  const budgetSourceContext = useMemo(
+    () =>
+      buildSourceContext(
+        activeItinerary?.sources ?? research.result?.sources ?? []
+      ),
+    [activeItinerary?.sources, research.result?.sources]
+  );
 
   useEffect(() => {
     if (!canAccessTrip || !tripId) return;
@@ -602,11 +621,14 @@ export function BudgetView({
     ?.budget_analysis as
     | {
         total_estimated_cost?: number;
+        verified_subtotal?: number | null;
+        estimated_subtotal?: number | null;
         per_person_estimate?: number | null;
         budget_limit?: number | null;
         currency?: string;
         completeness_status?: string;
         is_within_budget?: boolean | null;
+        budget_fit_status?: string | null;
         deviation_amount?: number;
         deviation_percentage?: number;
         remaining_budget?: number | null;
@@ -615,6 +637,9 @@ export function BudgetView({
         travellers?: number;
         assumptions?: string[];
         missing_categories?: string[];
+        unconverted_categories?: string[];
+        has_stale_fx?: boolean;
+        fx_disclaimer?: string | null;
         explanation?: string;
         suggestions?: string[];
         breakdown?: Array<{
@@ -622,6 +647,11 @@ export function BudgetView({
           amount: number;
           percentage: number;
           currency?: string;
+          original_amount?: number | null;
+          original_currency?: string | null;
+          converted_amount?: number | null;
+          fx_rate_date?: string | null;
+          conversion_status?: string | null;
           scope?: string;
           pricing_basis?: string | null;
           unit_amount?: number | null;
@@ -633,6 +663,8 @@ export function BudgetView({
           assumption_note?: string | null;
           is_missing?: boolean;
           note?: string | null;
+          source_ids?: string[];
+          evidence_refs?: ApiEvidenceRef[];
         }>;
       }
     | undefined;
@@ -655,6 +687,20 @@ export function BudgetView({
     itineraryBudgetMeta?.deviation_amount &&
     itineraryBudgetMeta.deviation_amount > 0
       ? formatResearchMoney(itineraryBudgetMeta.deviation_amount, metaCurrency)
+      : null;
+  const metaFitStatus = itineraryBudgetMeta?.budget_fit_status ?? null;
+  const metaVerified =
+    itineraryBudgetMeta?.verified_subtotal != null &&
+    itineraryBudgetMeta.verified_subtotal > 0
+      ? formatResearchMoney(itineraryBudgetMeta.verified_subtotal, metaCurrency)
+      : null;
+  const metaEstimated =
+    itineraryBudgetMeta?.estimated_subtotal != null &&
+    itineraryBudgetMeta.estimated_subtotal > 0
+      ? formatResearchMoney(
+          itineraryBudgetMeta.estimated_subtotal,
+          metaCurrency
+        )
       : null;
 
   return (
@@ -712,12 +758,34 @@ export function BudgetView({
                     {metaRemaining ? ` (${metaRemaining} buffer)` : ''}
                   </Badge>
                 )}
+                {itineraryBudgetMeta.is_within_budget !== true &&
+                  metaFitStatus === 'estimated_within_budget' && (
+                    <Badge variant="outline">
+                      Estimated within budget (partial/indicative)
+                    </Badge>
+                  )}
                 {itineraryBudgetMeta.is_within_budget === false && (
                   <Badge variant="destructive">
                     Exceeds target budget{metaOver ? ` by ${metaOver}` : ''}
                   </Badge>
                 )}
+                {metaFitStatus === 'conversion_unavailable' && (
+                  <Badge variant="outline">
+                    Currency conversion unavailable
+                  </Badge>
+                )}
+                {metaFitStatus === 'stale_fx' && (
+                  <Badge variant="outline">Stale FX rate</Badge>
+                )}
               </div>
+
+              {(metaVerified || metaEstimated) && (
+                <p className="text-muted-foreground text-xs">
+                  {metaVerified ? `Verified subtotal: ${metaVerified}` : ''}
+                  {metaVerified && metaEstimated ? ' · ' : ''}
+                  {metaEstimated ? `Estimated subtotal: ${metaEstimated}` : ''}
+                </p>
+              )}
 
               {metaTarget && (
                 <div className="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
@@ -731,6 +799,28 @@ export function BudgetView({
                       <span>Over target: +{metaOver}</span>
                     )}
                 </div>
+              )}
+
+              {itineraryBudgetMeta.unconverted_categories &&
+                itineraryBudgetMeta.unconverted_categories.length > 0 && (
+                  <Alert>
+                    <AlertTitle>Unconverted currency categories</AlertTitle>
+                    <AlertDescription className="text-xs">
+                      Exchange rates unavailable for:{' '}
+                      {itineraryBudgetMeta.unconverted_categories.join(', ')}.
+                      These are excluded from the {metaCurrency} total.
+                    </AlertDescription>
+                  </Alert>
+                )}
+
+              {itineraryBudgetMeta.has_stale_fx && (
+                <Alert>
+                  <AlertTitle>Stale exchange rate warning</AlertTitle>
+                  <AlertDescription className="text-xs">
+                    One or more FX rates used here are older than 5 days; verify
+                    live rates before booking.
+                  </AlertDescription>
+                </Alert>
               )}
 
               {itineraryBudgetMeta.missing_categories &&
@@ -761,6 +851,25 @@ export function BudgetView({
                       const sourceLabel = formatPriceSourceLabel(
                         b.price_source
                       );
+                      const targetCurr = b.currency ?? metaCurrency;
+                      const origStr =
+                        b.original_amount != null && b.original_currency
+                          ? formatResearchMoney(
+                              b.original_amount,
+                              b.original_currency
+                            )
+                          : null;
+                      const hasDistinctOrig =
+                        Boolean(origStr) &&
+                        Boolean(b.original_currency) &&
+                        b.original_currency !== targetCurr;
+                      const isFxUnavailable =
+                        b.conversion_status === 'unavailable';
+                      const dispAmt = b.is_missing
+                        ? 'Unverified'
+                        : isFxUnavailable && origStr
+                          ? `${origStr} (FX unavailable)`
+                          : (formatResearchMoney(b.amount, targetCurr) ?? '—');
                       return (
                         <Item key={b.category} variant="outline" size="sm">
                           <ItemContent>
@@ -782,6 +891,25 @@ export function BudgetView({
                                   {sourceLabel}
                                 </Badge>
                               )}
+                              {b.conversion_status === 'stale' && (
+                                <Badge
+                                  variant="outline"
+                                  className="text-[10px] font-normal"
+                                >
+                                  Stale FX
+                                </Badge>
+                              )}
+                              <EntityCitations
+                                evidenceRefs={mapEvidenceRefs(b.evidence_refs)}
+                                sourceIds={b.source_ids}
+                                sourceMap={budgetSourceContext.sourceMap}
+                                citationNumberById={
+                                  budgetSourceContext.citationNumberById
+                                }
+                                sourceByNumber={
+                                  budgetSourceContext.sourceByNumber
+                                }
+                              />
                             </div>
                             {b.calculation_label && !b.is_missing && (
                               <ItemDescription className="text-foreground/85 font-medium">
@@ -797,19 +925,30 @@ export function BudgetView({
                               <ItemDescription>{b.note}</ItemDescription>
                             )}
                           </ItemContent>
-                          <span className="text-sm font-medium">
-                            {b.is_missing
-                              ? 'Unverified'
-                              : (formatResearchMoney(
-                                  b.amount,
-                                  b.currency ?? metaCurrency
-                                ) ?? '—')}
-                          </span>
+                          <div className="text-right">
+                            <span className="text-sm font-medium">
+                              {hasDistinctOrig && !isFxUnavailable
+                                ? `~${dispAmt}`
+                                : dispAmt}
+                            </span>
+                            {hasDistinctOrig && !isFxUnavailable && (
+                              <p className="text-muted-foreground text-[11px]">
+                                Orig: {origStr}
+                                {b.fx_rate_date ? ` · ${b.fx_rate_date}` : ''}
+                              </p>
+                            )}
+                          </div>
                         </Item>
                       );
                     })}
                   </ItemGroup>
                 )}
+
+              {itineraryBudgetMeta.fx_disclaimer && (
+                <p className="text-muted-foreground text-[11px]">
+                  {itineraryBudgetMeta.fx_disclaimer}
+                </p>
+              )}
 
               {itineraryBudgetMeta.suggestions &&
                 itineraryBudgetMeta.suggestions.length > 0 && (
@@ -837,7 +976,10 @@ export function BudgetView({
               </CardTitle>
             </CardHeader>
             <CardContent>
-              <ResearchBudgetSummary budget={researchBudget} />
+              <ResearchBudgetSummary
+                budget={researchBudget}
+                sources={research.result?.sources}
+              />
             </CardContent>
           </Card>
         ) : statedBudget ? (

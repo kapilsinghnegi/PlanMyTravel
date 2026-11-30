@@ -1,5 +1,12 @@
+from planmytravel.models.booking import (
+    BookingCategory,
+    BookingPriceFreshness,
+    BookingStatus,
+    TripBooking,
+)
 from planmytravel.models.checkpoint import LangGraphCheckpoint, LangGraphCheckpointWrite
 from planmytravel.models.conversation import Conversation
+from planmytravel.models.fx_rate import FXRateRecord
 from planmytravel.models.itinerary import (
     ACTIVE_ITINERARY_JOB_STATUSES,
     CLAIMABLE_ITINERARY_JOB_STATUSES,
@@ -45,9 +52,13 @@ __all__ = [
     "AIUsageLog",
     "ActivityType",
     "BYOKProvider",
+    "BookingCategory",
+    "BookingPriceFreshness",
+    "BookingStatus",
     "CheckpointSourceType",
     "Conversation",
     "EditOperationType",
+    "FXRateRecord",
     "GuestSession",
     "Itinerary",
     "ItineraryActivity",
@@ -68,6 +79,7 @@ __all__ = [
     "ResearchJobStatus",
     "ResearchResult",
     "Trip",
+    "TripBooking",
     "TripShareLink",
     "TripStatus",
     "User",

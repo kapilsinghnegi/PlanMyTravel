@@ -30,11 +30,13 @@ from planmytravel.ai.research.brief import build_brief
 from planmytravel.ai.research.engine import (
     _assemble_budget,
     assemble_research,
+    attach_research_evidence_refs,
     build_incomplete_research,
     compute_category_statuses,
     compute_overall_completeness,
     merge_sources,
     recompute_pricing_only,
+    remap_content_source_ids,
 )
 from planmytravel.ai.research.evidence import classify_evidence
 from planmytravel.ai.research.normalization import (
@@ -57,12 +59,14 @@ from planmytravel.ai.research.web.types import (
 from planmytravel.core.config import Settings
 from planmytravel.core.exceptions import AIProviderNotConfiguredError, ResearchUnavailableError
 from planmytravel.planning.images import ImageEnricher
+from planmytravel.planning.money import FXRateTable
 from planmytravel.planning.zones import normalize_place_identity
 from planmytravel.repositories.research import ResearchEvidenceRepository
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import (
     ResearchContent,
 )
+from planmytravel.services.fx_service import build_trip_fx_table
 from planmytravel.services.research_freshness import extract_category_snapshot
 from planmytravel.services.usage import UsageRecorder
 
@@ -330,17 +334,43 @@ class ResearchExecutor:
             {
                 "url": str(getattr(item, "url", "") or ""),
                 "title": str(getattr(item, "title", "") or ""),
+                "content": str(getattr(item, "content", "") or ""),
             }
             for item in evidence
         ]
+        fx_rates = await self._build_fx_table(
+            requirements=requirements,
+            payloads=(draft,),
+        )
         assembled = assemble_research(
             draft,
             sources,
             requirements,
             cost_evidence=cost_evidence,
             evidence=evidence_dicts,
+            fx_rates=fx_rates,
         )
         return await enrich_research_images(assembled)
+
+    async def _build_fx_table(
+        self,
+        *,
+        requirements: TripRequirements,
+        payloads: tuple[object, ...],
+    ) -> FXRateTable:
+        target = requirements.budget.currency if requirements.budget else None
+        if not target or self.session_factory is None:
+            return FXRateTable()
+        async with self.session_factory() as fx_session:
+            table = await build_trip_fx_table(
+                fx_session,
+                self.settings,
+                target_currency=target,
+                payloads=payloads,
+                destination=requirements.destination,
+            )
+            await fx_session.commit()
+            return table
 
     async def run_category_retry(
         self,
@@ -372,7 +402,13 @@ class ResearchExecutor:
             )
 
         if target_category == "pricing":
-            recomputed = recompute_pricing_only(active_content, requirements, now=now)
+            fx_rates = await self._build_fx_table(
+                requirements=requirements,
+                payloads=(active_content,),
+            )
+            recomputed = recompute_pricing_only(
+                active_content, requirements, now=now, fx_rates=fx_rates
+            )
             if _has_budget_figures(recomputed.budget):
                 return recomputed
 
@@ -452,6 +488,7 @@ class ResearchExecutor:
             {
                 "url": str(getattr(item, "url", "") or ""),
                 "title": str(getattr(item, "title", "") or ""),
+                "content": str(getattr(item, "content", "") or ""),
             }
             for item in evidence
         ]
@@ -496,6 +533,10 @@ class ResearchExecutor:
                 for a in active_content.attractions
                 if a.image is not None and a.image.image_url
             }
+            fx_rates = await self._build_fx_table(
+                requirements=requirements,
+                payloads=(remap_attractions, remap_exps, remap_trips, remap_rests, active_content),
+            )
             norm_att = normalize_attractions(
                 remap_attractions,
                 destination=destination,
@@ -504,6 +545,7 @@ class ResearchExecutor:
                 default_currency=currency,
                 now=now,
                 enricher=enricher,
+                fx_rates=fx_rates,
             )
             norm_att = [
                 a.model_copy(update={"image": prev_att_images[normalize_place_identity(a.name)]})
@@ -524,35 +566,44 @@ class ResearchExecutor:
                 default_currency=currency,
                 now=now,
                 enricher=enricher,
+                fx_rates=fx_rates,
             )
             norm_trips = normalize_day_trips(
                 remap_trips,
                 destination=destination,
                 source_map=source_map,
                 evidence=evidence_dicts,
+                default_currency=currency,
                 now=now,
                 enricher=enricher,
+                fx_rates=fx_rates,
             )
             norm_rest = normalize_restaurants(
                 remap_rests,
                 destination=destination,
                 source_map=source_map,
                 evidence=evidence_dicts,
+                default_currency=currency,
                 now=now,
                 enricher=enricher,
+                fx_rates=fx_rates,
+                requirements=requirements,
             )
             snapshots = dict(active_content.category_snapshots or {})
             snapshots["attractions"] = extract_category_snapshot(requirements, "attractions")
-            merged_content = active_content.model_copy(
-                update={
-                    "attractions": norm_att,
-                    "local_experiences": norm_exp or active_content.local_experiences,
-                    "day_trips": norm_trips or active_content.day_trips,
-                    "restaurants": norm_rest or active_content.restaurants,
-                    "sources": merged_sources,
-                    "last_researched_at": now,
-                    "category_snapshots": snapshots,
-                }
+            merged_content = attach_research_evidence_refs(
+                active_content.model_copy(
+                    update={
+                        "attractions": norm_att,
+                        "local_experiences": norm_exp or active_content.local_experiences,
+                        "day_trips": norm_trips or active_content.day_trips,
+                        "restaurants": norm_rest or active_content.restaurants,
+                        "sources": merged_sources,
+                        "last_researched_at": now,
+                        "category_snapshots": snapshots,
+                    }
+                ),
+                evidence=evidence_dicts,
             )
             enriched = await enrich_research_images(merged_content)
             statuses = compute_category_statuses(enriched, now=now)
@@ -582,27 +633,35 @@ class ResearchExecutor:
                     operation="research_category_pricing",
                     completion=price_completion,
                 )
+            fx_rates = await self._build_fx_table(
+                requirements=requirements,
+                payloads=(recovered_budget, active_content),
+            )
             assembled_budget, selection_note = _assemble_budget(
                 recovered_budget,
                 requirements,
                 has_cost_evidence=True,
                 hotels=active_content.accommodation.hotels,
                 routes=active_content.transportation.routes,
+                fx_rates=fx_rates,
             )
             snapshots = dict(active_content.category_snapshots or {})
             snapshots["pricing"] = extract_category_snapshot(requirements, "pricing")
-            merged_content = active_content.model_copy(
-                update={
-                    "budget": assembled_budget,
-                    "booking_selection_note": (
-                        selection_note or active_content.booking_selection_note
-                    ),
-                    "sources": merged_sources,
-                    "last_researched_at": now,
-                    "category_snapshots": snapshots,
-                }
+            merged_content = attach_research_evidence_refs(
+                active_content.model_copy(
+                    update={
+                        "budget": assembled_budget,
+                        "booking_selection_note": (
+                            selection_note or active_content.booking_selection_note
+                        ),
+                        "sources": merged_sources,
+                        "last_researched_at": now,
+                        "category_snapshots": snapshots,
+                    }
+                ),
+                evidence=evidence_dicts,
             )
-            return recompute_pricing_only(merged_content, requirements, now=now)
+            return recompute_pricing_only(merged_content, requirements, now=now, fx_rates=fx_rates)
 
         # General category retry via synthesizer for remaining section-scoped categories
         draft, completion = await self.synthesizer.synthesize(
@@ -616,13 +675,19 @@ class ResearchExecutor:
                 operation=f"research_category_{target_category}",
                 completion=completion,
             )
+        fx_rates = await self._build_fx_table(
+            requirements=requirements,
+            payloads=(draft, active_content),
+        )
         re_assembled = assemble_research(
             draft,
             new_sources,
             requirements,
             cost_evidence=True,
             evidence=evidence_dicts,
+            fx_rates=fx_rates,
         )
+        re_assembled = remap_content_source_ids(re_assembled, id_map)
         updates: dict[str, object] = {
             "sources": merged_sources,
             "last_researched_at": now,
@@ -630,6 +695,11 @@ class ResearchExecutor:
         snapshots = dict(active_content.category_snapshots or {})
         selected_hotel_ids = {
             h.id for h in active_content.accommodation.hotels if h.is_selected and h.id
+        }
+        selected_hotel_names = {
+            normalize_place_identity(h.name)
+            for h in active_content.accommodation.hotels
+            if h.is_selected and h.name
         }
         selected_route_ids = {
             r.id for r in active_content.transportation.routes if r.is_selected and r.id
@@ -652,7 +722,14 @@ class ResearchExecutor:
             hotels = [
                 h.model_copy(
                     update={
-                        "is_selected": (h.id in selected_hotel_ids) or h.is_selected,
+                        "is_selected": (
+                            (bool(h.id) and h.id in selected_hotel_ids)
+                            or (
+                                bool(h.name)
+                                and normalize_place_identity(h.name) in selected_hotel_names
+                            )
+                            or h.is_selected
+                        ),
                         "image": (
                             prev_hotel_images[normalize_place_identity(h.name)]
                             if normalize_place_identity(h.name) in prev_hotel_images
@@ -679,7 +756,10 @@ class ResearchExecutor:
                 snapshots[key] = extract_category_snapshot(requirements, key)
 
         updates["category_snapshots"] = snapshots
-        merged_content = active_content.model_copy(update=updates)
+        merged_content = attach_research_evidence_refs(
+            active_content.model_copy(update=updates),
+            evidence=evidence_dicts,
+        )
         if target_category in {
             "accommodation",
             "transportation",
@@ -687,7 +767,9 @@ class ResearchExecutor:
             "trains",
             "transfers",
         }:
-            merged_content = recompute_pricing_only(merged_content, requirements, now=now)
+            merged_content = recompute_pricing_only(
+                merged_content, requirements, now=now, fx_rates=fx_rates
+            )
         enriched = await enrich_research_images(merged_content)
         statuses = compute_category_statuses(enriched, now=now)
         return enriched.model_copy(

@@ -1,3 +1,8 @@
+import {
+  mapEvidenceRef,
+  mapEvidenceSource,
+  sanitizeCoordinates,
+} from '@/features/trip-creation/services/research-mapping';
 import type {
   ActivityType,
   ApiActivityResponse,
@@ -19,6 +24,7 @@ import type {
 } from '@/features/trip-creation/types/itinerary';
 
 export function mapActivityResponse(api: ApiActivityResponse): ItineraryActivity {
+  const coords = sanitizeCoordinates(api.latitude, api.longitude);
   return {
     id: api.id,
     dayId: api.day_id,
@@ -31,11 +37,12 @@ export function mapActivityResponse(api: ApiActivityResponse): ItineraryActivity
     durationMinutes: api.duration_minutes,
     locationName: api.location_name,
     locationAddress: api.location_address,
-    latitude: api.latitude,
-    longitude: api.longitude,
+    latitude: coords.latitude,
+    longitude: coords.longitude,
     costAmount: api.cost_amount,
     currency: api.currency,
     sourceEvidenceIds: api.source_evidence_ids ?? [],
+    evidenceRefs: (api.evidence_refs ?? []).map(mapEvidenceRef),
     isCustom: api.is_custom ?? false,
     isManuallyEdited: api.is_manually_edited ?? false,
     manuallyEditedFields: api.manually_edited_fields ?? [],
@@ -94,6 +101,8 @@ export function mapItineraryResponse(api: ApiItineraryResponse): Itinerary {
     daysCount: api.days_count ?? days.length,
     activitiesCount,
     days,
+    sources: (api.sources ?? []).map(mapEvidenceSource),
+    evidenceRefs: (api.evidence_refs ?? []).map(mapEvidenceRef),
     generationMetadata: api.generation_metadata ?? {},
     createdAt: api.created_at,
     updatedAt: api.updated_at,
@@ -227,14 +236,15 @@ export function mapAttractionCandidateResponse(
   const rawState = api.selection_state || 'recommended';
   const selectionState =
     rawState === 'must_visit' || rawState === 'excluded' ? rawState : 'recommended';
+  const coords = sanitizeCoordinates(api.latitude, api.longitude);
 
   return {
     id: api.id,
     name: api.name,
     category: api.category,
     description: api.description,
-    latitude: api.latitude,
-    longitude: api.longitude,
+    latitude: coords.latitude,
+    longitude: coords.longitude,
     estimatedDurationMinutes: api.estimated_duration_minutes,
     costEstimate: api.cost_estimate,
     currency: api.currency || 'USD',

@@ -26,6 +26,18 @@ from planmytravel.core.exceptions import (
     LLMProviderError,
 )
 from planmytravel.models.trip import TripStatus
+from planmytravel.planning.evidence import (
+    assign_citation_numbers,
+    deduplicate_canonical_sources,
+    sanitize_message_citations,
+    validate_evidence_refs,
+)
+from planmytravel.schemas.evidence import (
+    EvidenceClaimType,
+    EvidenceCoverageStatus,
+    EvidenceRef,
+    EvidenceSource,
+)
 from planmytravel.schemas.requirements import RequirementUpdate, TripRequirements
 from planmytravel.schemas.research import (
     AttractionSelectionUpdateRequest,
@@ -833,6 +845,199 @@ async def answer_or_clarify_node(
     return {"action_kind": "answered", "operation_result": op}
 
 
+def _load_runtime_source_lookup(
+    runtime: GraphRuntimeContext,
+) -> tuple[dict[str, EvidenceSource], dict[str, str]]:
+    raw_sources = list(getattr(runtime.active_research, "sources", None) or [])
+    if not raw_sources and runtime.active_itinerary is not None:
+        raw_sources = list(
+            (getattr(runtime.active_itinerary, "generation_metadata", None) or {}).get(
+                "evidence_sources"
+            )
+            or []
+        )
+    canon_sources, aliases = deduplicate_canonical_sources(raw_sources)
+    source_map: dict[str, EvidenceSource] = {s.id: s for s in canon_sources}
+    for raw in raw_sources:
+        if isinstance(raw, dict) and raw.get("id"):
+            orig_id = str(raw["id"])
+            mapped = aliases.get(orig_id)
+            if mapped and mapped in source_map:
+                source_map.setdefault(orig_id, source_map[mapped])
+    return source_map, aliases
+
+
+def _collect_entity_refs(
+    entity: dict[str, Any],
+    *,
+    claim_type: EvidenceClaimType,
+    source_map: dict[str, EvidenceSource],
+    aliases: dict[str, str],
+) -> list[EvidenceRef]:
+    raw_refs = list(entity.get("evidence_refs") or [])
+    if raw_refs:
+        return validate_evidence_refs(raw_refs, source_map=source_map, aliases=aliases)
+    sids = list(entity.get("source_ids") or [])
+    title = str(entity.get("name") or entity.get("title") or entity.get("category") or "")[:300]
+    return validate_evidence_refs(
+        [
+            EvidenceRef(
+                claim_type=claim_type,
+                claim_key="overview",
+                claim_text=title or None,
+                source_id=sid,
+                status=EvidenceCoverageStatus.VERIFIED,
+            )
+            for sid in sids
+        ],
+        source_map=source_map,
+        aliases=aliases,
+    )
+
+
+def _compose_assistant_evidence(
+    *,
+    runtime: GraphRuntimeContext,
+    action_kind: str,
+    user_text: str,
+    final_text: str,
+    op: dict[str, Any],
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Attach validated claim-level citations only for factual research/budget/itinerary replies."""
+    source_map, aliases = _load_runtime_source_lookup(runtime)
+    if action_kind != "answered" or op.get("confirmed") or op.get("ready") or not source_map:
+        cleaned, _, _ = sanitize_message_citations(final_text, source_map={}, scoped_sources=[])
+        return cleaned, [], []
+
+    raw_research = getattr(runtime.active_research, "result", None)
+    if not isinstance(raw_research, dict):
+        cleaned, refs, ordered = sanitize_message_citations(
+            final_text,
+            source_map=source_map,
+            scoped_sources=list(source_map.values()),
+            aliases=aliases,
+        )
+        return (
+            cleaned,
+            [s.model_dump(mode="json") for s in ordered],
+            [r.model_dump(mode="json") for r in refs],
+        )
+
+    candidate_refs: list[EvidenceRef] = []
+    combined_lower = f"{user_text}\n{final_text}".lower()
+
+    if isinstance(op.get("budget_summary"), dict):
+        res_budget = raw_research.get("budget") or {}
+        for item in res_budget.get("breakdown") or []:
+            if isinstance(item, dict):
+                candidate_refs.extend(
+                    _collect_entity_refs(
+                        item,
+                        claim_type=EvidenceClaimType.BUDGET_ESTIMATE,
+                        source_map=source_map,
+                        aliases=aliases,
+                    )
+                )
+        for hotel in (raw_research.get("accommodation") or {}).get("hotels") or []:
+            if isinstance(hotel, dict) and hotel.get("is_selected"):
+                candidate_refs.extend(
+                    _collect_entity_refs(
+                        hotel,
+                        claim_type=EvidenceClaimType.ACCOMMODATION,
+                        source_map=source_map,
+                        aliases=aliases,
+                    )
+                )
+    else:
+        entity_buckets: list[tuple[str, EvidenceClaimType]] = [
+            ("attractions", EvidenceClaimType.FACT),
+            ("local_experiences", EvidenceClaimType.FACT),
+            ("restaurants", EvidenceClaimType.RECOMMENDATION),
+            ("day_trips", EvidenceClaimType.FACT),
+        ]
+        for bucket_key, ctype in entity_buckets:
+            for item in raw_research.get(bucket_key) or []:
+                if isinstance(item, dict):
+                    name = str(item.get("name") or "").strip().lower()
+                    if len(name) >= 4 and name in combined_lower:
+                        candidate_refs.extend(
+                            _collect_entity_refs(
+                                item, claim_type=ctype, source_map=source_map, aliases=aliases
+                            )
+                        )
+        for hotel in (raw_research.get("accommodation") or {}).get("hotels") or []:
+            if isinstance(hotel, dict):
+                name = str(hotel.get("name") or "").strip().lower()
+                if (len(name) >= 4 and name in combined_lower) or (
+                    hotel.get("is_selected") and "hotel" in combined_lower
+                ):
+                    candidate_refs.extend(
+                        _collect_entity_refs(
+                            hotel,
+                            claim_type=EvidenceClaimType.ACCOMMODATION,
+                            source_map=source_map,
+                            aliases=aliases,
+                        )
+                    )
+        for route in (raw_research.get("transportation") or {}).get("routes") or []:
+            if isinstance(route, dict) and any(
+                tok in combined_lower for tok in ("flight", "train", "rail", "route", "travel")
+            ):
+                candidate_refs.extend(
+                    _collect_entity_refs(
+                        route,
+                        claim_type=EvidenceClaimType.TRANSPORT_ROUTE,
+                        source_map=source_map,
+                        aliases=aliases,
+                    )
+                )
+        if any(
+            tok in combined_lower for tok in ("visa", "safety", "health", "packing", "currency")
+        ):
+            pinfo = raw_research.get("practical_info")
+            if isinstance(pinfo, dict):
+                candidate_refs.extend(
+                    _collect_entity_refs(
+                        pinfo,
+                        claim_type=EvidenceClaimType.PRACTICAL_INFO,
+                        source_map=source_map,
+                        aliases=aliases,
+                    )
+                )
+
+    sourced_refs = [r for r in candidate_refs if r.source_id and r.source_id in source_map]
+    _numbered_refs, scoped_sources = assign_citation_numbers(sourced_refs, source_map)
+
+    cleaned, final_refs, ordered_sources = sanitize_message_citations(
+        final_text,
+        source_map=source_map,
+        scoped_sources=scoped_sources or list(source_map.values()),
+        candidate_refs=candidate_refs,
+        aliases=aliases,
+    )
+    if scoped_sources and not re.search(r"\[\d+\]", cleaned):
+        markers = "".join(
+            f"[{src.citation_number}]" for src in scoped_sources[:3] if src.citation_number
+        )
+        if markers:
+            if cleaned.endswith((".", "!", "?")):
+                text_with_markers = f"{cleaned[:-1]} {markers}{cleaned[-1]}"
+            else:
+                text_with_markers = f"{cleaned} {markers}".strip()
+            cleaned, final_refs, ordered_sources = sanitize_message_citations(
+                text_with_markers,
+                source_map=source_map,
+                scoped_sources=scoped_sources,
+                candidate_refs=candidate_refs,
+                aliases=aliases,
+            )
+    return (
+        cleaned,
+        [s.model_dump(mode="json") for s in ordered_sources],
+        [r.model_dump(mode="json") for r in final_refs],
+    )
+
+
 def _contextual_suggestions(state: TripGraphState) -> list[str]:
     current = TripRequirements.model_validate(state.get("requirements") or {})
     status = state.get("trip_status") or ""
@@ -1078,8 +1283,19 @@ async def compose_response_node(
             else:
                 final_text = req_service.build_ready_state_message()
 
+    action_kind = state.get("action_kind") or "answered"
+    op = state.get("operation_result") or {}
+    final_text, msg_sources, msg_refs = _compose_assistant_evidence(
+        runtime=runtime,
+        action_kind=action_kind,
+        user_text=state.get("user_message") or "",
+        final_text=final_text,
+        op=op,
+    )
     suggestions = _contextual_suggestions(state)
     return {
         "final_response": final_text,
+        "sources": msg_sources,
+        "evidence_refs": msg_refs,
         "suggested_replies": suggestions,
     }

@@ -1,4 +1,5 @@
 import uuid
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,6 +18,7 @@ class MessageRepository:
         role: MessageRole,
         content: str,
         client_message_id: uuid.UUID | None = None,
+        evidence_metadata: dict[str, Any] | None = None,
     ) -> Message:
         result = await self.session.execute(
             select(func.coalesce(func.max(Message.ordinal), 0)).where(
@@ -29,6 +31,7 @@ class MessageRepository:
             role=role,
             content=content,
             client_message_id=client_message_id,
+            evidence_metadata=evidence_metadata,
             ordinal=next_ordinal,
         )
         self.session.add(message)

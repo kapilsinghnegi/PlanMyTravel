@@ -1,7 +1,7 @@
 import enum
 import uuid
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
     DateTime,
@@ -16,7 +16,7 @@ from sqlalchemy import (
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from planmytravel.db.base import Base, utcnow
+from planmytravel.db.base import Base, JSONType, utcnow
 
 if TYPE_CHECKING:
     from planmytravel.models.conversation import Conversation
@@ -49,6 +49,7 @@ class Message(Base):
     )
     content: Mapped[str] = mapped_column(Text, nullable=False)
     client_message_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    evidence_metadata: Mapped[dict[str, Any] | None] = mapped_column(JSONType, nullable=True)
     ordinal: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

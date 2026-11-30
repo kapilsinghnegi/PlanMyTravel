@@ -12,6 +12,7 @@ from planmytravel.planning.budget import (
     format_currency_amount,
     normalize_line_item_amount,
 )
+from planmytravel.planning.money import FXRateTable, normalize_currency_code, parse_monetary_text
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import (
     AccommodationArea,
@@ -83,8 +84,13 @@ class ParsedPriceNote:
     taxes_status: TaxesStatus
 
 
-def _parse_currency(text: str) -> str | None:
+def _parse_currency(text: str, *, context_text: str = "") -> str | None:
+    parsed = parse_monetary_text(text, context_text=context_text)
+    if parsed.currency:
+        return parsed.currency
     for pattern, code in _CURRENCY_PATTERNS:
+        if code in ("USD", "JPY"):
+            continue
         if pattern.search(text):
             return code
     return None
@@ -164,69 +170,49 @@ def parse_price_note_details(
     *,
     fallback_currency: str | None = None,
     default_scope: PriceScope = PriceScope.PER_ROOM_PER_NIGHT,
+    context_text: str = "",
 ) -> ParsedPriceNote:
-    """Extract numeric bounds, currency, unit scope, and tax cues from descriptive price text."""
+    """Extract currency-anchored numeric bounds, currency, unit scope, and tax cues."""
     text = (note or "").strip()
     if not text:
         return ParsedPriceNote(
             unit_min=None,
             unit_max=None,
-            currency=fallback_currency,
+            currency=normalize_currency_code(fallback_currency),
             scope=default_scope,
             is_starting_price=False,
             taxes_included=None,
             taxes_status=TaxesStatus.UNKNOWN,
         )
 
-    currency = _parse_currency(text) or fallback_currency
+    parsed = parse_monetary_text(
+        text,
+        context_text=context_text,
+        context_currency=fallback_currency,
+        default_scope=default_scope.value,
+    )
+    currency = (
+        None
+        if parsed.is_ambiguous
+        else (parsed.currency or normalize_currency_code(fallback_currency))
+    )
     scope = _infer_scope_from_text(text, default_scope)
     low = text.lower()
-    is_starting = any(k in low for k in ("from ", "starting", "onwards", "approx", "~", "+"))
+    is_starting = parsed.is_starting_price or any(
+        k in low for k in ("from ", "starting", "onwards", "approx", "~", "+")
+    )
     taxes_included, taxes_status = _parse_taxes_status(text)
 
-    nums: list[float] = []
-    for match in _NUMBER_RE.findall(text):
-        try:
-            val = float(match.replace(",", ""))
-        except ValueError:
-            continue
-        # Filter obvious 4-digit calendar years (e.g. 2025/2026) when attached to date words
-        if 2020 <= val <= 2035 and re.search(rf"\b{int(val)}\b", text):
-            if any(
-                w in low
-                for w in (
-                    "dec",
-                    "jan",
-                    "feb",
-                    "mar",
-                    "apr",
-                    "may",
-                    "jun",
-                    "jul",
-                    "aug",
-                    "sep",
-                    "oct",
-                    "nov",
-                    "year",
-                )
-            ):
-                continue
-        if val > 0:
-            nums.append(val)
-
-    unit_min: float | None = None
-    unit_max: float | None = None
-    if len(nums) >= 2 and any(sep in text for sep in ("-", "\u2013", "\u2014", "to")):
-        low_n, high_n = min(nums[0], nums[1]), max(nums[0], nums[1])
-        # Treat as range only when ratio is plausible for a tier/property price spread
-        if low_n > 0 and high_n <= low_n * 6:
-            unit_min, unit_max = low_n, high_n
-        else:
-            unit_min = nums[0]
-            unit_max = nums[0]
-    elif nums:
-        unit_min = nums[0]
-        unit_max = nums[0]
+    unit_min: float | None = (
+        float(parsed.amount_min)
+        if parsed.amount_min is not None and parsed.amount_min > 0
+        else None
+    )
+    unit_max: float | None = (
+        float(parsed.amount_max)
+        if parsed.amount_max is not None and parsed.amount_max > 0
+        else unit_min
+    )
 
     return ParsedPriceNote(
         unit_min=unit_min,
@@ -512,16 +498,18 @@ def _infer_hotel_tier(
     *,
     p33: float | None,
     p67: float | None,
+    comparable_nightly: float | None = None,
 ) -> AccommodationTier:
     """Classify a property using destination price distribution first, then category signals."""
     if hotel.tier is not None:
         return hotel.tier
 
     text = f"{hotel.accommodation_type} {hotel.name} {hotel.description or ''}".lower()
-    if hotel.price_per_night is not None and p33 is not None and p67 is not None and p67 > p33:
-        if hotel.price_per_night <= p33:
+    nightly_cmp = comparable_nightly if comparable_nightly is not None else hotel.price_per_night
+    if nightly_cmp is not None and p33 is not None and p67 is not None and p67 > p33:
+        if nightly_cmp <= p33:
             return AccommodationTier.BUDGET
-        if hotel.price_per_night <= p67:
+        if nightly_cmp <= p67:
             return AccommodationTier.MIDRANGE
         return AccommodationTier.PREMIUM
 
@@ -532,9 +520,9 @@ def _infer_hotel_tier(
     if (
         hotel.rating is not None
         and hotel.rating >= 4.5
-        and hotel.price_per_night is not None
+        and nightly_cmp is not None
         and p67 is not None
-        and hotel.price_per_night >= p67
+        and nightly_cmp >= p67
     ):
         return AccommodationTier.PREMIUM
     return AccommodationTier.MIDRANGE
@@ -549,6 +537,7 @@ def _evaluate_total_budget_fit(
     trip_currency: str | None,
     other_expenses_total: float,
     core_other_complete: bool,
+    fx_rates: FXRateTable | None = None,
 ) -> tuple[BudgetFitStatus, str | None]:
     """Evaluate accommodation fit against the complete trip budget minus other trip costs."""
     if total_stay_min is None and total_stay_max is None:
@@ -570,10 +559,29 @@ def _evaluate_total_budget_fit(
             "No target trip budget is set yet.",
         )
 
+    fx_note: str | None = None
     if stay_currency and stay_currency.upper() != trip_currency.upper():
-        return (
-            BudgetFitStatus.INCOMPLETE_ESTIMATE,
-            f"Rates are in {stay_currency}; your trip budget is in {trip_currency}.",
+        if fx_rates is None:
+            return (
+                BudgetFitStatus.CONVERSION_UNAVAILABLE,
+                f"Rates are in {stay_currency}; exchange rate to {trip_currency} unavailable.",
+            )
+        conv = fx_rates.convert(representative_stay, stay_currency, trip_currency)
+        if conv.converted_amount is None:
+            return (
+                BudgetFitStatus.CONVERSION_UNAVAILABLE,
+                f"Rates are in {stay_currency}; exchange rate to {trip_currency} unavailable.",
+            )
+        representative_stay = float(conv.converted_amount)
+        if conv.conversion_status == "stale":
+            return (
+                BudgetFitStatus.STALE_FX,
+                f"Converted from {stay_currency} using a stale reference FX rate "
+                f"({conv.fx_rate_date}); verify live rates.",
+            )
+        fx_note = (
+            f"Indicatively converted from {stay_currency} at reference rate "
+            f"({conv.fx_rate_date})."
         )
 
     projected_total = representative_stay + other_expenses_total
@@ -587,23 +595,26 @@ def _evaluate_total_budget_fit(
                 f"Combined stay and known costs exceed your {fmt_limit} "
                 f"total budget by {fmt_short}.",
             )
+        msg = "Some non-accommodation expenses remain unverified; confirm before booking."
         return (
             BudgetFitStatus.INCOMPLETE_ESTIMATE,
-            "Some non-accommodation expenses remain unverified; confirm before booking.",
+            f"{msg} {fx_note}".strip() if fx_note else msg,
         )
 
     ratio = projected_total / max(1.0, total_trip_budget)
     if ratio <= 0.92:
         buffer_amt = round(total_trip_budget - projected_total, 2)
         fmt_buf = format_currency_amount(buffer_amt, trip_currency)
+        msg = f"Fits total trip budget with ~{fmt_buf} remaining."
         return (
             BudgetFitStatus.WITHIN_BUDGET,
-            f"Fits total trip budget with ~{fmt_buf} remaining.",
+            f"{msg} {fx_note}".strip() if fx_note else msg,
         )
     if ratio <= 1.05:
+        msg = "Near your total trip budget once food, transport, and activities are included."
         return (
             BudgetFitStatus.NEAR_BUDGET,
-            "Near your total trip budget once food, transport, and activities are included.",
+            f"{msg} {fx_note}".strip() if fx_note else msg,
         )
     shortfall = round(projected_total - total_trip_budget, 2)
     fmt_short = format_currency_amount(shortfall, trip_currency)
@@ -611,6 +622,26 @@ def _evaluate_total_budget_fit(
         BudgetFitStatus.OVER_BUDGET,
         f"Projected trip total exceeds your {fmt_limit} budget by ~{fmt_short}.",
     )
+
+
+def _convert_hotel_amount(
+    amount: float | None,
+    hotel_currency: str | None,
+    target_currency: str | None,
+    fx_rates: FXRateTable | None,
+) -> float | None:
+    if amount is None:
+        return None
+    if (
+        not target_currency
+        or not hotel_currency
+        or hotel_currency.upper() == target_currency.upper()
+    ):
+        return float(amount)
+    if fx_rates is None:
+        return None
+    conv = fx_rates.convert(amount, hotel_currency, target_currency)
+    return float(conv.converted_amount) if conv.converted_amount is not None else None
 
 
 def classify_and_summarize_tiers(
@@ -621,6 +652,7 @@ def classify_and_summarize_tiers(
     stay: StayParameters,
     other_expenses_total: float = 0.0,
     core_other_complete: bool = False,
+    fx_rates: FXRateTable | None = None,
 ) -> tuple[list[HotelOption], list[AccommodationTierSummary], AccommodationTier | None, str]:
     """Assign destination-aware tiers, build 3-tier summaries, and pick best-fit tier."""
     destination = (requirements.destination or "Destination").strip()
@@ -639,10 +671,10 @@ def classify_and_summarize_tiers(
             total_trip_budget *= stay.travellers
 
     same_currency_prices = sorted(
-        float(h.price_per_night)
+        conv
         for h in hotels
-        if h.price_per_night is not None
-        and (not trip_currency or not h.currency or h.currency.upper() == trip_currency)
+        if (conv := _convert_hotel_amount(h.price_per_night, h.currency, trip_currency, fx_rates))
+        is not None
     )
     p33: float | None = None
     p67: float | None = None
@@ -659,7 +691,15 @@ def classify_and_summarize_tiers(
 
     classified_hotels: list[HotelOption] = []
     for hotel in hotels:
-        tier = _infer_hotel_tier(hotel, p33=p33, p67=p67)
+        comparable_nightly = _convert_hotel_amount(
+            hotel.price_per_night, hotel.currency, trip_currency, fx_rates
+        )
+        tier = _infer_hotel_tier(
+            hotel,
+            p33=p33,
+            p67=p67,
+            comparable_nightly=comparable_nightly,
+        )
         fit_status, fit_note = _evaluate_total_budget_fit(
             total_stay_min=hotel.total_stay_price_min or hotel.total_stay_price,
             total_stay_max=hotel.total_stay_price_max or hotel.total_stay_price,
@@ -668,6 +708,22 @@ def classify_and_summarize_tiers(
             trip_currency=trip_currency,
             other_expenses_total=other_expenses_total,
             core_other_complete=core_other_complete,
+            fx_rates=fx_rates,
+        )
+        canon_hotel = (
+            fx_rates.convert(
+                hotel.total_stay_price or hotel.price_per_night,
+                hotel.currency,
+                trip_currency,
+                unit=hotel.pricing_unit,
+                scope=hotel.price_scope.value if hotel.price_scope else "per_room_per_night",
+                evidence_status=hotel.price_status.value,
+            )
+            if (
+                fx_rates is not None
+                and (hotel.total_stay_price or hotel.price_per_night) is not None
+            )
+            else None
         )
         if fit_status in (BudgetFitStatus.WITHIN_BUDGET, BudgetFitStatus.NEAR_BUDGET):
             matches: bool | None = True
@@ -682,22 +738,39 @@ def classify_and_summarize_tiers(
                     "budget_fit": fit_status,
                     "budget_fit_note": fit_note,
                     "matches_budget": matches,
+                    "canonical_money": canon_hotel,
                 }
             )
         )
 
-    # Collect area evidence prices (destination-specific) as optional secondary benchmark
+    # Collect area evidence prices (destination-specific) without forcing trip_currency on bare text
     area_ranges: list[tuple[float, float, str]] = []
     for area in areas:
-        parsed_area = parse_price_note_details(area.price_range, fallback_currency=trip_currency)
+        parsed_area = parse_price_note_details(
+            area.price_range,
+            fallback_currency=None,
+            context_text=destination,
+        )
         if parsed_area.unit_min is not None and parsed_area.currency:
-            area_ranges.append(
-                (
-                    parsed_area.unit_min,
-                    parsed_area.unit_max or parsed_area.unit_min,
-                    parsed_area.currency,
-                )
+            conv_min = _convert_hotel_amount(
+                parsed_area.unit_min, parsed_area.currency, trip_currency, fx_rates
             )
+            conv_max = _convert_hotel_amount(
+                parsed_area.unit_max or parsed_area.unit_min,
+                parsed_area.currency,
+                trip_currency,
+                fx_rates,
+            )
+            if conv_min is not None and trip_currency:
+                area_ranges.append((conv_min, conv_max or conv_min, trip_currency))
+            else:
+                area_ranges.append(
+                    (
+                        parsed_area.unit_min,
+                        parsed_area.unit_max or parsed_area.unit_min,
+                        parsed_area.currency,
+                    )
+                )
 
     destination_median: float | None = None
     destination_currency: str | None = trip_currency
@@ -737,15 +810,64 @@ def classify_and_summarize_tiers(
         ]
 
         if priced:
-            n_mins = [float(h.price_range_min or h.price_per_night or 0.0) for h in priced]
-            n_maxs = [float(h.price_range_max or h.price_per_night or 0.0) for h in priced]
-            t_mins = [float(h.total_stay_price_min or h.total_stay_price or 0.0) for h in priced]
-            t_maxs = [float(h.total_stay_price_max or h.total_stay_price or 0.0) for h in priced]
+            converted_rows: list[tuple[float, float, float, float]] = []
+            if trip_currency and fx_rates is not None:
+                for h in priced:
+                    c_n_min = _convert_hotel_amount(
+                        h.price_range_min or h.price_per_night, h.currency, trip_currency, fx_rates
+                    )
+                    c_n_max = _convert_hotel_amount(
+                        h.price_range_max or h.price_per_night, h.currency, trip_currency, fx_rates
+                    )
+                    c_t_min = _convert_hotel_amount(
+                        h.total_stay_price_min or h.total_stay_price,
+                        h.currency,
+                        trip_currency,
+                        fx_rates,
+                    )
+                    c_t_max = _convert_hotel_amount(
+                        h.total_stay_price_max or h.total_stay_price,
+                        h.currency,
+                        trip_currency,
+                        fx_rates,
+                    )
+                    if (
+                        c_n_min is not None
+                        and c_n_max is not None
+                        and c_t_min is not None
+                        and c_t_max is not None
+                    ):
+                        converted_rows.append((c_n_min, c_n_max, c_t_min, c_t_max))
+            if len(converted_rows) == len(priced) and trip_currency:
+                n_mins = [r[0] for r in converted_rows]
+                n_maxs = [r[1] for r in converted_rows]
+                t_mins = [r[2] for r in converted_rows]
+                t_maxs = [r[3] for r in converted_rows]
+                tier_curr: str | None = trip_currency
+            else:
+                primary_curr = next(
+                    (h.currency for h in priced if h.currency), destination_currency
+                )
+                same_curr_priced = [h for h in priced if h.currency == primary_curr] or priced
+                n_mins = [
+                    float(h.price_range_min or h.price_per_night or 0.0) for h in same_curr_priced
+                ]
+                n_maxs = [
+                    float(h.price_range_max or h.price_per_night or 0.0) for h in same_curr_priced
+                ]
+                t_mins = [
+                    float(h.total_stay_price_min or h.total_stay_price or 0.0)
+                    for h in same_curr_priced
+                ]
+                t_maxs = [
+                    float(h.total_stay_price_max or h.total_stay_price or 0.0)
+                    for h in same_curr_priced
+                ]
+                tier_curr = primary_curr
             nightly_min = round(min(n_mins), 2)
             nightly_max = round(max(n_maxs), 2)
             total_min = round(min(t_mins), 2)
             total_max = round(max(t_maxs), 2)
-            tier_curr = next((h.currency for h in priced if h.currency), destination_currency)
             best_opt = max(priced, key=lambda h: h.rank_score or 0.0)
             has_verified = any(h.price_status == BookingPriceStatus.VERIFIED_OFFER for h in priced)
             has_indicative = any(
@@ -817,6 +939,7 @@ def classify_and_summarize_tiers(
             trip_currency=trip_currency,
             other_expenses_total=other_expenses_total,
             core_other_complete=core_other_complete,
+            fx_rates=fx_rates,
         )
         if fit_note and fit_note not in explanation:
             explanation = f"{explanation} {fit_note}".strip()
@@ -860,6 +983,7 @@ def classify_and_summarize_tiers(
         trip_currency=trip_currency,
         other_expenses_total=other_expenses_total,
         preferred_style=(requirements.travel_style or "").lower(),
+        fx_rates=fx_rates,
     )
     if recommended_tier is not None:
         tier_summaries = [
@@ -877,6 +1001,7 @@ def _pick_recommended_tier(
     trip_currency: str | None,
     other_expenses_total: float,
     preferred_style: str,
+    fx_rates: FXRateTable | None = None,
 ) -> tuple[AccommodationTier | None, str]:
     priced_tiers = [t for t in tiers if t.total_stay_min is not None]
     if not priced_tiers:
@@ -918,9 +1043,9 @@ def _pick_recommended_tier(
         pool = with_options or fitting
         by_tier = {t.tier: t for t in pool}
         chosen = next((by_tier[k] for k in order if k in by_tier), pool[0])
-        curr = chosen.currency or trip_currency or ""
-        if total_trip_budget and curr:
-            fmt_total = format_currency_amount(total_trip_budget, curr)
+        budget_fmt_curr = trip_currency or chosen.currency or ""
+        if total_trip_budget and budget_fmt_curr:
+            fmt_total = format_currency_amount(total_trip_budget, budget_fmt_curr)
             return (
                 chosen.tier,
                 f"{chosen.label} tier offers the strongest comfort-to-cost balance within "
@@ -934,7 +1059,11 @@ def _pick_recommended_tier(
     # Otherwise recommend lowest-cost option and explain shortfall clearly
     cheapest = min(priced_tiers, key=lambda t: t.total_stay_min or float("inf"))
     if cheapest.budget_fit == BudgetFitStatus.OVER_BUDGET and total_trip_budget and trip_currency:
-        stay_cost = cheapest.total_stay_max or cheapest.total_stay_min or 0.0
+        raw_stay_cost = cheapest.total_stay_max or cheapest.total_stay_min or 0.0
+        stay_cost = (
+            _convert_hotel_amount(raw_stay_cost, cheapest.currency, trip_currency, fx_rates)
+            or raw_stay_cost
+        )
         shortfall = max(0.0, round(stay_cost + other_expenses_total - total_trip_budget, 2))
         fmt_short = format_currency_amount(shortfall, trip_currency)
         fmt_total = format_currency_amount(total_trip_budget, trip_currency)

@@ -1,18 +1,24 @@
 import type {
+  ApiEvidenceRef,
   ApiExternalLink,
   ApiImageMetadata,
+  ApiNormalizedLocation,
   ApiResearchContent,
   ApiResearchJob,
   ApiResearchResponse,
+  ApiResearchSource,
 } from '../types/api';
 import type {
   BookingPriceStatus,
   DataConfidence,
+  EvidenceRef,
   ExternalLink,
   ImageMetadata,
+  NormalizedLocation,
   ResearchJob,
   ResearchJobStatus,
   ResearchResult,
+  ResearchSource,
   ResearchSourceCategory,
   ResearchState,
   ResearchVerification,
@@ -35,6 +41,7 @@ const VERIFICATION_LABELS: Record<ResearchVerification, string> = {
   verified: 'Verified source',
   estimated: 'Estimated',
   unverified: 'Unverified',
+  stale: 'Stale source',
 };
 
 const CONFIDENCE_LABELS: Record<DataConfidence, string> = {
@@ -103,15 +110,18 @@ export function googleImagesSearchUrl(
 }
 
 function mapExternalLinks(links?: ApiExternalLink[]): ExternalLink[] {
-  return (links ?? []).map((l) => ({
-    label: l.label,
-    url: l.url,
-    provider: l.provider,
-    linkType: l.link_type ?? 'search',
-    isExternal: l.is_external ?? true,
-    isSearchLink: l.is_search_link ?? l.link_type === 'search',
-    availabilityNote: l.availability_note ?? null,
-  }));
+  return (links ?? []).map((l) => {
+    const lt = l.link_type ?? 'search_results';
+    return {
+      label: l.label,
+      url: l.url,
+      provider: l.provider,
+      linkType: lt,
+      isExternal: l.is_external ?? true,
+      isSearchLink: l.is_search_link ?? (lt === 'search' || lt === 'search_results'),
+      availabilityNote: l.availability_note ?? null,
+    };
+  });
 }
 
 export function mapImageMetadata(
@@ -174,6 +184,89 @@ export function mapResearchJob(job: ApiResearchJob): ResearchJob {
   };
 }
 
+export function sanitizeCoordinates(
+  lat?: number | null,
+  lon?: number | null
+): { latitude: number | null; longitude: number | null } {
+  if (
+    typeof lat !== 'number' ||
+    typeof lon !== 'number' ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lon) ||
+    lat < -90 ||
+    lat > 90 ||
+    lon < -180 ||
+    lon > 180 ||
+    (lat === 0 && lon === 0)
+  ) {
+    return { latitude: null, longitude: null };
+  }
+  return { latitude: lat, longitude: lon };
+}
+
+export function mapNormalizedLocation(
+  loc?: ApiNormalizedLocation | null
+): NormalizedLocation | null {
+  if (!loc) return null;
+  const coords = sanitizeCoordinates(loc.latitude, loc.longitude);
+  return {
+    name: loc.name,
+    normalizedName: loc.normalized_name,
+    rawText: loc.raw_text ?? null,
+    locationType: loc.location_type,
+    countryCode: loc.country_code ?? null,
+    countryName: loc.country_name ?? null,
+    adminRegion: loc.admin_region ?? null,
+    city: loc.city ?? null,
+    locality: loc.locality ?? null,
+    parentLocation: loc.parent_location ?? null,
+    latitude: coords.latitude,
+    longitude: coords.longitude,
+    coordinateSource: loc.coordinate_source ?? 'unknown',
+    coordinateConfidence: loc.coordinate_confidence ?? 'unknown',
+  };
+}
+
+export function mapEvidenceSource(source: ApiResearchSource): ResearchSource {
+  return {
+    id: source.id,
+    title: source.title,
+    url: source.url,
+    publisher: source.publisher ?? null,
+    domain: source.domain,
+    sourceType: source.source_type ?? 'unknown',
+    category: source.category ?? 'other',
+    trustLevel: source.trust_level ?? 'unverified',
+    confidence: source.confidence ?? 0.8,
+    verification: source.verification ?? 'unverified',
+    retrievedAt: source.retrieved_at,
+    publishedAt: source.published_at ?? null,
+    section: source.section ?? 'general',
+    contentHash: source.content_hash ?? null,
+    citationNumber: source.citation_number ?? null,
+  };
+}
+
+export function mapEvidenceRef(ref: ApiEvidenceRef): EvidenceRef {
+  return {
+    claimType: ref.claim_type,
+    claimKey: ref.claim_key,
+    claimText: ref.claim_text ?? null,
+    sourceId: ref.source_id ?? null,
+    excerpt: ref.excerpt ?? null,
+    status: ref.status,
+    trustLevel: ref.trust_level ?? 'unverified',
+    retrievedAt: ref.retrieved_at ?? null,
+    publishedAt: ref.published_at ?? null,
+    citationNumber: ref.citation_number ?? null,
+    note: ref.note ?? null,
+  };
+}
+
+export function mapEvidenceRefs(refs?: ApiEvidenceRef[] | null): EvidenceRef[] {
+  return (refs ?? []).map(mapEvidenceRef);
+}
+
 export function apiResearchToResult(
   content: ApiResearchContent | null
 ): ResearchResult | null {
@@ -189,78 +282,133 @@ export function apiResearchToResult(
       title: insight.title,
       detail: insight.detail,
     })),
-    attractions: (content.attractions ?? []).map((attraction) => ({
-      id: attraction.id ?? null,
-      name: attraction.name,
-      category: attraction.category,
-      description: attraction.description,
-      location: attraction.location,
-      geographicZone: attraction.geographic_zone ?? null,
-      openingHours: attraction.opening_hours ?? null,
-      estimatedDuration: attraction.estimated_duration,
-      priceNote: attraction.price_note,
-      priceAmount: attraction.price_amount ?? null,
-      priceCurrency: attraction.price_currency ?? null,
-      priceScope: attraction.price_scope ?? 'per_person',
-      bestTime: attraction.best_time,
-      isDayTrip: attraction.is_day_trip ?? false,
-      rating: attraction.rating ?? null,
-      reviewCount: attraction.review_count ?? null,
-      sourceIds: attraction.source_ids ?? [],
-      sourceUrls: attraction.source_urls ?? [],
-      bookingLinks: mapExternalLinks(attraction.booking_links),
-      image: mapImageMetadata(attraction.image, attraction.name, dest),
-      confidenceStatus: attraction.confidence_status ?? 'estimated',
-    })),
-    localExperiences: (content.local_experiences ?? []).map((experience) => ({
-      id: experience.id ?? null,
-      name: experience.name,
-      category: experience.category,
-      description: experience.description,
-      location: experience.location ?? null,
-      geographicZone: experience.geographic_zone ?? null,
-      estimatedDuration: experience.estimated_duration ?? null,
-      priceNote: experience.price_note,
-      bestFor: experience.best_for,
-      isDayTrip: experience.is_day_trip ?? false,
-      rating: experience.rating ?? null,
-      reviewCount: experience.review_count ?? null,
-      sourceIds: experience.source_ids ?? [],
-      bookingLinks: mapExternalLinks(experience.booking_links),
-      image: mapImageMetadata(experience.image, experience.name, dest),
-      confidenceStatus: experience.confidence_status ?? 'estimated',
-    })),
-    restaurants: (content.restaurants ?? []).map((rest) => ({
-      id: rest.id ?? null,
-      name: rest.name,
-      cuisine: rest.cuisine ?? 'Local Cuisine',
-      area: rest.area ?? null,
-      geographicZone: rest.geographic_zone ?? null,
-      description: rest.description,
-      mealTypes: rest.meal_types ?? [],
-      priceNote: rest.price_note ?? null,
-      rating: rest.rating ?? null,
-      reviewCount: rest.review_count ?? null,
-      sourceIds: rest.source_ids ?? [],
-      bookingLinks: mapExternalLinks(rest.booking_links),
-      image: mapImageMetadata(rest.image, rest.name, dest),
-      confidenceStatus: rest.confidence_status ?? 'estimated',
-    })),
-    dayTrips: (content.day_trips ?? []).map((dt) => ({
-      id: dt.id ?? null,
-      name: dt.name,
-      region: dt.region ?? null,
-      description: dt.description,
-      distanceNote: dt.distance_note ?? null,
-      travelTimeNote: dt.travel_time_note ?? null,
-      recommendedDuration: dt.recommended_duration ?? null,
-      priceNote: dt.price_note ?? null,
-      highlights: dt.highlights ?? [],
-      sourceIds: dt.source_ids ?? [],
-      bookingLinks: mapExternalLinks(dt.booking_links),
-      image: mapImageMetadata(dt.image, dt.name, dest),
-      confidenceStatus: dt.confidence_status ?? 'estimated',
-    })),
+    attractions: (content.attractions ?? []).map((attraction) => {
+      const coords = sanitizeCoordinates(
+        attraction.latitude,
+        attraction.longitude
+      );
+      return {
+        id: attraction.id ?? null,
+        name: attraction.name,
+        category: attraction.category,
+        description: attraction.description,
+        location: attraction.location,
+        geographicZone: attraction.geographic_zone ?? null,
+        address: attraction.address ?? null,
+        latitude: coords.latitude,
+        longitude: coords.longitude,
+        coordinateSource: attraction.coordinate_source ?? null,
+        coordinateConfidence: attraction.coordinate_confidence ?? null,
+        normalizedLocation: mapNormalizedLocation(
+          attraction.normalized_location
+        ),
+        openingHours: attraction.opening_hours ?? null,
+        estimatedDuration: attraction.estimated_duration,
+        priceNote: attraction.price_note,
+        priceAmount: attraction.price_amount ?? null,
+        priceCurrency: attraction.price_currency ?? null,
+        priceScope: attraction.price_scope ?? 'per_person',
+        bestTime: attraction.best_time,
+        isDayTrip: attraction.is_day_trip ?? false,
+        rating: attraction.rating ?? null,
+        reviewCount: attraction.review_count ?? null,
+        sourceIds: attraction.source_ids ?? [],
+        sourceUrls: attraction.source_urls ?? [],
+        evidenceRefs: mapEvidenceRefs(attraction.evidence_refs),
+        bookingLinks: mapExternalLinks(attraction.booking_links),
+        image: mapImageMetadata(attraction.image, attraction.name, dest),
+        confidenceStatus: attraction.confidence_status ?? 'estimated',
+      };
+    }),
+    localExperiences: (content.local_experiences ?? []).map((experience) => {
+      const coords = sanitizeCoordinates(
+        experience.latitude,
+        experience.longitude
+      );
+      return {
+        id: experience.id ?? null,
+        name: experience.name,
+        category: experience.category,
+        description: experience.description,
+        location: experience.location ?? null,
+        geographicZone: experience.geographic_zone ?? null,
+        address: experience.address ?? null,
+        latitude: coords.latitude,
+        longitude: coords.longitude,
+        coordinateSource: experience.coordinate_source ?? null,
+        coordinateConfidence: experience.coordinate_confidence ?? null,
+        normalizedLocation: mapNormalizedLocation(
+          experience.normalized_location
+        ),
+        estimatedDuration: experience.estimated_duration ?? null,
+        priceNote: experience.price_note,
+        bestFor: experience.best_for,
+        isDayTrip: experience.is_day_trip ?? false,
+        rating: experience.rating ?? null,
+        reviewCount: experience.review_count ?? null,
+        sourceIds: experience.source_ids ?? [],
+        evidenceRefs: mapEvidenceRefs(experience.evidence_refs),
+        bookingLinks: mapExternalLinks(experience.booking_links),
+        image: mapImageMetadata(experience.image, experience.name, dest),
+        confidenceStatus: experience.confidence_status ?? 'estimated',
+      };
+    }),
+    restaurants: (content.restaurants ?? []).map((rest) => {
+      const coords = sanitizeCoordinates(rest.latitude, rest.longitude);
+      return {
+        id: rest.id ?? null,
+        name: rest.name,
+        cuisine: rest.cuisine ?? 'Local Cuisine',
+        area: rest.area ?? null,
+        geographicZone: rest.geographic_zone ?? null,
+        address: rest.address ?? null,
+        latitude: coords.latitude,
+        longitude: coords.longitude,
+        coordinateSource: rest.coordinate_source ?? null,
+        coordinateConfidence: rest.coordinate_confidence ?? null,
+        normalizedLocation: mapNormalizedLocation(rest.normalized_location),
+        description: rest.description,
+        mealTypes: rest.meal_types ?? [],
+        priceNote: rest.price_note ?? null,
+        rating: rest.rating ?? null,
+        reviewCount: rest.review_count ?? null,
+        sourceIds: rest.source_ids ?? [],
+        evidenceRefs: mapEvidenceRefs(rest.evidence_refs),
+        bookingLinks: mapExternalLinks(rest.booking_links),
+        informationalLinks: mapExternalLinks(rest.informational_links),
+        openingHours: rest.opening_hours ?? null,
+        priceTier: rest.price_tier ?? null,
+        affordabilityStatus: rest.affordability_status ?? null,
+        dietaryTags: rest.dietary_tags ?? [],
+        image: mapImageMetadata(rest.image, rest.name, dest),
+        confidenceStatus: rest.confidence_status ?? 'estimated',
+      };
+    }),
+    dayTrips: (content.day_trips ?? []).map((dt) => {
+      const coords = sanitizeCoordinates(dt.latitude, dt.longitude);
+      return {
+        id: dt.id ?? null,
+        name: dt.name,
+        region: dt.region ?? null,
+        address: dt.address ?? null,
+        latitude: coords.latitude,
+        longitude: coords.longitude,
+        coordinateSource: dt.coordinate_source ?? null,
+        coordinateConfidence: dt.coordinate_confidence ?? null,
+        normalizedLocation: mapNormalizedLocation(dt.normalized_location),
+        description: dt.description,
+        distanceNote: dt.distance_note ?? null,
+        travelTimeNote: dt.travel_time_note ?? null,
+        recommendedDuration: dt.recommended_duration ?? null,
+        priceNote: dt.price_note ?? null,
+        highlights: dt.highlights ?? [],
+        sourceIds: dt.source_ids ?? [],
+        evidenceRefs: mapEvidenceRefs(dt.evidence_refs),
+        bookingLinks: mapExternalLinks(dt.booking_links),
+        image: mapImageMetadata(dt.image, dt.name, dest),
+        confidenceStatus: dt.confidence_status ?? 'estimated',
+      };
+    }),
     transportation: {
       overview: content.transportation?.overview ?? '',
       options: (content.transportation?.options ?? []).map((option) => ({
@@ -269,6 +417,7 @@ export function apiResearchToResult(
         costEstimate: option.cost_estimate,
         tips: option.tips,
         sourceIds: option.source_ids ?? [],
+        evidenceRefs: mapEvidenceRefs(option.evidence_refs),
       })),
       routes: (content.transportation?.routes ?? []).map((route) => ({
         id: route.id ?? null,
@@ -293,6 +442,7 @@ export function apiResearchToResult(
         listingUrl: route.listing_url ?? null,
         sourceIds: route.source_ids ?? [],
         sourceUrls: route.source_urls ?? [],
+        evidenceRefs: mapEvidenceRefs(route.evidence_refs),
         bookingLinks: mapExternalLinks(route.booking_links),
         lastResearchedAt: route.last_researched_at ?? null,
         confidenceStatus: route.confidence_status ?? 'estimated',
@@ -313,6 +463,7 @@ export function apiResearchToResult(
         isApproximate: tr.is_approximate ?? true,
         sourceIds: tr.source_ids ?? [],
         sourceUrls: tr.source_urls ?? [],
+        evidenceRefs: mapEvidenceRefs(tr.evidence_refs),
         bookingLinks: mapExternalLinks(tr.booking_links),
         lastResearchedAt: tr.last_researched_at ?? null,
       })),
@@ -325,16 +476,22 @@ export function apiResearchToResult(
         priceRange: area.price_range,
         bestFor: area.best_for,
         sourceIds: area.source_ids ?? [],
+        evidenceRefs: mapEvidenceRefs(area.evidence_refs),
         bookingLinks: mapExternalLinks(area.booking_links),
       })),
-      hotels: (content.accommodation?.hotels ?? []).map((h) => ({
-        id: h.id ?? null,
-        name: h.name,
-        area: h.area ?? null,
-        address: h.address ?? null,
-        latitude: h.latitude ?? null,
-        longitude: h.longitude ?? null,
-        accommodationType: h.accommodation_type ?? 'Hotel',
+      hotels: (content.accommodation?.hotels ?? []).map((h) => {
+        const coords = sanitizeCoordinates(h.latitude, h.longitude);
+        return {
+          id: h.id ?? null,
+          name: h.name,
+          area: h.area ?? null,
+          address: h.address ?? null,
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+          coordinateSource: h.coordinate_source ?? null,
+          coordinateConfidence: h.coordinate_confidence ?? null,
+          normalizedLocation: mapNormalizedLocation(h.normalized_location),
+          accommodationType: h.accommodation_type ?? 'Hotel',
         description: h.description ?? null,
         amenities: h.amenities ?? [],
         roomInfo: h.room_info ?? null,
@@ -379,7 +536,9 @@ export function apiResearchToResult(
         isSelected: h.is_selected ?? false,
         sourceIds: h.source_ids ?? [],
         sourceUrls: h.source_urls ?? [],
-      })),
+        evidenceRefs: mapEvidenceRefs(h.evidence_refs),
+        };
+      }),
       tiers: (content.accommodation?.tiers ?? []).map((t) => ({
         tier: t.tier,
         label: t.label,
@@ -417,10 +576,13 @@ export function apiResearchToResult(
       bestTimeToVisit: content.practical_info?.best_time_to_visit ?? null,
       packing: content.practical_info?.packing ?? null,
       sourceIds: content.practical_info?.source_ids ?? [],
+      evidenceRefs: mapEvidenceRefs(content.practical_info?.evidence_refs),
     },
     budget: {
       currency: content.budget?.currency ?? null,
       totalEstimate: content.budget?.total_estimate ?? null,
+      verifiedSubtotal: content.budget?.verified_subtotal ?? null,
+      estimatedSubtotal: content.budget?.estimated_subtotal ?? null,
       perPersonEstimate: content.budget?.per_person_estimate ?? null,
       breakdown: (content.budget?.breakdown ?? []).map((item) => ({
         category: item.category,
@@ -428,6 +590,12 @@ export function apiResearchToResult(
         amountMin: item.amount_min ?? null,
         amountMax: item.amount_max ?? null,
         currency: item.currency ?? content.budget?.currency ?? null,
+        originalAmount: item.original_amount ?? null,
+        originalCurrency: item.original_currency ?? null,
+        convertedAmount: item.converted_amount ?? null,
+        fxRate: item.fx_rate ?? null,
+        fxRateDate: item.fx_rate_date ?? null,
+        conversionStatus: item.conversion_status ?? null,
         scope: item.scope ?? 'one_time',
         isMissing: item.is_missing ?? false,
         note: item.note,
@@ -439,6 +607,8 @@ export function apiResearchToResult(
         priceSource: item.price_source ?? null,
         confidenceStatus: item.confidence_status ?? null,
         sourceUrl: item.source_url ?? null,
+        sourceIds: item.source_ids ?? [],
+        evidenceRefs: mapEvidenceRefs(item.evidence_refs),
         calculationLabel: item.calculation_label ?? null,
         assumptionNote: item.assumption_note ?? null,
       })),
@@ -453,6 +623,10 @@ export function apiResearchToResult(
       withinBudget: content.budget?.within_budget ?? null,
       completenessStatus: content.budget?.completeness_status ?? 'partial',
       missingCategories: content.budget?.missing_categories ?? [],
+      unpricedCategories: content.budget?.unpriced_categories ?? [],
+      unconvertedCategories: content.budget?.unconverted_categories ?? [],
+      hasStaleFx: content.budget?.has_stale_fx ?? false,
+      fxDisclaimer: content.budget?.fx_disclaimer ?? null,
       remainingBudget: content.budget?.remaining_budget ?? null,
       shortfallAmount: content.budget?.shortfall_amount ?? null,
       accommodationEstimate: content.budget?.accommodation_estimate ?? null,
@@ -467,17 +641,8 @@ export function apiResearchToResult(
       travellers: content.budget?.travellers ?? null,
       unconvertedCurrencies: content.budget?.unconverted_currencies ?? {},
     },
-    sources: (content.sources ?? []).map((source) => ({
-      id: source.id,
-      title: source.title,
-      url: source.url,
-      domain: source.domain,
-      category: source.category,
-      confidence: source.confidence ?? 0.8,
-      verification: source.verification ?? 'unverified',
-      retrievedAt: source.retrieved_at,
-      section: source.section,
-    })),
+    sources: (content.sources ?? []).map(mapEvidenceSource),
+    evidenceRefs: mapEvidenceRefs(content.evidence_refs),
     destinationImage: mapImageMetadata(content.destination_image, dest),
     categoryStatuses: (content.category_statuses ?? []).map((c) => ({
       category: c.category,
@@ -496,6 +661,15 @@ export function apiResearchToResult(
     completenessStatus: content.completeness_status ?? 'complete',
     researchNotes: content.research_notes ?? [],
     lastResearchedAt: content.last_researched_at ?? null,
+    destinationHierarchy: mapNormalizedLocation(content.destination_hierarchy),
+    confirmedDestinations: content.confirmed_destinations ?? [],
+    suggestedDestinations: (content.suggested_destinations ?? [])
+      .map((s) => mapNormalizedLocation(s))
+      .filter((s): s is NormalizedLocation => s !== null),
+    requiresDestinationSpecificity:
+      content.requires_destination_specificity ?? false,
+    specificityMessage: content.specificity_message ?? null,
+    destinationScopeMode: content.destination_scope_mode ?? 'auto',
     schemaVersion: content.schema_version ?? '1.0',
     pricingDisclaimer: content.pricing_disclaimer ?? '',
   };

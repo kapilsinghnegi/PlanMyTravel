@@ -17,7 +17,9 @@ def test_parse_duration_minutes() -> None:
 
 
 def test_parse_cost_estimate() -> None:
-    assert _parse_cost_estimate("$25 per ticket") == 25.0
+    assert _parse_cost_estimate("USD 25 per ticket") == 25.0
+    assert _parse_cost_estimate("$25 per ticket", context_currency="USD") == 25.0
+    assert _parse_cost_estimate("$25 per ticket") is None
     assert _parse_cost_estimate("€15") == 15.0
     assert _parse_cost_estimate("Free entry") == 0.0
     assert _parse_cost_estimate("No admission fee") == 0.0

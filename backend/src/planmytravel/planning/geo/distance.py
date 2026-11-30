@@ -16,6 +16,8 @@ class DistanceCalculator:
         """Validate latitude and longitude values."""
         if lat is None or lon is None:
             return False
+        if isinstance(lat, bool) or isinstance(lon, bool):
+            return False
         if not (isinstance(lat, (int, float)) and isinstance(lon, (int, float))):
             return False
         if math.isnan(lat) or math.isnan(lon) or math.isinf(lat) or math.isinf(lon):

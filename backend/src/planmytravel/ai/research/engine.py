@@ -25,19 +25,37 @@ from planmytravel.planning.budget import (
     reconcile_macro_budget_items,
     resolve_stay_parameters,
 )
+from planmytravel.planning.evidence import (
+    build_entity_evidence_refs,
+    coerce_evidence_source,
+    index_evidence_snippets,
+    resolve_valid_source_ids,
+    validate_evidence_refs,
+)
+from planmytravel.planning.geo.hierarchy import resolve_destination_scope
 from planmytravel.planning.image_validation import validate_remote_image_url
 from planmytravel.planning.images import ImageEnricher
+from planmytravel.planning.money import FXRateTable
 from planmytravel.planning.zones import normalize_place_identity
+from planmytravel.schemas.evidence import (
+    EvidenceClaimType,
+    EvidenceCoverageStatus,
+    EvidenceRef,
+    EvidenceSource,
+    EvidenceTrustLevel,
+)
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import (
     Accommodation,
     BookingCategoryState,
+    BookingPriceStatus,
     BudgetBreakdownItem,
     BudgetCompleteness,
     BudgetDraft,
     BudgetEstimate,
     BudgetFitStatus,
     CategoryResearchStatus,
+    DataConfidence,
     HotelOption,
     ImageMetadataSchema,
     PracticalInfo,
@@ -46,6 +64,7 @@ from planmytravel.schemas.research import (
     ResearchContent,
     ResearchDraft,
     ResearchSource,
+    SourceUsage,
     StatedBudget,
     SynthesisStatus,
     Transportation,
@@ -68,6 +87,7 @@ def assemble_research(
     research_notes: list[str] | None = None,
     cost_evidence: bool = True,
     evidence: list[dict[str, Any]] | None = None,
+    fx_rates: FXRateTable | None = None,
 ) -> ResearchContent:
     """Assemble only source-backed, schema-validated, normalized research output.
 
@@ -76,8 +96,26 @@ def assemble_research(
     """
     now = datetime.now(UTC)
     valid_ids = {source.id for source in sources}
-    source_map = {source.id: source for source in sources}
     _apply_source_usage(draft, sources)
+    enriched_sources: list[ResearchSource] = []
+    for src in sources:
+        canon = coerce_evidence_source(src)
+        if canon is not None:
+            enriched_sources.append(
+                src.model_copy(
+                    update={
+                        "publisher": canon.publisher,
+                        "source_type": canon.source_type,
+                        "trust_level": canon.trust_level,
+                        "published_at": canon.published_at,
+                        "content_hash": canon.content_hash,
+                    }
+                )
+            )
+        else:
+            enriched_sources.append(src)
+    sources = enriched_sources
+    source_map = {source.id: source for source in sources}
 
     destination = requirements.destination or draft.destination
     enricher = ImageEnricher(allow_category_fallback=False)
@@ -100,9 +138,9 @@ def assemble_research(
         for dt_opt in draft.day_trips
     ][:6]
 
-    budget_currency = draft.budget.currency or (
+    budget_currency = (
         requirements.budget.currency if requirements.budget else None
-    )
+    ) or draft.budget.currency
 
     normalized_attractions = normalize_attractions(
         filtered_attractions,
@@ -112,6 +150,7 @@ def assemble_research(
         default_currency=budget_currency,
         now=now,
         enricher=enricher,
+        fx_rates=fx_rates,
     )
     attraction_identities = {normalize_place_identity(a.name) for a in normalized_attractions}
     normalized_experiences = normalize_experiences(
@@ -123,22 +162,28 @@ def assemble_research(
         default_currency=budget_currency,
         now=now,
         enricher=enricher,
+        fx_rates=fx_rates,
     )
     normalized_restaurants = normalize_restaurants(
         filtered_restaurants,
         destination=destination,
         source_map=source_map,
         evidence=evidence,
+        default_currency=budget_currency,
         now=now,
         enricher=enricher,
+        fx_rates=fx_rates,
+        requirements=requirements,
     )
     normalized_day_trips = normalize_day_trips(
         filtered_day_trips,
         destination=destination,
         source_map=source_map,
         evidence=evidence,
+        default_currency=budget_currency,
         now=now,
         enricher=enricher,
+        fx_rates=fx_rates,
     )
 
     filtered_areas = [
@@ -240,6 +285,7 @@ def assemble_research(
         has_cost_evidence=cost_evidence,
         hotels=normalized_hotels,
         routes=normalized_routes,
+        fx_rates=fx_rates,
     )
     stay = resolve_stay_parameters(
         days=requirements.duration_days,
@@ -257,6 +303,7 @@ def assemble_research(
         stay=stay,
         other_expenses_total=other_total,
         core_other_complete=core_other_ok,
+        fx_rates=fx_rates,
     )
     payload["accommodation"] = draft.accommodation.model_copy(
         update={
@@ -268,8 +315,29 @@ def assemble_research(
         }
     )
     payload["budget"] = _attach_accommodation_range_to_budget(
-        assembled_budget, hotels=tiered_hotels, tiers=tier_summaries, recommended_tier=rec_tier
+        assembled_budget,
+        hotels=tiered_hotels,
+        tiers=tier_summaries,
+        recommended_tier=rec_tier,
+        fx_rates=fx_rates,
     )
+
+    scope = resolve_destination_scope(
+        destination,
+        confirmed_destinations=requirements.confirmed_destinations,
+        scope_mode=requirements.destination_scope_mode,
+        research_data={
+            "attractions": [item.model_dump() for item in normalized_attractions],
+            "local_experiences": [item.model_dump() for item in normalized_experiences],
+            "day_trips": [item.model_dump() for item in normalized_day_trips],
+            "highlights": payload["highlights"],
+        },
+    )
+    confirmed_names = [
+        loc.name
+        for loc in scope.confirmed_locations
+        if loc.location_type in ("city", "locality", "venue")
+    ]
 
     provisional = ResearchContent(
         **payload,
@@ -280,6 +348,17 @@ def assemble_research(
         synthesis_status=synthesis_status,
         research_notes=[note for note in (research_notes or []) if note.strip()][:8],
         last_researched_at=now,
+        destination_hierarchy=scope.primary,
+        confirmed_destinations=confirmed_names,
+        suggested_destinations=scope.suggested_locations,
+        requires_destination_specificity=scope.requires_specificity,
+        specificity_message=scope.specificity_message,
+        destination_scope_mode=scope.scope_mode,
+    )
+    provisional = attach_research_evidence_refs(
+        provisional,
+        evidence=evidence,
+        source_usage=draft.source_usage,
     )
     full_statuses = compute_category_statuses(provisional, now=now)
     overall_completeness = compute_overall_completeness(
@@ -320,6 +399,11 @@ def build_incomplete_research(
         areas=[],
         requirements=requirements,
         stay=stay,
+    )
+    scope = resolve_destination_scope(
+        destination,
+        confirmed_destinations=requirements.confirmed_destinations,
+        scope_mode=requirements.destination_scope_mode,
     )
     content = ResearchContent(
         destination=destination,
@@ -372,6 +456,16 @@ def build_incomplete_research(
         else ResearchCompletenessStatus.FAILED,
         research_notes=notes[:8],
         last_researched_at=now,
+        destination_hierarchy=scope.primary,
+        confirmed_destinations=[
+            loc.name
+            for loc in scope.confirmed_locations
+            if loc.location_type in ("city", "locality", "venue")
+        ],
+        suggested_destinations=scope.suggested_locations,
+        requires_destination_specificity=scope.requires_specificity,
+        specificity_message=scope.specificity_message,
+        destination_scope_mode=scope.scope_mode,
     )
     statuses = compute_category_statuses(content, now=now)
     return content.model_copy(
@@ -446,6 +540,7 @@ def _assemble_budget(
     has_cost_evidence: bool,
     hotels: list[HotelOption] = (),  # type: ignore[assignment]
     routes: list[TransportRouteOption] = (),  # type: ignore[assignment]
+    fx_rates: FXRateTable | None = None,
 ) -> tuple[BudgetEstimate, str | None]:
     stated: StatedBudget | None = None
     if (
@@ -472,144 +567,161 @@ def _assemble_budget(
     days = stay.days
     travellers = stay.travellers
     primary_currency = (
-        draft.currency
-        or (stated.currency if stated else None)
+        (stated.currency if stated else None)
+        or draft.currency
         or next((b.currency for b in draft.breakdown if b.currency), None)
-        or next((h.price_currency for h in hotels if h.price_currency), None)
+        or next((h.currency for h in hotels if h.currency), None)
         or next((r.price_currency for r in routes if r.price_currency), None)
     )
 
     notes: list[str] = []
     notes.extend(_budget_consistency_notes(draft, stay=stay))
 
-    has_explicit_hotel = any(h.is_selected for h in hotels)
-    has_explicit_route = any(r.is_selected for r in routes)
-
+    raw_breakdown_dicts = [
+        {**b.model_dump(mode="python"), "currency": b.currency or draft.currency}
+        for b in draft.breakdown
+    ]
     normalized_items, selection_notes, _ = reconcile_macro_budget_items(
         stay=stay,
         primary_currency=primary_currency,
-        raw_breakdown=[b.model_dump(mode="python") for b in draft.breakdown],
+        raw_breakdown=raw_breakdown_dicts,
         hotels=[h.model_dump(mode="python") for h in hotels],
         routes=[r.model_dump(mode="python") for r in routes],
         skip_activities=False,
         allow_routes_without_origin=True,
         departure_location=requirements.departure_location,
+        fx_rates=fx_rates,
     )
 
-    reconciled_breakdown: list[BudgetBreakdownItem] = []
-    breakdown_sum = 0.0
-    same_currency_count = 0
-
-    for item in normalized_items:
-        if (
-            not item.is_missing
-            and item.total_amount is not None
-            and primary_currency
-            and item.currency.upper() == primary_currency.upper()
-        ):
-            breakdown_sum += item.total_amount
-            same_currency_count += 1
-
-        try:
-            item_scope = PriceScope(item.scope)
-        except ValueError:
-            item_scope = PriceScope.UNKNOWN if item.is_missing else PriceScope.FIXED_TOTAL
-
-        reconciled_breakdown.append(
-            BudgetBreakdownItem(
-                category=item.label,
-                amount=round(item.total_amount, 2)
-                if (not item.is_missing and item.total_amount is not None)
-                else None,
-                currency=item.currency or primary_currency,
-                scope=item_scope,
-                is_missing=item.is_missing,
-                note=item.note,
-                pricing_basis=item.pricing_basis,
-                unit_amount=(round(item.unit_amount, 2) if item.unit_amount is not None else None),
-                nights=item.nights,
-                rooms=item.rooms,
-                travellers=item.travellers,
-                price_source=item.price_source,
-                calculation_label=item.calculation_label,
-                assumption_note=item.assumption_note,
-            )
-        )
-
-    # Reconcile total_estimate when multi-category breakdown sums cleanly or raw total is absent
-    effective_total = draft.total_estimate
-    if (has_explicit_hotel or has_explicit_route or same_currency_count >= 2) and breakdown_sum > 0:
-        if effective_total is None or abs(effective_total - breakdown_sum) > 1.0:
-            effective_total = round(breakdown_sum, 2)
-    elif effective_total is None and same_currency_count >= 1 and breakdown_sum > 0:
-        effective_total = round(breakdown_sum, 2)
-
-    effective_per_person = draft.per_person_estimate
-    if effective_total is not None and travellers > 0:
-        if (
-            has_explicit_hotel
-            or has_explicit_route
-            or same_currency_count >= 2
-            or effective_per_person is None
-        ):
-            effective_per_person = round(effective_total / travellers, 2)
-
-    # Run authoritative completeness analysis
+    require_accommodation = (
+        stay.days > 1
+        or (requirements.duration_nights or 0) >= 1
+        or bool(requirements.accommodation_preference)
+        or any(h.is_selected for h in hotels)
+    )
     analysis = (
         BudgetAggregationService.aggregate(
             line_items=normalized_items,
             primary_currency=primary_currency or "USD",
-            budget_limit=stated.amount
-            if (stated and stated.currency == primary_currency)
-            else None,
+            budget_limit=stated.amount if stated else None,
             budget_basis=stated.basis if stated else None,
             days=days,
             travellers=travellers,
-            require_accommodation=True,
+            require_accommodation=require_accommodation,
             require_arrival_transport=bool(requirements.departure_location),
+            fx_rates=fx_rates,
         )
         if normalized_items and primary_currency
         else None
     )
 
-    within_budget: bool | None = None
+    reconciled_breakdown: list[BudgetBreakdownItem] = []
+    if analysis is not None:
+        for b_cat in analysis.breakdown:
+            try:
+                b_scope = PriceScope(b_cat.scope)
+            except ValueError:
+                b_scope = PriceScope.UNKNOWN if b_cat.is_missing else PriceScope.FIXED_TOTAL
+            reconciled_breakdown.append(
+                BudgetBreakdownItem(
+                    category=b_cat.category,
+                    amount=round(b_cat.amount, 2) if not b_cat.is_missing else None,
+                    currency=b_cat.currency,
+                    scope=b_scope,
+                    is_missing=b_cat.is_missing,
+                    note=b_cat.note,
+                    pricing_basis=b_cat.pricing_basis,
+                    unit_amount=(
+                        round(b_cat.unit_amount, 2) if b_cat.unit_amount is not None else None
+                    ),
+                    nights=b_cat.nights,
+                    rooms=b_cat.rooms,
+                    travellers=b_cat.travellers,
+                    price_source=b_cat.price_source,
+                    calculation_label=b_cat.calculation_label,
+                    assumption_note=b_cat.assumption_note,
+                    original_amount=b_cat.original_amount,
+                    original_currency=b_cat.original_currency,
+                    converted_amount=b_cat.converted_amount,
+                    fx_rate=b_cat.fx_rate,
+                    fx_rate_date=b_cat.fx_rate_date,
+                    fx_provider=b_cat.fx_provider,
+                    conversion_status=b_cat.conversion_status,
+                    source_ids=list(b_cat.source_ids),
+                    source_url=b_cat.source_url,
+                )
+            )
+
+    has_priced_items = any(not i.is_missing and i.amount is not None for i in reconciled_breakdown)
+    effective_total: float | None = (
+        analysis.total_cost if analysis is not None and has_priced_items else None
+    )
+    if effective_total is None and draft.total_estimate is not None:
+        if primary_currency == draft.currency:
+            effective_total = draft.total_estimate
+
+    effective_per_person: float | None = (
+        round(effective_total / travellers, 2)
+        if effective_total is not None and travellers > 0
+        else None
+    )
+
+    within_budget: bool | None = analysis.is_within_budget if analysis else None
     completeness = (
         BudgetCompleteness(analysis.completeness_status)
         if analysis is not None
         else BudgetCompleteness.INCOMPLETE
     )
     missing_categories = list(analysis.missing_categories) if analysis else []
-    remaining_budget: float | None = None
+    remaining_budget: float | None = analysis.remaining_budget if analysis else None
+    unconverted = analysis.unconverted_currencies if analysis else {}
+    unconverted_cats = list(analysis.unconverted_categories) if analysis else []
+    has_stale_fx = bool(analysis.has_stale_fx) if analysis else False
 
-    if stated is not None and primary_currency == stated.currency:
-        if effective_total is not None:
-            allowed = stated.amount
-            if stated.basis == "per_person":
-                allowed *= travellers
-            if effective_total > allowed:
-                within_budget = False
-                notes.append(
-                    f"The estimated total of {effective_total:.0f} "
-                    f"{primary_currency} is above your stated budget of "
-                    f"{stated.amount:.0f} {stated.currency}. "
-                    "Consider adjusting the scope, duration or accommodation level."
-                )
-            elif completeness == BudgetCompleteness.INCOMPLETE and len(draft.breakdown) >= 2:
-                # Guard completeness when core lodging or dining categories are absent
-                within_budget = None
-                remaining_budget = None
-                notes.append(
-                    f"Cost estimate is incomplete (missing: {', '.join(missing_categories)}); "
-                    "budget comparison cannot be fully verified yet."
+    shortfall: float | None = None
+    if effective_total is None or not has_priced_items:
+        fit_status = BudgetFitStatus.INSUFFICIENT_EVIDENCE
+    elif analysis is not None:
+        if analysis.budget_fit_status == "over_budget" and stated is not None:
+            fit_status = BudgetFitStatus.OVER_BUDGET
+            allowed_limit = stated.amount * (travellers if stated.basis == "per_person" else 1)
+            shortfall = max(0.0, round(effective_total - allowed_limit, 2))
+        elif analysis.budget_fit_status == "conversion_unavailable":
+            fit_status = BudgetFitStatus.CONVERSION_UNAVAILABLE
+        elif analysis.budget_fit_status == "stale_fx":
+            fit_status = BudgetFitStatus.STALE_FX
+        elif analysis.budget_fit_status == "incomplete_estimate":
+            fit_status = BudgetFitStatus.INCOMPLETE_ESTIMATE
+        elif analysis.budget_fit_status == "within_budget":
+            if stated is not None:
+                allowed_limit = stated.amount * (travellers if stated.basis == "per_person" else 1)
+                fit_status = (
+                    BudgetFitStatus.NEAR_BUDGET
+                    if allowed_limit > 0 and (effective_total / allowed_limit) >= 0.90
+                    else BudgetFitStatus.WITHIN_BUDGET
                 )
             else:
-                within_budget = True
-                remaining_budget = round(allowed - effective_total, 2)
-    elif stated is not None and primary_currency is not None:
+                fit_status = BudgetFitStatus.WITHIN_BUDGET
+        elif analysis.budget_fit_status == "estimated_within_budget":
+            if stated is not None:
+                allowed_limit = stated.amount * (travellers if stated.basis == "per_person" else 1)
+                fit_status = (
+                    BudgetFitStatus.NEAR_BUDGET
+                    if allowed_limit > 0 and (effective_total / allowed_limit) >= 0.90
+                    else BudgetFitStatus.ESTIMATED_WITHIN_BUDGET
+                )
+            else:
+                fit_status = BudgetFitStatus.ESTIMATED_WITHIN_BUDGET
+        else:
+            fit_status = BudgetFitStatus.INCOMPLETE_ESTIMATE
+    else:
+        fit_status = BudgetFitStatus.INSUFFICIENT_EVIDENCE
+
+    if unconverted:
         notes.append(
-            f"Estimates are in {primary_currency}, while your stated budget is in "
-            f"{stated.currency}. Currency conversion was not applied, so the budget "
-            "comparison is not exact."
+            "Currency conversion was not available for foreign amounts "
+            f"({', '.join(sorted(unconverted))}); unconverted categories remain excluded from "
+            "the trip-currency total."
         )
 
     if effective_total is None and draft.breakdown:
@@ -645,29 +757,6 @@ def _assemble_budget(
     )
     acc_estimate = acc_item.amount if acc_item else None
 
-    unconverted = analysis.unconverted_currencies if analysis else {}
-    has_priced_items = any(not i.is_missing and i.amount is not None for i in reconciled_breakdown)
-    shortfall: float | None = None
-    if effective_total is None or not has_priced_items:
-        fit_status = BudgetFitStatus.INSUFFICIENT_EVIDENCE
-    elif within_budget is False and stated is not None and primary_currency == stated.currency:
-        fit_status = BudgetFitStatus.OVER_BUDGET
-        allowed_limit = stated.amount * (stay.travellers if stated.basis == "per_person" else 1)
-        shortfall = max(0.0, round(effective_total - allowed_limit, 2))
-    elif unconverted or completeness == BudgetCompleteness.INCOMPLETE:
-        fit_status = BudgetFitStatus.INCOMPLETE_ESTIMATE
-    elif within_budget is True and stated is not None and primary_currency == stated.currency:
-        allowed_limit = stated.amount * (stay.travellers if stated.basis == "per_person" else 1)
-        fit_status = (
-            BudgetFitStatus.NEAR_BUDGET
-            if allowed_limit > 0 and (effective_total / allowed_limit) >= 0.90
-            else BudgetFitStatus.WITHIN_BUDGET
-        )
-    elif completeness == BudgetCompleteness.COMPLETE:
-        fit_status = BudgetFitStatus.WITHIN_BUDGET
-    else:
-        fit_status = BudgetFitStatus.INCOMPLETE_ESTIMATE
-
     suggestions = list(analysis.suggestions[:6]) if analysis else []
     if fit_status == BudgetFitStatus.OVER_BUDGET and not suggestions:
         suggestions = [
@@ -700,6 +789,13 @@ def _assemble_budget(
             rooms=stay.rooms,
             travellers=stay.travellers,
             unconverted_currencies=unconverted,
+            verified_subtotal=analysis.verified_subtotal if analysis else None,
+            estimated_subtotal=analysis.estimated_subtotal if analysis else None,
+            unpriced_categories=missing_categories,
+            unconverted_categories=unconverted_cats,
+            has_stale_fx=has_stale_fx,
+            fx_disclaimer=analysis.fx_disclaimer if analysis else None,
+            fx_rates_used=list(analysis.fx_rates_used) if analysis else [],
         ),
         selection_note,
     )
@@ -741,34 +837,57 @@ def _attach_accommodation_range_to_budget(
     hotels: list[HotelOption],
     tiers: list[Any],
     recommended_tier: Any,
+    fx_rates: FXRateTable | None = None,
 ) -> BudgetEstimate:
+    target_curr = budget.currency
+
+    def _to_target(val: float | None, curr: str | None) -> float | None:
+        if val is None:
+            return None
+        if not target_curr or not curr or curr.upper() == target_curr.upper():
+            return val
+        if fx_rates is not None:
+            conv = fx_rates.convert(val, curr, target_curr)
+            if conv.converted_amount is not None:
+                return float(conv.converted_amount)
+        return None
+
     selected_hotel = next(
         (h for h in hotels if h.is_selected and h.total_stay_price is not None), None
     )
     if selected_hotel is not None:
-        return budget.model_copy(
-            update={
-                "accommodation_estimate": selected_hotel.total_stay_price,
-                "accommodation_estimate_min": (
-                    selected_hotel.total_stay_price_min or selected_hotel.total_stay_price
-                ),
-                "accommodation_estimate_max": (
-                    selected_hotel.total_stay_price_max or selected_hotel.total_stay_price
-                ),
-            }
+        conv_stay = _to_target(selected_hotel.total_stay_price, selected_hotel.currency)
+        conv_min = _to_target(
+            selected_hotel.total_stay_price_min or selected_hotel.total_stay_price,
+            selected_hotel.currency,
         )
+        conv_max = _to_target(
+            selected_hotel.total_stay_price_max or selected_hotel.total_stay_price,
+            selected_hotel.currency,
+        )
+        if conv_stay is not None:
+            return budget.model_copy(
+                update={
+                    "accommodation_estimate": conv_stay,
+                    "accommodation_estimate_min": conv_min or conv_stay,
+                    "accommodation_estimate_max": conv_max or conv_stay,
+                }
+            )
     rec_summary = next((t for t in tiers if t.tier == recommended_tier), None)
     if rec_summary and rec_summary.total_stay_min is not None:
-        stay_max = rec_summary.total_stay_max or rec_summary.total_stay_min
-        return budget.model_copy(
-            update={
-                "accommodation_estimate": (
-                    budget.accommodation_estimate or rec_summary.total_stay_min
-                ),
-                "accommodation_estimate_min": rec_summary.total_stay_min,
-                "accommodation_estimate_max": stay_max,
-            }
+        stay_min = _to_target(rec_summary.total_stay_min, rec_summary.currency)
+        stay_max = _to_target(
+            rec_summary.total_stay_max or rec_summary.total_stay_min,
+            rec_summary.currency,
         )
+        if stay_min is not None:
+            return budget.model_copy(
+                update={
+                    "accommodation_estimate": (budget.accommodation_estimate or stay_min),
+                    "accommodation_estimate_min": stay_min,
+                    "accommodation_estimate_max": stay_max or stay_min,
+                }
+            )
     return budget
 
 
@@ -778,6 +897,7 @@ def apply_booking_selection(
     *,
     hotel_id: str | None = None,
     route_id: str | None = None,
+    fx_rates: FXRateTable | None = None,
 ) -> ResearchContent:
     """Update selected hotel/route flags and recompute reconciled research budget cleanly."""
     updated_hotels = [
@@ -814,8 +934,18 @@ def apply_booking_selection(
                 price_source=item.price_source,
                 confidence_status=item.confidence_status,
                 source_url=item.source_url,
+                source_ids=list(item.source_ids),
+                evidence_refs=list(item.evidence_refs),
                 calculation_label=item.calculation_label,
                 assumption_note=item.assumption_note,
+                original_amount=item.original_amount,
+                original_currency=item.original_currency,
+                converted_amount=item.converted_amount,
+                fx_rate=item.fx_rate,
+                fx_rate_date=item.fx_rate_date,
+                fx_provider=item.fx_provider,
+                conversion_status=item.conversion_status,
+                canonical_money=item.canonical_money,
             )
             for item in content.budget.breakdown
         ],
@@ -827,6 +957,7 @@ def apply_booking_selection(
         has_cost_evidence=True,
         hotels=updated_hotels,
         routes=updated_routes,
+        fx_rates=fx_rates,
     )
     stay = resolve_stay_parameters(
         days=requirements.duration_days,
@@ -844,27 +975,33 @@ def apply_booking_selection(
         stay=stay,
         other_expenses_total=other_total,
         core_other_complete=core_other_ok,
+        fx_rates=fx_rates,
     )
     recomputed_budget = _attach_accommodation_range_to_budget(
         recomputed_budget,
         hotels=tiered_hotels,
         tiers=tier_summaries,
         recommended_tier=rec_tier,
+        fx_rates=fx_rates,
     )
-    return content.model_copy(
-        update={
-            "accommodation": content.accommodation.model_copy(
-                update={
-                    "hotels": tiered_hotels,
-                    "tiers": tier_summaries,
-                    "recommended_tier": rec_tier,
-                    "tier_recommendation_reason": tier_reason,
-                }
-            ),
-            "transportation": content.transportation.model_copy(update={"routes": updated_routes}),
-            "budget": recomputed_budget,
-            "booking_selection_note": selection_note,
-        }
+    return attach_research_evidence_refs(
+        content.model_copy(
+            update={
+                "accommodation": content.accommodation.model_copy(
+                    update={
+                        "hotels": tiered_hotels,
+                        "tiers": tier_summaries,
+                        "recommended_tier": rec_tier,
+                        "tier_recommendation_reason": tier_reason,
+                    }
+                ),
+                "transportation": content.transportation.model_copy(
+                    update={"routes": updated_routes}
+                ),
+                "budget": recomputed_budget,
+                "booking_selection_note": selection_note,
+            }
+        )
     )
 
 
@@ -1200,6 +1337,7 @@ def merge_sources(
     """Merge new sources with existing sources cleanly, remapping new ``S#`` IDs."""
     merged: list[ResearchSource] = list(existing)
     by_url: dict[str, str] = {src.url: src.id for src in existing}
+    existing_ids: set[str] = {src.id for src in existing}
     next_num = 1
     for src in existing:
         if src.id.startswith("S") and src.id[1:].isdigit():
@@ -1213,12 +1351,524 @@ def merge_sources(
         if len(merged) >= max_sources:
             id_map[src.id] = src.id
             continue
-        assigned_id = f"S{next_num}"
-        next_num += 1
+        if (
+            src.id
+            and src.id not in existing_ids
+            and not (src.id.startswith("S") and src.id[1:].isdigit())
+        ):
+            assigned_id = src.id
+        else:
+            assigned_id = f"S{next_num}"
+            next_num += 1
+        existing_ids.add(assigned_id)
         by_url[src.url] = assigned_id
         id_map[src.id] = assigned_id
         merged.append(src.model_copy(update={"id": assigned_id}))
     return merged, id_map
+
+
+def remap_content_source_ids(content: ResearchContent, id_map: dict[str, str]) -> ResearchContent:
+    """Remap source_ids and EvidenceRef.source_id cleanly after source merging."""
+    if not id_map:
+        return content
+
+    def _map_ids(ids: list[str]) -> list[str]:
+        out: list[str] = []
+        for sid in ids:
+            mapped = id_map.get(sid, sid)
+            if mapped not in out:
+                out.append(mapped)
+        return out
+
+    def _map_refs(refs: list[EvidenceRef]) -> list[EvidenceRef]:
+        return [
+            r.model_copy(update={"source_id": id_map.get(r.source_id, r.source_id)})
+            if r.source_id
+            else r
+            for r in refs
+        ]
+
+    return content.model_copy(
+        update={
+            "attractions": [
+                a.model_copy(
+                    update={
+                        "source_ids": _map_ids(a.source_ids),
+                        "evidence_refs": _map_refs(a.evidence_refs),
+                    }
+                )
+                for a in content.attractions
+            ],
+            "local_experiences": [
+                e.model_copy(
+                    update={
+                        "source_ids": _map_ids(e.source_ids),
+                        "evidence_refs": _map_refs(e.evidence_refs),
+                    }
+                )
+                for e in content.local_experiences
+            ],
+            "restaurants": [
+                r.model_copy(
+                    update={
+                        "source_ids": _map_ids(r.source_ids),
+                        "evidence_refs": _map_refs(r.evidence_refs),
+                    }
+                )
+                for r in content.restaurants
+            ],
+            "day_trips": [
+                d.model_copy(
+                    update={
+                        "source_ids": _map_ids(d.source_ids),
+                        "evidence_refs": _map_refs(d.evidence_refs),
+                    }
+                )
+                for d in content.day_trips
+            ],
+            "transportation": content.transportation.model_copy(
+                update={
+                    "options": [
+                        o.model_copy(
+                            update={
+                                "source_ids": _map_ids(o.source_ids),
+                                "evidence_refs": _map_refs(o.evidence_refs),
+                            }
+                        )
+                        for o in content.transportation.options
+                    ],
+                    "routes": [
+                        r.model_copy(
+                            update={
+                                "source_ids": _map_ids(r.source_ids),
+                                "evidence_refs": _map_refs(r.evidence_refs),
+                            }
+                        )
+                        for r in content.transportation.routes
+                    ],
+                    "transfers": [
+                        t.model_copy(
+                            update={
+                                "source_ids": _map_ids(t.source_ids),
+                                "evidence_refs": _map_refs(t.evidence_refs),
+                            }
+                        )
+                        for t in content.transportation.transfers
+                    ],
+                }
+            ),
+            "accommodation": content.accommodation.model_copy(
+                update={
+                    "areas": [
+                        a.model_copy(
+                            update={
+                                "source_ids": _map_ids(a.source_ids),
+                                "evidence_refs": _map_refs(a.evidence_refs),
+                            }
+                        )
+                        for a in content.accommodation.areas
+                    ],
+                    "hotels": [
+                        h.model_copy(
+                            update={
+                                "source_ids": _map_ids(h.source_ids),
+                                "evidence_refs": _map_refs(h.evidence_refs),
+                            }
+                        )
+                        for h in content.accommodation.hotels
+                    ],
+                }
+            ),
+            "practical_info": content.practical_info.model_copy(
+                update={
+                    "source_ids": _map_ids(content.practical_info.source_ids),
+                    "evidence_refs": _map_refs(content.practical_info.evidence_refs),
+                }
+            ),
+            "budget": content.budget.model_copy(
+                update={
+                    "breakdown": [
+                        b.model_copy(
+                            update={
+                                "source_ids": _map_ids(b.source_ids),
+                                "evidence_refs": _map_refs(b.evidence_refs),
+                            }
+                        )
+                        for b in content.budget.breakdown
+                    ]
+                }
+            ),
+            "evidence_refs": _map_refs(content.evidence_refs),
+        }
+    )
+
+
+def attach_research_evidence_refs(
+    content: ResearchContent,
+    *,
+    evidence: list[dict[str, Any]] | None = None,
+    source_usage: list[SourceUsage] | None = None,
+) -> ResearchContent:
+    """Attach and validate claim-level EvidenceRefs across all research sections."""
+    ev_source_map: dict[str, EvidenceSource] = {}
+    enriched_sources: list[ResearchSource] = []
+    for src in content.sources:
+        canon = coerce_evidence_source(src)
+        if canon is not None:
+            ev_source_map[src.id] = canon.model_copy(update={"id": src.id})
+            enriched_sources.append(
+                src.model_copy(
+                    update={
+                        "publisher": src.publisher or canon.publisher,
+                        "source_type": canon.source_type
+                        if src.source_type.value == "unknown"
+                        else src.source_type,
+                        "trust_level": canon.trust_level
+                        if src.trust_level.value == "unverified"
+                        else src.trust_level,
+                        "published_at": src.published_at or canon.published_at,
+                        "content_hash": src.content_hash or canon.content_hash,
+                    }
+                )
+            )
+        else:
+            enriched_sources.append(src)
+
+    url_map = {src.url: sid for sid, src in ev_source_map.items()}
+    ev_by_sid = index_evidence_snippets(evidence)
+
+    attractions = [
+        a.model_copy(
+            update={
+                "evidence_refs": build_entity_evidence_refs(
+                    entity_name=a.name,
+                    source_ids=resolve_valid_source_ids(
+                        a.source_ids, a.source_urls, source_map=ev_source_map, url_map=url_map
+                    ),
+                    source_map=ev_source_map,
+                    evidence_by_sid=ev_by_sid,
+                    has_price=bool(a.price_amount is not None or a.price_note),
+                    price_text=a.price_note,
+                    price_is_estimated=a.confidence_status != DataConfidence.VERIFIED,
+                    opening_hours=a.opening_hours,
+                    has_location=bool(a.address or a.location or a.latitude is not None),
+                    location_text=a.address or a.location,
+                    coordinate_source=a.coordinate_source,
+                )
+            }
+        )
+        for a in content.attractions
+    ]
+    experiences = [
+        e.model_copy(
+            update={
+                "evidence_refs": build_entity_evidence_refs(
+                    entity_name=e.name,
+                    source_ids=resolve_valid_source_ids(
+                        e.source_ids, e.source_urls, source_map=ev_source_map, url_map=url_map
+                    ),
+                    source_map=ev_source_map,
+                    evidence_by_sid=ev_by_sid,
+                    has_price=bool(e.price_amount is not None or e.price_note),
+                    price_text=e.price_note,
+                    price_is_estimated=e.confidence_status != DataConfidence.VERIFIED,
+                    has_location=bool(e.address or e.location or e.latitude is not None),
+                    location_text=e.address or e.location,
+                    coordinate_source=e.coordinate_source,
+                )
+            }
+        )
+        for e in content.local_experiences
+    ]
+    restaurants = [
+        r.model_copy(
+            update={
+                "evidence_refs": build_entity_evidence_refs(
+                    entity_name=r.name,
+                    source_ids=resolve_valid_source_ids(
+                        r.source_ids, r.source_urls, source_map=ev_source_map, url_map=url_map
+                    ),
+                    source_map=ev_source_map,
+                    evidence_by_sid=ev_by_sid,
+                    has_price=bool(r.price_amount is not None or r.price_note),
+                    price_text=r.price_note,
+                    price_is_estimated=r.confidence_status != DataConfidence.VERIFIED,
+                    opening_hours=r.opening_hours,
+                    has_location=bool(r.address or r.area or r.latitude is not None),
+                    location_text=r.address or r.area,
+                    coordinate_source=r.coordinate_source,
+                    primary_claim_type=EvidenceClaimType.RECOMMENDATION,
+                )
+            }
+        )
+        for r in content.restaurants
+    ]
+    day_trips = [
+        d.model_copy(
+            update={
+                "evidence_refs": build_entity_evidence_refs(
+                    entity_name=d.name,
+                    source_ids=resolve_valid_source_ids(
+                        d.source_ids, None, source_map=ev_source_map, url_map=url_map
+                    ),
+                    source_map=ev_source_map,
+                    evidence_by_sid=ev_by_sid,
+                    has_price=bool(d.price_amount is not None or d.price_note),
+                    price_text=d.price_note,
+                    price_is_estimated=d.confidence_status != DataConfidence.VERIFIED,
+                    has_location=bool(d.address or d.region or d.latitude is not None),
+                    location_text=d.address or d.region,
+                    coordinate_source=d.coordinate_source,
+                )
+            }
+        )
+        for d in content.day_trips
+    ]
+    options = [
+        o.model_copy(
+            update={
+                "evidence_refs": build_entity_evidence_refs(
+                    entity_name=o.mode,
+                    source_ids=resolve_valid_source_ids(
+                        o.source_ids, None, source_map=ev_source_map, url_map=url_map
+                    ),
+                    source_map=ev_source_map,
+                    evidence_by_sid=ev_by_sid,
+                    has_price=bool(o.cost_estimate),
+                    price_text=o.cost_estimate,
+                    price_is_estimated=True,
+                    primary_claim_type=EvidenceClaimType.TRANSPORT_ROUTE,
+                )
+            }
+        )
+        for o in content.transportation.options
+    ]
+    routes = [
+        r.model_copy(
+            update={
+                "evidence_refs": build_entity_evidence_refs(
+                    entity_name=(
+                        f"{r.mode} {r.departure_location or ''} "
+                        f"-> {r.arrival_location or ''}"
+                    ).strip(),
+                    source_ids=resolve_valid_source_ids(
+                        r.source_ids, r.source_urls, source_map=ev_source_map, url_map=url_map
+                    ),
+                    source_map=ev_source_map,
+                    evidence_by_sid=ev_by_sid,
+                    has_price=bool(r.price_amount is not None or r.price_note),
+                    price_text=r.price_note,
+                    price_is_estimated=r.price_status != BookingPriceStatus.VERIFIED_OFFER,
+                    price_is_unavailable=r.price_status == BookingPriceStatus.UNAVAILABLE,
+                    listing_url=r.listing_url,
+                    url_map=url_map,
+                    primary_claim_type=EvidenceClaimType.TRANSPORT_ROUTE,
+                )
+            }
+        )
+        for r in content.transportation.routes
+    ]
+    transfers = [
+        t.model_copy(
+            update={
+                "evidence_refs": build_entity_evidence_refs(
+                    entity_name=t.name,
+                    source_ids=resolve_valid_source_ids(
+                        t.source_ids, t.source_urls, source_map=ev_source_map, url_map=url_map
+                    ),
+                    source_map=ev_source_map,
+                    evidence_by_sid=ev_by_sid,
+                    has_price=bool(t.price_amount is not None or t.price_note),
+                    price_text=t.price_note,
+                    price_is_estimated=bool(
+                        t.is_approximate or t.price_status != BookingPriceStatus.VERIFIED_OFFER
+                    ),
+                    price_is_unavailable=t.price_status == BookingPriceStatus.UNAVAILABLE,
+                    listing_url=getattr(t, "listing_url", None)
+                    or next(
+                        (
+                            link.url
+                            for link in t.booking_links
+                            if link.link_type in {"direct_booking", "official_provider"}
+                        ),
+                        None,
+                    ),
+                    url_map=url_map,
+                    primary_claim_type=EvidenceClaimType.TRANSPORT_ROUTE,
+                )
+            }
+        )
+        for t in content.transportation.transfers
+    ]
+    areas = [
+        a.model_copy(
+            update={
+                "evidence_refs": build_entity_evidence_refs(
+                    entity_name=a.name,
+                    source_ids=resolve_valid_source_ids(
+                        a.source_ids, None, source_map=ev_source_map, url_map=url_map
+                    ),
+                    source_map=ev_source_map,
+                    evidence_by_sid=ev_by_sid,
+                    has_price=bool(a.price_range),
+                    price_text=a.price_range,
+                    price_is_estimated=True,
+                    primary_claim_type=EvidenceClaimType.ACCOMMODATION,
+                )
+            }
+        )
+        for a in content.accommodation.areas
+    ]
+    hotels = [
+        h.model_copy(
+            update={
+                "evidence_refs": build_entity_evidence_refs(
+                    entity_name=h.name,
+                    source_ids=resolve_valid_source_ids(
+                        h.source_ids, h.source_urls, source_map=ev_source_map, url_map=url_map
+                    ),
+                    source_map=ev_source_map,
+                    evidence_by_sid=ev_by_sid,
+                    has_price=bool(
+                        h.price_per_night is not None
+                        or h.total_stay_price is not None
+                        or h.price_note
+                    ),
+                    price_text=h.price_note,
+                    price_is_estimated=(
+                        h.price_status != BookingPriceStatus.VERIFIED_OFFER
+                        and h.confidence_status != DataConfidence.VERIFIED
+                    ),
+                    price_is_unavailable=h.price_status == BookingPriceStatus.UNAVAILABLE,
+                    has_location=bool(h.address or h.area or h.latitude is not None),
+                    location_text=h.address or h.area,
+                    coordinate_source=h.coordinate_source,
+                    listing_url=h.listing_url,
+                    url_map=url_map,
+                    primary_claim_type=EvidenceClaimType.ACCOMMODATION,
+                )
+            }
+        )
+        for h in content.accommodation.hotels
+    ]
+    practical_sids = resolve_valid_source_ids(
+        content.practical_info.source_ids, None, source_map=ev_source_map, url_map=url_map, limit=6
+    )
+    practical_info = content.practical_info.model_copy(
+        update={
+            "evidence_refs": build_entity_evidence_refs(
+                entity_name=f"{content.destination} Practical Info",
+                source_ids=practical_sids,
+                source_map=ev_source_map,
+                evidence_by_sid=ev_by_sid,
+                primary_claim_type=EvidenceClaimType.PRACTICAL_INFO,
+            )
+        }
+    )
+
+    budget_items: list[BudgetBreakdownItem] = []
+    for item in content.budget.breakdown:
+        item_sids = resolve_valid_source_ids(
+            item.source_ids,
+            [item.source_url] if item.source_url else None,
+            source_map=ev_source_map,
+            url_map=url_map,
+        )
+        is_converted = bool(
+            item.original_currency and item.currency and item.original_currency != item.currency
+        )
+        if item.is_missing or item.amount is None:
+            b_ref = EvidenceRef(
+                claim_type=EvidenceClaimType.BUDGET_ESTIMATE,
+                claim_key=item.category,
+                claim_text=f"{item.category}: pricing unavailable",
+                source_id=item_sids[0] if item_sids else None,
+                status=EvidenceCoverageStatus.UNAVAILABLE,
+                trust_level=ev_source_map[item_sids[0]].trust_level
+                if item_sids
+                else EvidenceTrustLevel.UNVERIFIED,
+                note=item.note or "Pricing unavailable from retrieved sources.",
+            )
+        elif item_sids:
+            src = ev_source_map[item_sids[0]]
+            is_ver = (
+                item.price_source == "verified"
+                and not is_converted
+                and item.conversion_status != "stale"
+            )
+            b_ref = EvidenceRef(
+                claim_type=EvidenceClaimType.BUDGET_ESTIMATE,
+                claim_key=item.category,
+                claim_text=f"{item.category}: {item.currency or ''} {item.amount}".strip(),
+                source_id=item_sids[0],
+                status=EvidenceCoverageStatus.VERIFIED
+                if is_ver
+                else EvidenceCoverageStatus.ESTIMATED,
+                trust_level=src.trust_level,
+                retrieved_at=src.retrieved_at,
+                published_at=src.published_at,
+                note=item.calculation_label or item.assumption_note,
+            )
+        else:
+            b_ref = EvidenceRef(
+                claim_type=EvidenceClaimType.BUDGET_ESTIMATE,
+                claim_key=item.category,
+                claim_text=f"{item.category}: {item.currency or ''} {item.amount}".strip(),
+                source_id=None,
+                status=EvidenceCoverageStatus.ESTIMATED
+                if item.price_source == "research_estimate"
+                else EvidenceCoverageStatus.UNVERIFIED,
+                trust_level=EvidenceTrustLevel.UNVERIFIED,
+                note=item.note or "No direct cost source matched; treat as indicative estimate.",
+            )
+        budget_items.append(
+            item.model_copy(
+                update={
+                    "source_ids": item_sids,
+                    "source_url": ev_source_map[item_sids[0]].url if item_sids else item.source_url,
+                    "evidence_refs": validate_evidence_refs([b_ref], source_map=ev_source_map),
+                }
+            )
+        )
+
+    usage_refs: list[EvidenceRef] = list(content.evidence_refs)
+    if source_usage:
+        usage_refs = [
+            EvidenceRef(
+                claim_type=EvidenceClaimType.FACT,
+                claim_key=u.section[:120],
+                claim_text=(
+                    ev_source_map[u.source_id].title[:300]
+                    if u.source_id in ev_source_map
+                    else u.section[:300]
+                ),
+                source_id=u.source_id,
+                status=EvidenceCoverageStatus.VERIFIED
+                if u.source_id in ev_source_map
+                else EvidenceCoverageStatus.UNVERIFIED,
+            )
+            for u in source_usage
+        ]
+    validated_top_refs = validate_evidence_refs(usage_refs, source_map=ev_source_map, limit=30)
+
+    return content.model_copy(
+        update={
+            "sources": enriched_sources,
+            "attractions": attractions,
+            "local_experiences": experiences,
+            "restaurants": restaurants,
+            "day_trips": day_trips,
+            "transportation": content.transportation.model_copy(
+                update={"options": options, "routes": routes, "transfers": transfers}
+            ),
+            "accommodation": content.accommodation.model_copy(
+                update={"areas": areas, "hotels": hotels}
+            ),
+            "practical_info": practical_info,
+            "budget": content.budget.model_copy(update={"breakdown": budget_items}),
+            "evidence_refs": validated_top_refs,
+        }
+    )
 
 
 def recompute_pricing_only(
@@ -1226,10 +1876,12 @@ def recompute_pricing_only(
     requirements: TripRequirements,
     *,
     now: datetime | None = None,
+    fx_rates: FXRateTable | None = None,
 ) -> ResearchContent:
     """Re-run shared budget assembly cleanly without fabrication."""
     stamp = now or datetime.now(UTC)
-    recomputed = apply_booking_selection(content, requirements)
+    recomputed = apply_booking_selection(content, requirements, fx_rates=fx_rates)
+    recomputed = attach_research_evidence_refs(recomputed)
     snapshots = dict(recomputed.category_snapshots or {})
     snapshots["pricing"] = extract_category_snapshot(requirements, "pricing")
     temp = recomputed.model_copy(
@@ -1252,9 +1904,11 @@ def recompute_pricing_only(
 __all__ = [
     "apply_booking_selection",
     "assemble_research",
+    "attach_research_evidence_refs",
     "build_incomplete_research",
     "compute_category_statuses",
     "compute_overall_completeness",
     "merge_sources",
     "recompute_pricing_only",
+    "remap_content_source_ids",
 ]

@@ -33,6 +33,7 @@ from planmytravel.schemas.research import (
     Attraction,
     BudgetBreakdownItem,
     BudgetDraft,
+    BudgetFitStatus,
     DestinationInsight,
     LocalExperience,
     PracticalInfo,
@@ -157,11 +158,27 @@ def test_assemble_flags_budget_overrun() -> None:
         travellers=2,
         budget=Budget(amount=1500, currency="USD", basis=BudgetBasis.TOTAL),
     )
-    content = assemble_research(make_draft(), [make_source()], requirements)
+    over_draft = make_draft(
+        budget=BudgetDraft(
+            currency="USD",
+            total_estimate=2000,
+            per_person_estimate=1000,
+            breakdown=[
+                BudgetBreakdownItem(category="Accommodation", amount=1000),
+                BudgetBreakdownItem(category="Food & Dining", amount=500),
+                BudgetBreakdownItem(category="Transport", amount=500),
+            ],
+        )
+    )
+    content = assemble_research(over_draft, [make_source()], requirements)
 
     assert content.budget.stated_budget is not None
     assert content.budget.within_budget is False
-    assert any("above your stated budget" in note for note in content.budget.notes)
+    assert content.budget.budget_fit == BudgetFitStatus.OVER_BUDGET
+
+    # Partial known costs below limit must not claim overrun or within_budget
+    partial_content = assemble_research(make_draft(), [make_source()], requirements)
+    assert partial_content.budget.within_budget is None
 
 
 def test_assemble_handles_per_person_budget_and_currency_mismatch() -> None:
@@ -170,7 +187,19 @@ def test_assemble_handles_per_person_budget_and_currency_mismatch() -> None:
         travellers=2,
         budget=Budget(amount=1200, currency="USD", basis=BudgetBasis.PER_PERSON),
     )
-    content = assemble_research(make_draft(), [make_source()], per_person)
+    complete_draft = make_draft(
+        budget=BudgetDraft(
+            currency="USD",
+            total_estimate=2000,
+            per_person_estimate=1000,
+            breakdown=[
+                BudgetBreakdownItem(category="Accommodation", amount=1000),
+                BudgetBreakdownItem(category="Food & Dining", amount=500),
+                BudgetBreakdownItem(category="Transport", amount=500),
+            ],
+        )
+    )
+    content = assemble_research(complete_draft, [make_source()], per_person)
     assert content.budget.within_budget is True
 
     mismatched = TripRequirements(

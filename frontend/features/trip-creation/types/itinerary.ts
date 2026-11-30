@@ -1,3 +1,5 @@
+import type { EvidenceRef, ResearchSource } from './trip-profile';
+
 export type ActivityType =
   | 'attraction'
   | 'meal'
@@ -47,6 +49,7 @@ export interface ItineraryActivity {
   costAmount: number | null;
   currency: string | null;
   sourceEvidenceIds: string[];
+  evidenceRefs?: EvidenceRef[];
   isCustom: boolean;
   isManuallyEdited: boolean;
   manuallyEditedFields: string[];
@@ -100,6 +103,8 @@ export interface Itinerary {
   daysCount: number;
   activitiesCount: number;
   days: ItineraryDay[];
+  sources?: ResearchSource[];
+  evidenceRefs?: EvidenceRef[];
   generationMetadata: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
@@ -148,6 +153,7 @@ export interface ApiActivityResponse {
   cost_amount: number | null;
   currency: string | null;
   source_evidence_ids: string[];
+  evidence_refs?: import('./api').ApiEvidenceRef[];
   is_custom: boolean;
   is_manually_edited: boolean;
   manually_edited_fields?: string[];
@@ -195,6 +201,8 @@ export interface ApiItineraryResponse {
   days_count: number;
   activities_count: number;
   days: ApiDayResponse[];
+  sources?: import('./api').ApiResearchSource[];
+  evidence_refs?: import('./api').ApiEvidenceRef[];
   generation_metadata: Record<string, unknown>;
   created_at: string;
   updated_at: string;
@@ -327,6 +335,8 @@ export interface ApiEditOperation {
   duration_minutes?: number | null;
   location_name?: string | null;
   location_address?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
   cost_amount?: number | null;
   currency?: string | null;
   is_custom?: boolean | null;

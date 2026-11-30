@@ -254,4 +254,67 @@ describe('ResearchResults accommodation tiers and total trip budget UI', () => {
     expect(overHtml).toContain('Practical budget adjustments');
     expect(overHtml).toContain('Insufficient pricing evidence');
   });
+
+  it('renders FX-converted INR equivalent alongside original JPY prices, subtotals, and stale/unavailable warnings', () => {
+    const fxResult = apiResearchToResult(
+      makeApiContent({
+        destination: 'Tokyo, Japan',
+        budget: {
+          currency: 'INR',
+          total_estimate: 142000,
+          verified_subtotal: 12000,
+          estimated_subtotal: 130000,
+          per_person_estimate: 71000,
+          stated_budget: { amount: 150000, currency: 'INR', basis: 'total' },
+          within_budget: null,
+          completeness_status: 'partial',
+          missing_categories: ['Food & Dining'],
+          unconverted_categories: ['Local Transit'],
+          has_stale_fx: true,
+          budget_fit: 'estimated_within_budget',
+          fx_disclaimer:
+            'Converted figures use indicative reference exchange rates (Frankfurter) and may vary at payment.',
+          breakdown: [
+            {
+              category: 'Activities & Entry Fees',
+              amount: 12000,
+              currency: 'INR',
+              original_amount: 20000,
+              original_currency: 'JPY',
+              converted_amount: 12000,
+              fx_rate: 0.6,
+              fx_rate_date: '2026-12-06',
+              conversion_status: 'stale',
+              scope: 'per_person',
+              price_source: 'verified',
+              note: null,
+            },
+            {
+              category: 'Local Transit',
+              amount: null,
+              currency: 'JPY',
+              original_amount: 3000,
+              original_currency: 'JPY',
+              conversion_status: 'unavailable',
+              scope: 'daily',
+              price_source: 'estimated',
+              note: null,
+            },
+          ],
+          notes: [],
+        },
+      })
+    );
+    const html = renderToStaticMarkup(
+      React.createElement(ResearchResults, { result: fxResult! })
+    );
+    expect(html).toContain('Estimated within budget (partial/indicative)');
+    expect(html).toContain('Verified:');
+    expect(html).toContain('Estimated:');
+    expect(html).toContain('Unconverted currency categories');
+    expect(html).toContain('Stale exchange rate detected');
+    expect(html).toContain('FX unavailable');
+    expect(html).toContain('Orig:');
+    expect(html).toContain('Frankfurter');
+  });
 });

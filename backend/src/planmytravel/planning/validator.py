@@ -108,6 +108,8 @@ class DefaultConstraintValidator(ConstraintValidator):
 
         # Soft budget check
         budget_limit = constraints.budget_amount
+        if budget_limit and constraints.budget_basis == "per_person":
+            budget_limit = budget_limit * max(1, constraints.travellers)
         if budget_limit and plan.total_cost is not None and plan.total_cost > budget_limit:
             excess = plan.total_cost - budget_limit
             warnings.append(

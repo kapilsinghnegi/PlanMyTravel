@@ -118,6 +118,13 @@ class Settings(BaseSettings):
     rate_limit_shared_trip_window_seconds: int = Field(default=60, ge=1)
     rate_limit_provider_settings_limit: int = Field(default=15, ge=1)
     rate_limit_provider_settings_window_seconds: int = Field(default=60, ge=1)
+    rate_limit_booking_sync_limit: int = Field(default=20, ge=1)
+    rate_limit_booking_sync_window_seconds: int = Field(default=60, ge=1)
+    booking_verified_price_max_age_days: int = Field(default=7, ge=1, le=90)
+    fx_provider_base_url: str = "https://api.frankfurter.dev"
+    fx_timeout_seconds: float = Field(default=6.0, gt=0)
+    fx_stale_max_age_days: int = Field(default=5, ge=1, le=30)
+    fx_cache_refresh_hours: int = Field(default=12, ge=1, le=168)
     share_links_max_per_trip: int = Field(default=25, ge=1, le=200)
 
     # LangGraph checkpoint retention

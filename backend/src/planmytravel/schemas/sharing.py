@@ -7,6 +7,12 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from planmytravel.models.itinerary import ActivityType, ItineraryStatus
+from planmytravel.planning.geo.hierarchy import DestinationScopeMode, NormalizedLocation
+from planmytravel.schemas.evidence import (
+    EvidenceRef,
+    EvidenceSourceType,
+    EvidenceTrustLevel,
+)
 from planmytravel.schemas.requirements import Budget, TravelDates
 from planmytravel.schemas.research import (
     RESEARCH_PRICING_DISCLAIMER,
@@ -67,11 +73,15 @@ class SharedExternalLink(BaseModel):
     label: str
     url: str
     provider: str
+    link_type: str = "search_results"
 
 
 class SharedTripOverview(BaseModel):
     display_name: str
     destination: str | None = None
+    destination_hierarchy: NormalizedLocation | None = None
+    confirmed_destinations: list[str] = Field(default_factory=list)
+    destination_scope_mode: DestinationScopeMode = "auto"
     departure_location: str | None = None
     duration_days: int | None = None
     duration_nights: int | None = None
@@ -91,6 +101,12 @@ class SharedBudgetBreakdownItem(BaseModel):
     amount_min: float | None = None
     amount_max: float | None = None
     currency: str | None = None
+    original_amount: float | None = None
+    original_currency: str | None = None
+    converted_amount: float | None = None
+    fx_rate: float | None = None
+    fx_rate_date: dt.date | None = None
+    conversion_status: str | None = None
     scope: PriceScope = PriceScope.ONE_TIME
     pricing_basis: str | None = None
     price_source: str | None = None
@@ -99,15 +115,20 @@ class SharedBudgetBreakdownItem(BaseModel):
     assumption_note: str | None = None
     is_missing: bool = False
     note: str | None = None
+    citation_numbers: list[int] = Field(default_factory=list)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
 
 
 class SharedItineraryBudgetSummary(BaseModel):
     total_estimated_cost: float | None = None
+    verified_subtotal: float | None = None
+    estimated_subtotal: float | None = None
     per_person_estimate: float | None = None
     budget_limit: float | None = None
     currency: str = "USD"
     completeness_status: str = "partial"
     is_within_budget: bool | None = None
+    budget_fit_status: str | None = None
     deviation_amount: float = 0.0
     remaining_budget: float | None = None
     nights: int | None = None
@@ -115,6 +136,9 @@ class SharedItineraryBudgetSummary(BaseModel):
     travellers: int = 1
     assumptions: list[str] = Field(default_factory=list)
     missing_categories: list[str] = Field(default_factory=list)
+    unconverted_categories: list[str] = Field(default_factory=list)
+    has_stale_fx: bool = False
+    fx_disclaimer: str | None = None
     explanation: str | None = None
     suggestions: list[str] = Field(default_factory=list)
     breakdown: list[SharedBudgetBreakdownItem] = Field(default_factory=list)
@@ -123,11 +147,17 @@ class SharedItineraryBudgetSummary(BaseModel):
 class SharedResearchBudgetSummary(BaseModel):
     currency: str | None = None
     total_estimate: float | None = None
+    verified_subtotal: float | None = None
+    estimated_subtotal: float | None = None
     per_person_estimate: float | None = None
     stated_budget: StatedBudget | None = None
     within_budget: bool | None = None
     completeness_status: BudgetCompleteness = BudgetCompleteness.PARTIAL
     missing_categories: list[str] = Field(default_factory=list)
+    unpriced_categories: list[str] = Field(default_factory=list)
+    unconverted_categories: list[str] = Field(default_factory=list)
+    has_stale_fx: bool = False
+    fx_disclaimer: str | None = None
     remaining_budget: float | None = None
     shortfall_amount: float | None = None
     accommodation_estimate: float | None = None
@@ -148,6 +178,8 @@ class SharedHotelOption(BaseModel):
     name: str
     area: str | None = None
     address: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
     accommodation_type: str = "Hotel"
     description: str | None = None
     room_info: str | None = None
@@ -170,8 +202,11 @@ class SharedHotelOption(BaseModel):
     provider: str | None = None
     listing_url: str | None = None
     booking_links: list[SharedExternalLink] = Field(default_factory=list)
+    informational_links: list[SharedExternalLink] = Field(default_factory=list)
     confidence_status: DataConfidence = DataConfidence.ESTIMATED
     is_selected: bool = False
+    citation_numbers: list[int] = Field(default_factory=list)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
 
 
 class SharedAccommodationTier(BaseModel):
@@ -215,8 +250,18 @@ class SharedItineraryActivity(BaseModel):
     duration_minutes: int | None = None
     location_name: str | None = None
     location_address: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    travel_from_prev_duration_minutes: int | None = None
+    travel_from_prev_distance_km: float | None = None
+    travel_distance_basis: str | None = None
     cost_amount: float | None = None
     currency: str | None = None
+    price_tier: str | None = None
+    affordability_status: str | None = None
+    opening_hours_verified: bool | None = None
+    citation_numbers: list[int] = Field(default_factory=list)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
 
 
 class SharedItineraryDay(BaseModel):
@@ -227,6 +272,8 @@ class SharedItineraryDay(BaseModel):
     notes: str | None = None
     theme: str | None = None
     geographic_zone: str | None = None
+    accommodation_anchor_name: str | None = None
+    accommodation_anchor_neighborhood: str | None = None
     activities: list[SharedItineraryActivity] = Field(default_factory=list)
 
 
@@ -255,10 +302,57 @@ class SharedPracticalInfo(BaseModel):
 
 
 class SharedSource(BaseModel):
+    id: str | None = None
+    citation_number: int | None = None
     title: str
     url: str
+    publisher: str | None = None
     domain: str
+    source_type: EvidenceSourceType = EvidenceSourceType.UNKNOWN
+    trust_level: EvidenceTrustLevel = EvidenceTrustLevel.UNVERIFIED
     verification: VerificationStatus = VerificationStatus.UNVERIFIED
+    retrieved_at: dt.datetime | None = None
+    published_at: str | None = None
+
+
+class SharedBookingItem(BaseModel):
+    """Publicly safe booking checklist projection (excludes IDs, notes, and references)."""
+
+    category: str
+    title: str
+    description: str | None = None
+    booking_status: str
+    travel_dates_label: str | None = None
+    external_provider_name: str | None = None
+    external_booking_url: str | None = None
+    primary_link_type: str = "unavailable"
+    alternative_links: list[SharedExternalLink] = Field(default_factory=list)
+    price_amount: float | None = None
+    currency: str | None = None
+    price_unit: str | None = None
+    converted_amount: float | None = None
+    display_currency: str | None = None
+    fx_rate_date: dt.date | None = None
+    conversion_status: str | None = None
+    price_status: str = "unavailable"
+    price_source_name: str | None = None
+    price_retrieved_at: dt.datetime | None = None
+    citation_numbers: list[int] = Field(default_factory=list)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
+
+
+class SharedBookingReadinessSummary(BaseModel):
+    readiness_state: str
+    status_label: str
+    summary: str
+    total_items: int = 0
+    required_count: int = 0
+    booked_count: int = 0
+    pending_count: int = 0
+    skipped_count: int = 0
+    not_required_count: int = 0
+    needs_review_count: int = 0
+    outstanding_categories: list[str] = Field(default_factory=list)
 
 
 class SharedTripResponse(BaseModel):
@@ -273,6 +367,8 @@ class SharedTripResponse(BaseModel):
     budget: SharedResearchBudgetSummary | None = None
     accommodation: SharedAccommodation | None = None
     itinerary: SharedItinerary | None = None
+    booking_readiness: SharedBookingReadinessSummary | None = None
+    bookings: list[SharedBookingItem] = Field(default_factory=list)
     practical_info: SharedPracticalInfo | None = None
     research_notes: list[str] = Field(default_factory=list)
     sources: list[SharedSource] = Field(default_factory=list)

@@ -17,11 +17,15 @@ from planmytravel.models.message import MessageRole
 from planmytravel.models.research import ResearchEvidence, ResearchResult
 from planmytravel.models.trip import Trip
 from planmytravel.planning.editor import parse_trip_constraints as _parse_trip_constraints
+from planmytravel.planning.evidence import deduplicate_canonical_sources
 from planmytravel.planning.generator import DefaultItineraryGenerator
+from planmytravel.planning.geo.hierarchy import parse_destination_location, sanitize_coordinates
 from planmytravel.planning.interfaces import AttractionCandidate, PlanningConstraints
 from planmytravel.planning.selector import HybridAttractionSelector
+from planmytravel.planning.zones import _default_destination_zone
 from planmytravel.repositories.itinerary_job import ItineraryJobRepository
 from planmytravel.repositories.messages import MessageRepository
+from planmytravel.services.fx_service import build_trip_fx_table
 from planmytravel.services.itinerary_service import ItineraryService
 
 logger = logging.getLogger(__name__)
@@ -220,18 +224,22 @@ class ItineraryExecutor:
             for item in job.shortlist:
                 cand_id = item["id"]
                 state = user_selections.get(cand_id, item.get("selection_state", "recommended"))
+                clean_lat, clean_lon, _, _ = sanitize_coordinates(
+                    item.get("latitude"), item.get("longitude"), reject_null_island=True
+                )
                 candidates.append(
                     AttractionCandidate(
                         id=cand_id,
                         name=item["name"],
                         category=item["category"],
                         description=item["description"],
-                        latitude=item.get("latitude"),
-                        longitude=item.get("longitude"),
+                        latitude=clean_lat,
+                        longitude=clean_lon,
                         estimated_duration_minutes=item.get("estimated_duration_minutes"),
                         cost_estimate=item.get("cost_estimate"),
                         currency=item.get("currency", constraints.budget_currency),
                         source_ids=item.get("source_ids", []),
+                        evidence_refs=item.get("evidence_refs", []),
                         tags=item.get("tags", []),
                         location_name=item.get("location_name"),
                         geographic_zone=item.get("geographic_zone"),
@@ -260,8 +268,23 @@ class ItineraryExecutor:
             if not candidates:
                 candidates = self._build_fallback_candidates(constraints)
 
-            plan = await self.generator.generate_itinerary(candidates, constraints)
+            fx_rates = await build_trip_fx_table(
+                session,
+                get_settings(),
+                target_currency=constraints.budget_currency,
+                payloads=(research_data, candidates),
+                destination=constraints.destination,
+            )
+            plan = await self.generator.generate_itinerary(
+                candidates, constraints, fx_rates=fx_rates
+            )
             create_request = DefaultItineraryGenerator.plan_to_create_request(plan)
+            canon_sources, _ = deduplicate_canonical_sources(
+                (research_data or {}).get("sources") or []
+            )
+            create_request.generation_metadata["evidence_sources"] = [
+                src.model_dump(mode="json") for src in canon_sources
+            ]
 
             itinerary_resp = await itinerary_service.create_itinerary(
                 trip_id, RequestIdentity.from_trip(trip), create_request
@@ -289,41 +312,53 @@ class ItineraryExecutor:
         self, constraints: PlanningConstraints
     ) -> list[AttractionCandidate]:
         """Provide destination-aware baseline candidates if research produced none."""
-        dest = constraints.destination
+        dest = (
+            constraints.confirmed_destinations[0]
+            if constraints.confirmed_destinations
+            else constraints.destination
+        )
+        parsed = parse_destination_location(dest)
+        is_broad = bool(parsed and parsed.location_type in ("country", "region"))
+        primary_zone = _default_destination_zone(dest)
+        secondary_zone = dest if is_broad else f"{dest} Surroundings"
         return [
             AttractionCandidate(
                 id=f"{dest.lower()}-historic-center",
-                name=f"{dest} Historic Center",
+                name=f"{dest} Cultural Highlights" if is_broad else f"{dest} Historic Center",
                 category="Cultural",
-                description=f"Explore the historic core, architecture, and landmarks of {dest}.",
+                description=f"Explore the historic landmarks, culture, and heritage of {dest}.",
                 estimated_duration_minutes=120,
                 cost_estimate=0.0,
                 currency=constraints.budget_currency,
-                geographic_zone=f"Central {dest}",
+                geographic_zone=primary_zone,
                 selection_state="recommended",
                 match_reasons=["Core landmark for destination"],
             ),
             AttractionCandidate(
                 id=f"{dest.lower()}-local-market",
-                name=f"{dest} Central Market",
+                name=(
+                    f"{dest} Culinary & Market Discovery"
+                    if is_broad
+                    else f"{dest} Central Market"
+                ),
                 category="Experience",
-                description=f"Experience regional flavors and neighborhood atmosphere in {dest}.",
+                description=f"Experience regional flavors and local atmosphere in {dest}.",
                 estimated_duration_minutes=90,
                 cost_estimate=None,
                 currency=constraints.budget_currency,
-                geographic_zone=f"Central {dest}",
+                geographic_zone=primary_zone,
                 selection_state="recommended",
                 match_reasons=["Authentic local food and culture"],
             ),
             AttractionCandidate(
                 id=f"{dest.lower()}-city-viewpoint",
-                name=f"{dest} Scenic Viewpoint",
+                name=f"{dest} Scenic Highlights" if is_broad else f"{dest} Scenic Viewpoint",
                 category="Nature",
-                description=f"Take in panoramic views of the city skyline and landscape in {dest}.",
+                description=f"Take in scenic vistas and landscape highlights in {dest}.",
                 estimated_duration_minutes=60,
                 cost_estimate=None,
                 currency=constraints.budget_currency,
-                geographic_zone=f"{dest} Surroundings",
+                geographic_zone=secondary_zone,
                 selection_state="recommended",
                 match_reasons=["Top scenic panoramic view"],
             ),

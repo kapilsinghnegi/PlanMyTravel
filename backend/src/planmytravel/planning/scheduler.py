@@ -11,6 +11,11 @@ from typing import Any
 
 from planmytravel.planning.booking import BookingLinkBuilder
 from planmytravel.planning.geo.distance import DistanceCalculator
+from planmytravel.planning.geo.hierarchy import (
+    parse_destination_location,
+    resolve_destination_scope,
+    sanitize_coordinates,
+)
 from planmytravel.planning.geo.planner import GeographicPlanner, GeoLocation
 from planmytravel.planning.geo.travel_time import TransportMode, TravelTimeEstimator
 from planmytravel.planning.interfaces import (
@@ -21,7 +26,16 @@ from planmytravel.planning.interfaces import (
     ScheduleBuilder,
     ScheduledActivity,
 )
-from planmytravel.planning.zones import extract_mentioned_distance_km
+from planmytravel.planning.restaurants import (
+    classify_restaurant_pricing,
+    extract_explicit_dietary_tags,
+    pick_best_restaurant_for_slot,
+    resolve_per_meal_food_budget_values,
+)
+from planmytravel.planning.zones import (
+    _default_destination_zone,
+    extract_mentioned_distance_km,
+)
 
 DAY_START_MINUTES = 9 * 60  # 09:00
 ARRIVAL_START_MINUTES = 11 * 60  # 11:00 when arriving on Day 1
@@ -170,6 +184,11 @@ class BalancedScheduleBuilder(ScheduleBuilder):
         day_date: dt.date | None,
         attractions: list[AttractionCandidate],
         constraints: PlanningConstraints,
+        *,
+        used_restaurants: set[str] | None = None,
+        recent_cuisines: list[str] | None = None,
+        per_meal_food_budget: float | None = None,
+        dietary_needs: list[str] | None = None,
     ) -> PlannedDay:
         """Construct one practical day schedule without midnight wrapping or meal bugs."""
         is_excursion = any(a.is_day_trip for a in attractions)
@@ -181,6 +200,10 @@ class BalancedScheduleBuilder(ScheduleBuilder):
                 attractions=attractions,
                 constraints=constraints,
                 zone_name=zone_name,
+                used_restaurants=used_restaurants,
+                recent_cuisines=recent_cuisines,
+                per_meal_food_budget=per_meal_food_budget,
+                dietary_needs=dietary_needs,
             )
 
         return self._build_city_day(
@@ -191,6 +214,10 @@ class BalancedScheduleBuilder(ScheduleBuilder):
             zone_name=zone_name,
             is_arrival_day=(day_number == 1 and bool(constraints.departure_location)),
             is_departure_day=(constraints.days_count > 1 and day_number == constraints.days_count),
+            used_restaurants=used_restaurants,
+            recent_cuisines=recent_cuisines,
+            per_meal_food_budget=per_meal_food_budget,
+            dietary_needs=dietary_needs,
         )
 
     def _build_excursion_day(
@@ -201,15 +228,31 @@ class BalancedScheduleBuilder(ScheduleBuilder):
         attractions: list[AttractionCandidate],
         constraints: PlanningConstraints,
         zone_name: str | None,
+        used_restaurants: set[str] | None = None,
+        recent_cuisines: list[str] | None = None,
+        per_meal_food_budget: float | None = None,
+        dietary_needs: list[str] | None = None,
     ) -> PlannedDay:
         destination = constraints.destination
+        parsed_dest = parse_destination_location(destination)
+        origin_label = (
+            _default_destination_zone(parsed_dest.city)
+            if parsed_dest and parsed_dest.city
+            else (parsed_dest.name if parsed_dest else destination)
+        )
+        anchor = self._resolve_day_accommodation(
+            constraints=constraints,
+            destination=destination,
+            area=origin_label,
+            attractions=[],
+        )
         primary = attractions[0]
         region = zone_name or primary.location_name or primary.name
         mentioned_km = extract_mentioned_distance_km(
             f"{primary.location_name or ''} {primary.description}"
         )
         transfer_est = self.travel_estimator.estimate_zone_transfer(
-            origin_zone=f"Central {destination}",
+            origin_zone=origin_label,
             dest_zone=region,
             is_excursion=True,
             mentioned_distance_km=mentioned_km,
@@ -371,18 +414,49 @@ class BalancedScheduleBuilder(ScheduleBuilder):
         dinner_start = max(curr + 20, DINNER_TARGET_MINUTES)
         dinner_start = min(dinner_start, 20 * 60 + 30)
         dinner_end = min(dinner_start + 75, DAY_END_LIMIT_MINUTES)
-        rest_pick = self._pick_restaurant(constraints.restaurants, day_number, "dinner", None)
+        fallback_area = origin_label
+        anchor_lat = (
+            anchor.get("latitude")
+            if anchor and anchor.get("has_valid_coordinates")
+            else None
+        )
+        anchor_lon = (
+            anchor.get("longitude")
+            if anchor and anchor.get("has_valid_coordinates")
+            else None
+        )
+        rest_pick, rest_dist_km, rest_hours_ok = pick_best_restaurant_for_slot(
+            constraints.restaurants,
+            meal_type="dinner",
+            target_start_minutes=dinner_start,
+            target_end_minutes=dinner_end,
+            destination=destination,
+            zone=(anchor.get("neighborhood") if anchor else None) or fallback_area,
+            anchor_lat=anchor_lat,
+            anchor_lon=anchor_lon,
+            day_date=day_date,
+            target_currency=constraints.budget_currency,
+            per_meal_food_budget=per_meal_food_budget,
+            dietary_needs=dietary_needs,
+            used_identities=used_restaurants,
+            recent_cuisines=recent_cuisines,
+            fx_rates=constraints.fx_rates,
+        )
         activities.append(
             self._make_meal_activity(
                 order_index=order,
                 meal_type="dinner",
                 start_mins=dinner_start,
                 end_mins=dinner_end,
-                area=f"Central {destination}",
+                area=fallback_area,
                 destination=destination,
                 currency=constraints.budget_currency,
                 restaurant=rest_pick,
                 transit_mins=15,
+                dist_km=rest_dist_km,
+                hours_verified=rest_hours_ok,
+                per_meal_food_budget=per_meal_food_budget,
+                fx_rates=constraints.fx_rates,
             )
         )
 
@@ -410,6 +484,7 @@ class BalancedScheduleBuilder(ScheduleBuilder):
             image_license=rep_img_att.image_license,
             image_license_url=rep_img_att.image_license_url,
             image_alt_text=rep_img_att.image_alt_text,
+            accommodation_anchor=anchor,
         )
 
     def _build_city_day(
@@ -422,35 +497,83 @@ class BalancedScheduleBuilder(ScheduleBuilder):
         zone_name: str | None,
         is_arrival_day: bool,
         is_departure_day: bool,
+        used_restaurants: set[str] | None = None,
+        recent_cuisines: list[str] | None = None,
+        per_meal_food_budget: float | None = None,
+        dietary_needs: list[str] | None = None,
     ) -> PlannedDay:
         destination = constraints.destination
-        area = zone_name or f"Central {destination}"
+        parsed_dest = parse_destination_location(destination)
+        fallback_area = (
+            _default_destination_zone(parsed_dest.city)
+            if parsed_dest and parsed_dest.city
+            else (parsed_dest.name if parsed_dest else destination)
+        )
+        area = zone_name or fallback_area
+        anchor = self._resolve_day_accommodation(
+            constraints=constraints,
+            destination=destination,
+            area=area,
+            attractions=attractions,
+        )
+        anchor_lat = (
+            anchor.get("latitude")
+            if anchor and anchor.get("has_valid_coordinates")
+            else None
+        )
+        anchor_lon = (
+            anchor.get("longitude")
+            if anchor and anchor.get("has_valid_coordinates")
+            else None
+        )
         activities: list[ScheduledActivity] = []
         order = 0
 
         curr = ARRIVAL_START_MINUTES if is_arrival_day else DAY_START_MINUTES
         end_limit = DEPARTURE_END_LIMIT_MINUTES if is_departure_day else DAY_END_LIMIT_MINUTES
-        prev_lat: float | None = None
-        prev_lon: float | None = None
-        prev_zone: str | None = area
+        prev_lat: float | None = anchor_lat
+        prev_lon: float | None = anchor_lon
+        prev_zone: str | None = (anchor.get("neighborhood") if anchor else None) or area
 
         # Arrival check-in context on Day 1 when departure location is provided
         if is_arrival_day:
+            checkin_title = (
+                f"Arrival & Check-in at {anchor['name']}"
+                if anchor and anchor.get("name")
+                else f"Arrival & Check-in in {destination}"
+            )
+            checkin_desc = (
+                f"Arrive from {constraints.departure_location}, check in at "
+                f"{anchor['name']}, and freshen up before exploring."
+                if anchor and anchor.get("name")
+                else f"Arrive from {constraints.departure_location}, transfer to your stay, "
+                "and freshen up before exploring."
+            )
+            checkin_meta: dict[str, Any] = {
+                "geographic_zone": (anchor.get("neighborhood") if anchor else None) or area,
+                "is_free_assumption": True,
+            }
+            if anchor:
+                checkin_meta["accommodation_id"] = anchor.get("id")
+                checkin_meta["accommodation_name"] = anchor.get("name")
+                checkin_meta["selection_source"] = anchor.get("selection_source")
+                checkin_meta["evidence_refs"] = list(anchor.get("evidence_refs") or [])
             activities.append(
                 ScheduledActivity(
                     order_index=order,
-                    title=f"Arrival & Check-in in {destination}",
-                    description=(
-                        f"Arrive from {constraints.departure_location}, transfer to your stay, "
-                        "and freshen up before exploring."
-                    ),
+                    title=checkin_title,
+                    description=checkin_desc,
                     activity_type="lodging",
                     start_time=_minutes_to_time_str(9 * 60 + 30),
                     end_time=_minutes_to_time_str(ARRIVAL_START_MINUTES),
                     duration_minutes=90,
-                    location_name=area,
+                    location_name=(anchor.get("neighborhood") if anchor else None) or area,
+                    latitude=anchor_lat,
+                    longitude=anchor_lon,
                     currency=constraints.budget_currency,
-                    metadata={"geographic_zone": area, "is_free_assumption": True},
+                    source_evidence_ids=list(anchor.get("source_ids") or []) if anchor else [],
+                    evidence_refs=list(anchor.get("evidence_refs") or []) if anchor else [],
+                    metadata=checkin_meta,
                 )
             )
             order += 1
@@ -469,6 +592,18 @@ class BalancedScheduleBuilder(ScheduleBuilder):
             else:
                 afternoon_atts.append(att)
 
+        # Order morning attractions nearest to hotel anchor when coordinates are valid
+        if anchor_lat is not None and anchor_lon is not None and len(morning_atts) > 1:
+            morning_atts.sort(
+                key=lambda att: (
+                    DistanceCalculator.haversine_distance(
+                        anchor_lat, anchor_lon, att.latitude, att.longitude
+                    )
+                    if att.latitude is not None and att.longitude is not None
+                    else float("inf")
+                )
+            )
+
         # Schedule morning attractions
         for idx, att in enumerate(morning_atts):
             transit_mins, dist_km, mode, disclaimer = self._calc_transit(
@@ -479,7 +614,8 @@ class BalancedScheduleBuilder(ScheduleBuilder):
                 prev_zone=prev_zone,
                 next_zone=att.geographic_zone,
             )
-            start_m = curr + (transit_mins if idx > 0 or is_arrival_day else 0)
+            from_anchor = idx == 0 and anchor is not None and anchor_lat is not None
+            start_m = curr + (transit_mins if idx > 0 or is_arrival_day or from_anchor else 0)
             # Respect opening hours if known
             window = _parse_opening_window(att.opening_hours)
             if window and start_m < window[0]:
@@ -500,8 +636,8 @@ class BalancedScheduleBuilder(ScheduleBuilder):
                     end_mins=end_m,
                     duration_mins=dur,
                     destination=destination,
-                    transit_mins=transit_mins if idx > 0 or is_arrival_day else None,
-                    dist_km=dist_km if idx > 0 or is_arrival_day else None,
+                    transit_mins=transit_mins if idx > 0 or is_arrival_day or from_anchor else None,
+                    dist_km=dist_km if idx > 0 or is_arrival_day or from_anchor else None,
                     travel_mode=mode,
                     travel_disclaimer=disclaimer,
                 )
@@ -516,7 +652,23 @@ class BalancedScheduleBuilder(ScheduleBuilder):
         lunch_start = max(curr + lunch_transit, LUNCH_TARGET_MINUTES)
         lunch_start = min(lunch_start, 13 * 60 + 45)
         lunch_end = lunch_start + LUNCH_DURATION_MINUTES
-        lunch_rest = self._pick_restaurant(constraints.restaurants, day_number, "lunch", area)
+        lunch_rest, lunch_dist_km, lunch_hours_ok = pick_best_restaurant_for_slot(
+            constraints.restaurants,
+            meal_type="lunch",
+            target_start_minutes=lunch_start,
+            target_end_minutes=lunch_end,
+            destination=destination,
+            zone=area,
+            anchor_lat=prev_lat or anchor_lat,
+            anchor_lon=prev_lon or anchor_lon,
+            day_date=day_date,
+            target_currency=constraints.budget_currency,
+            per_meal_food_budget=per_meal_food_budget,
+            dietary_needs=dietary_needs,
+            used_identities=used_restaurants,
+            recent_cuisines=recent_cuisines,
+            fx_rates=constraints.fx_rates,
+        )
         activities.append(
             self._make_meal_activity(
                 order_index=order,
@@ -528,10 +680,25 @@ class BalancedScheduleBuilder(ScheduleBuilder):
                 currency=constraints.budget_currency,
                 restaurant=lunch_rest,
                 transit_mins=lunch_transit,
+                dist_km=lunch_dist_km,
+                hours_verified=lunch_hours_ok,
+                per_meal_food_budget=per_meal_food_budget,
+                fx_rates=constraints.fx_rates,
             )
         )
         order += 1
         curr = lunch_end
+        if lunch_rest:
+            lr_lat, lr_lon, _, _ = sanitize_coordinates(
+                lunch_rest.get("latitude"),
+                lunch_rest.get("longitude"),
+                reject_null_island=True,
+            )
+            if lr_lat is not None and lr_lon is not None:
+                prev_lat, prev_lon = lr_lat, lr_lon
+            prev_zone = str(
+                lunch_rest.get("geographic_zone") or lunch_rest.get("area") or prev_zone
+            )
 
         # Schedule afternoon attractions (strictly honoring end cutoff & opening hours)
         for att in afternoon_atts:
@@ -598,25 +765,42 @@ class BalancedScheduleBuilder(ScheduleBuilder):
             dep_start = max(curr + 15, 14 * 60 + 30)
             dep_end = min(dep_start + 60, DEPARTURE_END_LIMIT_MINUTES)
             if dep_end > dep_start:
+                dep_desc = (
+                    f"Check out from {anchor['name']} and transfer to station/airport for return"
+                    if anchor and anchor.get("name")
+                    else "Hotel check-out and transfer to station/airport for your return"
+                )
+                dep_meta: dict[str, Any] = {
+                    "travel_mode": "driving",
+                    "is_approximate_travel": True,
+                }
+                if anchor:
+                    dep_meta["accommodation_id"] = anchor.get("id")
+                    dep_meta["accommodation_name"] = anchor.get("name")
+                    dep_meta["evidence_refs"] = list(anchor.get("evidence_refs") or [])
                 activities.append(
                     ScheduledActivity(
                         order_index=order,
                         title=f"Check-out & Departure Transfer ({destination})",
-                        description=(
-                            "Hotel check-out and transfer to station/airport for your return"
-                            + (
-                                f" to {constraints.departure_location}."
-                                if constraints.departure_location
-                                else "."
-                            )
+                        description=dep_desc
+                        + (
+                            f" to {constraints.departure_location}."
+                            if constraints.departure_location
+                            else "."
                         ),
                         activity_type="transport",
                         start_time=_minutes_to_time_str(dep_start),
                         end_time=_minutes_to_time_str(dep_end),
                         duration_minutes=dep_end - dep_start,
-                        location_name=destination,
+                        location_name=(
+                            (anchor.get("neighborhood") if anchor else None) or destination
+                        ),
+                        latitude=anchor_lat,
+                        longitude=anchor_lon,
                         currency=constraints.budget_currency,
-                        metadata={"travel_mode": "driving", "is_approximate_travel": True},
+                        source_evidence_ids=list(anchor.get("source_ids") or []) if anchor else [],
+                        evidence_refs=list(anchor.get("evidence_refs") or []) if anchor else [],
+                        metadata=dep_meta,
                     )
                 )
         else:
@@ -625,18 +809,25 @@ class BalancedScheduleBuilder(ScheduleBuilder):
                 rest_start = curr + 15
                 rest_end = min(rest_start + 75, DINNER_TARGET_MINUTES - 15)
                 if rest_end - rest_start >= 30:
+                    stay_note = (
+                        f"at {anchor['name']}"
+                        if anchor and anchor.get("name")
+                        else "at your hotel"
+                    )
                     activities.append(
                         ScheduledActivity(
                             order_index=order,
                             title=f"Evening Stroll & Rest in {area}",
                             description=(
-                                f"Unwind at your hotel or browse local cafés and markets in {area}."
+                                f"Unwind {stay_note} or browse local cafés and markets in {area}."
                             ),
                             activity_type="relaxation",
                             start_time=_minutes_to_time_str(rest_start),
                             end_time=_minutes_to_time_str(rest_end),
                             duration_minutes=rest_end - rest_start,
-                            location_name=area,
+                            location_name=(anchor.get("neighborhood") if anchor else None) or area,
+                            latitude=anchor_lat,
+                            longitude=anchor_lon,
                             currency=constraints.budget_currency,
                             metadata={"geographic_zone": area, "is_free_assumption": True},
                         )
@@ -647,7 +838,23 @@ class BalancedScheduleBuilder(ScheduleBuilder):
             dinner_start = max(curr + 15, DINNER_TARGET_MINUTES)
             dinner_start = min(dinner_start, 20 * 60)
             dinner_end = min(dinner_start + DINNER_DURATION_MINUTES, DAY_END_LIMIT_MINUTES)
-            dinner_rest = self._pick_restaurant(constraints.restaurants, day_number, "dinner", area)
+            dinner_rest, dinner_dist_km, dinner_hours_ok = pick_best_restaurant_for_slot(
+                constraints.restaurants,
+                meal_type="dinner",
+                target_start_minutes=dinner_start,
+                target_end_minutes=dinner_end,
+                destination=destination,
+                zone=area,
+                anchor_lat=prev_lat or anchor_lat,
+                anchor_lon=prev_lon or anchor_lon,
+                day_date=day_date,
+                target_currency=constraints.budget_currency,
+                per_meal_food_budget=per_meal_food_budget,
+                dietary_needs=dietary_needs,
+                used_identities=used_restaurants,
+                recent_cuisines=recent_cuisines,
+                fx_rates=constraints.fx_rates,
+            )
             activities.append(
                 self._make_meal_activity(
                     order_index=order,
@@ -659,6 +866,10 @@ class BalancedScheduleBuilder(ScheduleBuilder):
                     currency=constraints.budget_currency,
                     restaurant=dinner_rest,
                     transit_mins=15,
+                    dist_km=dinner_dist_km,
+                    hours_verified=dinner_hours_ok,
+                    per_meal_food_budget=per_meal_food_budget,
+                    fx_rates=constraints.fx_rates,
                 )
             )
 
@@ -682,6 +893,7 @@ class BalancedScheduleBuilder(ScheduleBuilder):
                 cost_amount=a.cost_amount,
                 currency=a.currency,
                 source_evidence_ids=a.source_evidence_ids,
+                evidence_refs=a.evidence_refs,
                 travel_from_prev_duration_minutes=a.travel_from_prev_duration_minutes,
                 travel_from_prev_distance_km=a.travel_from_prev_distance_km,
                 metadata=a.metadata,
@@ -732,6 +944,7 @@ class BalancedScheduleBuilder(ScheduleBuilder):
             image_license=rep_att.image_license if rep_att else None,
             image_license_url=rep_att.image_license_url if rep_att else None,
             image_alt_text=rep_att.image_alt_text if rep_att else None,
+            accommodation_anchor=anchor,
         )
 
     def _populate_themed_leisure_blocks(
@@ -880,18 +1093,22 @@ class BalancedScheduleBuilder(ScheduleBuilder):
         num_days = max(1, constraints.days_count)
         max_per_day = _pace_capacity(constraints.pace)
 
-        geo_items = [
-            GeoLocation(
-                id=c.id,
-                name=c.name,
-                latitude=c.latitude,
-                longitude=c.longitude,
-                zone=c.geographic_zone,
-                is_excursion=c.is_day_trip,
-                metadata={"candidate": c},
+        geo_items = []
+        for c in attractions:
+            c_lat, c_lon, _, _ = sanitize_coordinates(
+                c.latitude, c.longitude, reject_null_island=True
             )
-            for c in attractions
-        ]
+            geo_items.append(
+                GeoLocation(
+                    id=c.id,
+                    name=c.name,
+                    latitude=c_lat,
+                    longitude=c_lon,
+                    zone=c.geographic_zone,
+                    is_excursion=c.is_day_trip,
+                    metadata={"candidate": c},
+                )
+            )
 
         # If we have fewer city attractions than days, target <= 2 per day so days stay well-spread
         city_count = sum(1 for item in geo_items if not item.is_excursion)
@@ -952,6 +1169,20 @@ class BalancedScheduleBuilder(ScheduleBuilder):
 
         planned_days: list[PlannedDay] = []
         base_date = constraints.start_date
+        used_restaurants: set[str] = set()
+        recent_cuisines: list[str] = []
+        per_meal_food_budget, _ = resolve_per_meal_food_budget_values(
+            budget_amount=constraints.budget_amount,
+            budget_currency=constraints.budget_currency,
+            budget_basis=constraints.budget_basis,
+            days_count=num_days,
+            travellers=constraints.travellers,
+            food_breakdown_amount=constraints.food_budget_amount,
+        )
+        dietary_needs = extract_explicit_dietary_tags(
+            *(constraints.special_requirements or []),
+            *(constraints.interests or []),
+        )
         for d_num in range(1, num_days + 1):
             day_date = (base_date + dt.timedelta(days=d_num - 1)) if base_date else None
             planned_days.append(
@@ -960,6 +1191,10 @@ class BalancedScheduleBuilder(ScheduleBuilder):
                     day_date=day_date,
                     attractions=day_buckets[d_num - 1],
                     constraints=constraints,
+                    used_restaurants=used_restaurants,
+                    recent_cuisines=recent_cuisines,
+                    per_meal_food_budget=per_meal_food_budget,
+                    dietary_needs=dietary_needs,
                 )
             )
 
@@ -970,14 +1205,163 @@ class BalancedScheduleBuilder(ScheduleBuilder):
             f"Practical {num_days}-day travel plan for {constraints.destination} organized by "
             "geographic zone, realistic travel times, and balanced daily pacing."
         )
+        scope = resolve_destination_scope(
+            constraints.destination,
+            confirmed_destinations=constraints.confirmed_destinations,
+            scope_mode=constraints.destination_scope_mode,
+        )
+        accommodation_anchors = {
+            str(d.day_number): d.accommodation_anchor
+            for d in planned_days
+            if d.accommodation_anchor is not None
+        }
         return ItineraryPlan(
             title=title,
             description=desc,
             days=planned_days,
             total_cost=None,
             currency=constraints.budget_currency,
-            metadata={"pace": constraints.pace, "travellers": constraints.travellers},
+            metadata={
+                "pace": constraints.pace,
+                "travellers": constraints.travellers,
+                "accommodation_anchors": accommodation_anchors,
+                "destination_hierarchy": (
+                    scope.primary.model_dump(mode="json") if scope.primary else None
+                ),
+                "confirmed_destinations": [
+                    loc.name
+                    for loc in scope.confirmed_locations
+                    if loc.location_type in ("city", "locality", "venue")
+                ],
+                "destination_scope_mode": scope.scope_mode,
+            },
         )
+
+    def _resolve_day_accommodation(
+        self,
+        *,
+        constraints: PlanningConstraints,
+        destination: str,
+        area: str | None,
+        attractions: list[AttractionCandidate],
+    ) -> dict[str, Any] | None:
+        """Select day accommodation anchor without cross-city mismatch or invented coords."""
+        selected = constraints.selected_accommodation
+        pool = list(constraints.accommodations or [])
+        if not selected and not pool:
+            return None
+
+        scope = resolve_destination_scope(
+            destination,
+            confirmed_destinations=constraints.confirmed_destinations,
+            scope_mode=constraints.destination_scope_mode,
+        )
+        confirmed_cities = [
+            loc.name
+            for loc in scope.confirmed_locations
+            if loc.location_type in ("city", "locality") and len(loc.name) >= 3
+        ]
+
+        parsed_dest = parse_destination_location(destination)
+        is_broad_dest = bool(parsed_dest and parsed_dest.location_type in ("country", "region"))
+
+        day_city: str | None = None
+        day_text = " ".join(
+            [
+                area or "",
+                *(att.location_name or "" for att in attractions if not att.is_day_trip),
+                *(att.geographic_zone or "" for att in attractions if not att.is_day_trip),
+            ]
+        ).lower()
+        for city_name in confirmed_cities:
+            if re.search(rf"\b{re.escape(city_name.lower())}\b", day_text):
+                day_city = city_name
+                break
+        if day_city is None:
+            for att in attractions:
+                if att.is_day_trip:
+                    continue
+                att_loc = parse_destination_location(att.location_name or att.geographic_zone or "")
+                if att_loc and att_loc.city:
+                    day_city = att_loc.city
+                    break
+        if day_city is None and parsed_dest and parsed_dest.city:
+            day_city = parsed_dest.city
+
+        def _hotel_text(h: dict[str, Any]) -> str:
+            return " ".join(
+                str(h.get(k) or "")
+                for k in ("name", "neighborhood", "address", "city", "location_name", "description")
+            ).lower()
+
+        def _hotel_matches_city(h: dict[str, Any], city: str) -> bool:
+            return bool(re.search(rf"\b{re.escape(city.lower())}\b", _hotel_text(h)))
+
+        def _hotel_conflicts_with_city(h: dict[str, Any], target_city: str) -> bool:
+            if _hotel_matches_city(h, target_city):
+                return False
+            txt = _hotel_text(h)
+            for other in confirmed_cities:
+                if other.lower() != target_city.lower() and re.search(
+                    rf"\b{re.escape(other.lower())}\b", txt
+                ):
+                    return True
+            return False
+
+        chosen: dict[str, Any] | None = None
+        selection_source = "researched_fallback"
+
+        if selected:
+            multi_city_conflict = (
+                day_city
+                and len(confirmed_cities) > 1
+                and _hotel_conflicts_with_city(selected, day_city)
+            )
+            if multi_city_conflict:
+                chosen = None
+            elif is_broad_dest and day_city and not _hotel_matches_city(selected, day_city):
+                if any(_hotel_matches_city(h, day_city) for h in pool):
+                    chosen = None
+                else:
+                    chosen = selected
+                    selection_source = "user_selected"
+            else:
+                chosen = selected
+                selection_source = "user_selected"
+
+        if chosen is None and pool:
+            city_matches = [h for h in pool if day_city and _hotel_matches_city(h, day_city)]
+            if city_matches:
+                chosen = next((h for h in city_matches if h.get("is_selected")), city_matches[0])
+                selection_source = (
+                    "user_selected" if chosen.get("is_selected") else "researched_fallback"
+                )
+            elif not is_broad_dest:
+                chosen = next((h for h in pool if h.get("is_selected")), pool[0])
+                selection_source = (
+                    "user_selected" if chosen.get("is_selected") else "researched_fallback"
+                )
+
+        if chosen is None:
+            return None
+
+        h_lat, h_lon, _, _ = sanitize_coordinates(
+            chosen.get("latitude"), chosen.get("longitude"), reject_null_island=True
+        )
+        return {
+            "id": chosen.get("id"),
+            "name": str(chosen.get("name") or "").strip(),
+            "tier": chosen.get("tier"),
+            "neighborhood": chosen.get("neighborhood"),
+            "city": day_city or chosen.get("city"),
+            "latitude": h_lat,
+            "longitude": h_lon,
+            "has_valid_coordinates": h_lat is not None and h_lon is not None,
+            "is_selected": bool(chosen.get("is_selected")),
+            "selection_source": selection_source,
+            "source_ids": list(chosen.get("source_ids") or []),
+            "evidence_refs": list(chosen.get("evidence_refs") or []),
+        }
 
     def _calc_transit(
         self,
@@ -990,8 +1374,10 @@ class BalancedScheduleBuilder(ScheduleBuilder):
         next_zone: str | None = None,
     ) -> tuple[int, float | None, str, str]:
         """Calculate conservative transit duration, distance, mode, and uncertainty note."""
-        if lat1 is not None and lon1 is not None and lat2 is not None and lon2 is not None:
-            dist = DistanceCalculator.haversine_distance(lat1, lon1, lat2, lon2)
+        p_lat, p_lon, _, _ = sanitize_coordinates(lat1, lon1)
+        n_lat, n_lon, _, _ = sanitize_coordinates(lat2, lon2)
+        if p_lat is not None and p_lon is not None and n_lat is not None and n_lon is not None:
+            dist = DistanceCalculator.haversine_distance(p_lat, p_lon, n_lat, n_lon)
             if dist is not None:
                 mode = (
                     TransportMode.WALKING
@@ -1000,9 +1386,18 @@ class BalancedScheduleBuilder(ScheduleBuilder):
                         TransportMode.INTERCITY if dist >= 25.0 else TransportMode.PUBLIC_TRANSPORT
                     )
                 )
-                est = self.travel_estimator.estimate(lat1, lon1, lat2, lon2, mode=mode)
+                est = self.travel_estimator.estimate(p_lat, p_lon, n_lat, n_lon, mode=mode)
                 if est:
-                    return est.duration_minutes, round(dist, 2), est.mode.value, est.disclaimer
+                    est_km = (
+                        round(est.estimated_route_distance_km, 2)
+                        if est.estimated_route_distance_km is not None
+                        else round(dist, 2)
+                    )
+                    disclaimer = (
+                        f"Estimated route ~{est_km:.1f} km "
+                        f"(~{round(dist, 1):.1f} km straight-line). {est.disclaimer}"
+                    )
+                    return est.duration_minutes, est_km, est.mode.value, disclaimer
 
         zone_est = self.travel_estimator.estimate_zone_transfer(
             origin_zone=prev_zone,
@@ -1037,6 +1432,7 @@ class BalancedScheduleBuilder(ScheduleBuilder):
             "is_excursion": is_excursion or cand.is_day_trip,
             "confidence_status": cand.confidence_status,
             "booking_links": cand.booking_links,
+            "evidence_refs": list(cand.evidence_refs or []),
             "image_search_url": cand.image_search_url
             or BookingLinkBuilder.google_images_search_url(cand.name, destination=destination),
         }
@@ -1057,9 +1453,17 @@ class BalancedScheduleBuilder(ScheduleBuilder):
         if travel_mode:
             meta["travel_mode"] = travel_mode
             meta["is_approximate_travel"] = True
+        if dist_km is not None:
+            meta["travel_from_prev_estimated_route_km"] = dist_km
+            meta["travel_distance_basis"] = "estimated_route_from_straight_line"
+        else:
+            meta["travel_distance_basis"] = "unavailable"
         if travel_disclaimer:
             meta["travel_disclaimer"] = travel_disclaimer
 
+        c_lat, c_lon, _, _ = sanitize_coordinates(
+            cand.latitude, cand.longitude, reject_null_island=True
+        )
         return ScheduledActivity(
             order_index=order_index,
             title=cand.name,
@@ -1069,36 +1473,16 @@ class BalancedScheduleBuilder(ScheduleBuilder):
             end_time=_minutes_to_time_str(end_mins),
             duration_minutes=duration_mins,
             location_name=cand.geographic_zone or cand.location_name or cand.name,
-            latitude=cand.latitude,
-            longitude=cand.longitude,
+            latitude=c_lat,
+            longitude=c_lon,
             cost_amount=cand.cost_estimate,
             currency=cand.currency,
             source_evidence_ids=cand.source_ids,
+            evidence_refs=list(cand.evidence_refs or []),
             travel_from_prev_duration_minutes=transit_mins,
             travel_from_prev_distance_km=dist_km,
             metadata=meta,
         )
-
-    def _pick_restaurant(
-        self,
-        restaurants: list[dict[str, Any]],
-        day_number: int,
-        meal_type: str,
-        zone: str | None,
-    ) -> dict[str, Any] | None:
-        if not restaurants:
-            return None
-        zone_low = (zone or "").lower()
-        matching = [
-            r
-            for r in restaurants
-            if not zone_low
-            or zone_low in str(r.get("geographic_zone") or r.get("area") or "").lower()
-        ]
-        pool = matching or restaurants
-        # Offset lunch vs dinner deterministically so same restaurant never appears twice in a day
-        offset = (day_number - 1) * 2 + (1 if meal_type == "dinner" else 0)
-        return pool[offset % len(pool)]
 
     def _make_meal_activity(
         self,
@@ -1112,7 +1496,19 @@ class BalancedScheduleBuilder(ScheduleBuilder):
         currency: str,
         restaurant: dict[str, Any] | None,
         transit_mins: int,
+        dist_km: float | None = None,
+        hours_verified: bool = False,
+        per_meal_food_budget: float | None = None,
+        fx_rates: Any = None,
     ) -> ScheduledActivity:
+        price_tier = "unknown"
+        affordability = "unverified"
+        tags: list[str] = []
+        informational_links: list[dict[str, Any]] = []
+        opening_hours: str | None = None
+        orig_amount: float | None = None
+        orig_currency: str | None = None
+
         if restaurant:
             name = str(restaurant.get("name") or "")
             cuisine = str(restaurant.get("cuisine") or "Local Cuisine")
@@ -1120,15 +1516,40 @@ class BalancedScheduleBuilder(ScheduleBuilder):
             title = f"{'Lunch' if meal_type == 'lunch' else 'Dinner'}: {name}"
             desc = str(restaurant.get("description") or "") or f"Enjoy {cuisine} in {rest_area}."
             raw_amt = restaurant.get("price_amount")
-            rest_curr = str(restaurant.get("price_currency") or currency)
-            cost = (
-                float(raw_amt)
-                if isinstance(raw_amt, (int, float)) and rest_curr.upper() == currency.upper()
-                else None
+            orig_amount = float(raw_amt) if isinstance(raw_amt, (int, float)) else None
+            orig_currency = (
+                str(restaurant.get("price_currency") or "").strip().upper() or None
             )
+            price_tier, affordability, converted = classify_restaurant_pricing(
+                price_amount=orig_amount,
+                price_currency=orig_currency,
+                target_currency=currency,
+                fx_rates=fx_rates,
+                per_meal_food_budget=per_meal_food_budget,
+            )
+            if converted is not None:
+                cost: float | None = converted
+            elif orig_amount is not None and (
+                orig_currency is None or orig_currency == currency.upper()
+            ):
+                cost = orig_amount
+            else:
+                cost = None
             booking_links = list(restaurant.get("booking_links") or [])
+            informational_links = list(restaurant.get("informational_links") or [])
+            opening_hours = restaurant.get("opening_hours")
+            tags = list(restaurant.get("dietary_tags") or []) or extract_explicit_dietary_tags(
+                desc, cuisine
+            )
             img_meta = restaurant.get("image") or {}
             source_ids = list(restaurant.get("source_ids") or [])
+            evidence_refs = list(restaurant.get("evidence_refs") or [])
+            r_lat, r_lon, _, _ = sanitize_coordinates(
+                restaurant.get("latitude"),
+                restaurant.get("longitude"),
+                reject_null_island=True,
+            )
+            r_address = restaurant.get("address")
         else:
             title = (
                 f"{'Midday Lunch Break' if meal_type == 'lunch' else 'Evening Dinner'} in {area}"
@@ -1141,6 +1562,39 @@ class BalancedScheduleBuilder(ScheduleBuilder):
             booking_links = []
             img_meta = {}
             source_ids = []
+            evidence_refs = []
+            r_lat, r_lon = None, None
+            r_address = None
+
+        meal_meta: dict[str, Any] = {
+            "is_meal": True,
+            "meal_type": meal_type,
+            "geographic_zone": area,
+            "booking_links": booking_links,
+            "informational_links": informational_links,
+            "price_tier": price_tier,
+            "affordability_status": affordability,
+            "opening_hours": opening_hours,
+            "opening_hours_verified": bool(hours_verified and opening_hours),
+            "dietary_tags": tags,
+            "evidence_refs": evidence_refs,
+            "travel_distance_basis": "straight_line" if dist_km is not None else "unavailable",
+            "image_url": img_meta.get("image_url"),
+            "image_search_url": img_meta.get("image_search_url")
+            or BookingLinkBuilder.google_images_search_url(title, destination=destination),
+            "image_source_name": img_meta.get("source_name"),
+            "image_source_url": img_meta.get("source_url"),
+            "image_source_domain": img_meta.get("source_domain"),
+            "image_alt_text": img_meta.get("alt_text"),
+            "image_attribution": img_meta.get("attribution"),
+            "image_license": img_meta.get("license"),
+            "image_license_url": img_meta.get("license_url"),
+            "image_reuse_status": img_meta.get("reuse_status"),
+        }
+        if orig_amount is not None:
+            meal_meta["original_price_amount"] = orig_amount
+        if orig_currency:
+            meal_meta["original_price_currency"] = orig_currency
 
         return ScheduledActivity(
             order_index=order_index,
@@ -1151,27 +1605,16 @@ class BalancedScheduleBuilder(ScheduleBuilder):
             end_time=_minutes_to_time_str(end_mins),
             duration_minutes=end_mins - start_mins,
             location_name=area,
+            location_address=r_address,
+            latitude=r_lat,
+            longitude=r_lon,
             cost_amount=cost,
             currency=currency,
             source_evidence_ids=source_ids,
+            evidence_refs=evidence_refs,
             travel_from_prev_duration_minutes=transit_mins,
-            metadata={
-                "is_meal": True,
-                "meal_type": meal_type,
-                "geographic_zone": area,
-                "booking_links": booking_links,
-                "image_url": img_meta.get("image_url"),
-                "image_search_url": img_meta.get("image_search_url")
-                or BookingLinkBuilder.google_images_search_url(title, destination=destination),
-                "image_source_name": img_meta.get("source_name"),
-                "image_source_url": img_meta.get("source_url"),
-                "image_source_domain": img_meta.get("source_domain"),
-                "image_alt_text": img_meta.get("alt_text"),
-                "image_attribution": img_meta.get("attribution"),
-                "image_license": img_meta.get("license"),
-                "image_license_url": img_meta.get("license_url"),
-                "image_reuse_status": img_meta.get("reuse_status"),
-            },
+            travel_from_prev_distance_km=dist_km,
+            metadata=meal_meta,
         )
 
     def _generate_day_title(

@@ -214,25 +214,71 @@ export function EntityImage({
 }
 
 interface ExternalLinksBarProps {
-  links?: ExternalLink[] | Array<{ label: string; url: string; provider: string; availabilityNote?: string | null; isSearchLink?: boolean }>;
+  links?:
+    | ExternalLink[]
+    | Array<{
+        label: string;
+        url: string;
+        provider: string;
+        linkType?: string;
+        link_type?: string;
+        availabilityNote?: string | null;
+        isSearchLink?: boolean;
+      }>;
+  informationalLinks?: ExternalLink[];
   imageSearchUrl?: string | null;
+  showUnavailableNote?: boolean;
   className?: string;
+}
+
+function linkTypeShortBadge(linkType?: string): string | null {
+  switch (linkType) {
+    case 'direct_booking':
+      return 'Book';
+    case 'official_provider':
+      return 'Official';
+    case 'search_results':
+    case 'search':
+      return 'Search';
+    default:
+      return null;
+  }
 }
 
 export function ExternalLinksBar({
   links,
+  informationalLinks,
   imageSearchUrl,
+  showUnavailableNote = false,
   className,
 }: ExternalLinksBarProps) {
   const safeImageSearchUrl = sanitizeSafeWebUrl(imageSearchUrl);
   const safeLinks = (links ?? [])
     .map((link) => {
       const safe = sanitizeSafeWebUrl(link.url);
+      if (!safe) return null;
+      const lt =
+        ('linkType' in link ? link.linkType : undefined) ??
+        ('link_type' in link ? link.link_type : undefined);
+      if (lt === 'informational' || lt === 'unavailable') {
+        return null;
+      }
+      return { ...link, url: safe, resolvedType: lt };
+    })
+    .filter((l): l is NonNullable<typeof l> => l !== null);
+
+  const safeInfoLinks = (informationalLinks ?? [])
+    .map((link) => {
+      const safe = sanitizeSafeWebUrl(link.url);
       return safe ? { ...link, url: safe } : null;
     })
     .filter((l): l is NonNullable<typeof l> => l !== null);
 
-  const hasLinks = safeLinks.length > 0 || Boolean(safeImageSearchUrl);
+  const hasLinks =
+    safeLinks.length > 0 ||
+    safeInfoLinks.length > 0 ||
+    Boolean(safeImageSearchUrl) ||
+    showUnavailableNote;
   if (!hasLinks) {
     return null;
   }
@@ -250,22 +296,48 @@ export function ExternalLinksBar({
           Google Images
         </a>
       )}
-      {safeLinks.slice(0, 4).map((link) => (
+      {safeLinks.slice(0, 4).map((link) => {
+        const badgeText = linkTypeShortBadge(link.resolvedType);
+        return (
+          <a
+            key={`${link.provider}-${link.url}`}
+            href={link.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={
+              link.availabilityNote ??
+              (link.isSearchLink
+                ? 'Search results — confirm live availability and rates on provider site'
+                : 'Opens external provider website in a new tab')
+            }
+            className="border-border bg-background hover:bg-muted text-muted-foreground hover:text-foreground inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition-colors"
+          >
+            <ExternalLinkIcon className="size-3" />
+            {link.label}
+            {badgeText && (
+              <span className="text-muted-foreground/80 text-[10px]">
+                ({badgeText})
+              </span>
+            )}
+          </a>
+        );
+      })}
+      {showUnavailableNote && safeLinks.length === 0 && (
+        <span className="text-muted-foreground text-[11px] italic">
+          Booking link unavailable
+        </span>
+      )}
+      {safeInfoLinks.slice(0, 2).map((info) => (
         <a
-          key={`${link.provider}-${link.url}`}
-          href={link.url}
+          key={`info-${info.provider}-${info.url}`}
+          href={info.url}
           target="_blank"
           rel="noopener noreferrer"
-          title={
-            link.availabilityNote ??
-            (link.isSearchLink
-              ? 'Search link — confirm live availability and rates on provider site'
-              : 'Opens external provider website in a new tab')
-          }
-          className="border-border bg-background hover:bg-muted text-muted-foreground hover:text-foreground inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition-colors"
+          title="Informational travel reference — not a booking link"
+          className="border-border/60 bg-muted/30 hover:bg-muted text-muted-foreground inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition-colors"
         >
           <ExternalLinkIcon className="size-3" />
-          {link.label}
+          {info.label} (Info)
         </a>
       ))}
     </div>

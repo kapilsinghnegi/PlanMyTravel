@@ -6,6 +6,7 @@ export interface ChatMessage {
   content: string;
   createdAt: Date;
   sources?: ResearchSource[];
+  evidenceRefs?: EvidenceRef[];
 }
 
 export type FieldStatus = 'known' | 'inferred' | 'unknown' | 'confirmed';
@@ -116,9 +117,12 @@ export type AccommodationTier = 'budget' | 'midrange' | 'premium';
 
 export type BudgetFitStatus =
   | 'within_budget'
+  | 'estimated_within_budget'
   | 'near_budget'
   | 'over_budget'
   | 'incomplete_estimate'
+  | 'conversion_unavailable'
+  | 'stale_fx'
   | 'insufficient_evidence';
 
 export type TaxesStatus = 'included' | 'excluded' | 'unknown';
@@ -156,25 +160,104 @@ export interface ImageMetadata {
   candidates?: ImageMetadata[];
 }
 
-export type ResearchVerification = 'verified' | 'estimated' | 'unverified';
+export type ResearchVerification = 'verified' | 'estimated' | 'unverified' | 'stale';
 
 export type ResearchSynthesisStatus = 'complete' | 'incomplete';
+
+export type EvidenceSourceType =
+  | 'official_provider'
+  | 'official_tourism'
+  | 'booking_platform'
+  | 'encyclopedia'
+  | 'editorial_guide'
+  | 'review_platform'
+  | 'blog_or_social'
+  | 'unknown';
+
+export type EvidenceTrustLevel = 'high' | 'medium' | 'low' | 'unverified';
+
+export type EvidenceClaimType =
+  | 'fact'
+  | 'price'
+  | 'opening_hours'
+  | 'location'
+  | 'description'
+  | 'availability'
+  | 'transport_route'
+  | 'accommodation'
+  | 'booking_provider'
+  | 'itinerary_item'
+  | 'budget_estimate'
+  | 'practical_info'
+  | 'recommendation';
+
+export type EvidenceCoverageStatus =
+  | 'verified'
+  | 'estimated'
+  | 'unverified'
+  | 'unavailable';
+
+export interface EvidenceRef {
+  claimType: EvidenceClaimType;
+  claimKey: string;
+  claimText?: string | null;
+  sourceId?: string | null;
+  excerpt?: string | null;
+  status: EvidenceCoverageStatus;
+  trustLevel?: EvidenceTrustLevel;
+  retrievedAt?: string | null;
+  publishedAt?: string | null;
+  citationNumber?: number | null;
+  note?: string | null;
+}
 
 export interface ResearchSource {
   id: string;
   title: string;
   url: string;
+  publisher?: string | null;
   domain: string;
+  sourceType?: EvidenceSourceType;
   category: ResearchSourceCategory;
+  trustLevel?: EvidenceTrustLevel;
   confidence: number;
   verification: ResearchVerification;
   retrievedAt: string;
+  publishedAt?: string | null;
   section: string;
+  contentHash?: string | null;
+  citationNumber?: number | null;
 }
 
 export interface ResearchInsight {
   title: string;
   detail: string;
+}
+
+export type LocationType = 'country' | 'region' | 'city' | 'locality' | 'venue';
+export type CoordinateSource =
+  | 'user'
+  | 'provider'
+  | 'research_evidence'
+  | 'unknown';
+export type CoordinateConfidence = 'high' | 'medium' | 'low' | 'unknown';
+export type DestinationScopeMode = 'auto' | 'multi_region' | 'country_wide';
+
+export interface NormalizedLocation {
+  name: string;
+  normalizedName: string;
+  rawText?: string | null;
+  locationType: LocationType;
+  countryCode?: string | null;
+  countryName?: string | null;
+  adminRegion?: string | null;
+  city?: string | null;
+  locality?: string | null;
+  parentLocation?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  coordinateSource?: CoordinateSource;
+  coordinateConfidence?: CoordinateConfidence;
 }
 
 export interface ResearchAttraction {
@@ -184,6 +267,12 @@ export interface ResearchAttraction {
   description: string;
   location: string | null;
   geographicZone?: string | null;
+  address?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  coordinateSource?: CoordinateSource | null;
+  coordinateConfidence?: CoordinateConfidence | null;
+  normalizedLocation?: NormalizedLocation | null;
   openingHours?: string | null;
   estimatedDuration: string | null;
   priceNote: string | null;
@@ -196,6 +285,7 @@ export interface ResearchAttraction {
   reviewCount?: number | null;
   sourceIds: string[];
   sourceUrls?: string[];
+  evidenceRefs?: EvidenceRef[];
   bookingLinks?: ExternalLink[];
   image?: ImageMetadata | null;
   confidenceStatus?: DataConfidence;
@@ -208,6 +298,12 @@ export interface ResearchLocalExperience {
   description: string;
   location?: string | null;
   geographicZone?: string | null;
+  address?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  coordinateSource?: CoordinateSource | null;
+  coordinateConfidence?: CoordinateConfidence | null;
+  normalizedLocation?: NormalizedLocation | null;
   estimatedDuration?: string | null;
   priceNote: string | null;
   bestFor: string | null;
@@ -215,6 +311,7 @@ export interface ResearchLocalExperience {
   rating?: number | null;
   reviewCount?: number | null;
   sourceIds: string[];
+  evidenceRefs?: EvidenceRef[];
   bookingLinks?: ExternalLink[];
   image?: ImageMetadata | null;
   confidenceStatus?: DataConfidence;
@@ -226,13 +323,25 @@ export interface ResearchRestaurant {
   cuisine: string;
   area: string | null;
   geographicZone: string | null;
+  address?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  coordinateSource?: CoordinateSource | null;
+  coordinateConfidence?: CoordinateConfidence | null;
+  normalizedLocation?: NormalizedLocation | null;
   description: string;
   mealTypes: string[];
   priceNote: string | null;
   rating: number | null;
   reviewCount: number | null;
   sourceIds: string[];
+  evidenceRefs?: EvidenceRef[];
   bookingLinks: ExternalLink[];
+  informationalLinks?: ExternalLink[];
+  openingHours?: string | null;
+  priceTier?: string | null;
+  affordabilityStatus?: string | null;
+  dietaryTags?: string[];
   image: ImageMetadata | null;
   confidenceStatus: DataConfidence;
 }
@@ -241,6 +350,12 @@ export interface ResearchDayTrip {
   id?: string | null;
   name: string;
   region: string | null;
+  address?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  coordinateSource?: CoordinateSource | null;
+  coordinateConfidence?: CoordinateConfidence | null;
+  normalizedLocation?: NormalizedLocation | null;
   description: string;
   distanceNote: string | null;
   travelTimeNote: string | null;
@@ -248,7 +363,13 @@ export interface ResearchDayTrip {
   priceNote: string | null;
   highlights: string[];
   sourceIds: string[];
+  evidenceRefs?: EvidenceRef[];
   bookingLinks: ExternalLink[];
+  informationalLinks?: ExternalLink[];
+  openingHours?: string | null;
+  priceTier?: string | null;
+  affordabilityStatus?: string | null;
+  dietaryTags?: string[];
   image: ImageMetadata | null;
   confidenceStatus: DataConfidence;
 }
@@ -259,6 +380,7 @@ export interface ResearchTransportOption {
   costEstimate: string | null;
   tips: string | null;
   sourceIds: string[];
+  evidenceRefs?: EvidenceRef[];
 }
 
 export interface ResearchTransportRoute {
@@ -284,6 +406,7 @@ export interface ResearchTransportRoute {
   listingUrl: string | null;
   sourceIds: string[];
   sourceUrls?: string[];
+  evidenceRefs?: EvidenceRef[];
   bookingLinks: ExternalLink[];
   lastResearchedAt?: string | null;
   confidenceStatus: DataConfidence;
@@ -305,6 +428,7 @@ export interface ResearchTransferOption {
   isApproximate?: boolean;
   sourceIds: string[];
   sourceUrls?: string[];
+  evidenceRefs?: EvidenceRef[];
   bookingLinks?: ExternalLink[];
   lastResearchedAt?: string | null;
 }
@@ -322,6 +446,7 @@ export interface ResearchAccommodationArea {
   priceRange: string | null;
   bestFor: string | null;
   sourceIds: string[];
+  evidenceRefs?: EvidenceRef[];
   bookingLinks?: ExternalLink[];
 }
 
@@ -332,6 +457,9 @@ export interface ResearchHotelOption {
   address: string | null;
   latitude?: number | null;
   longitude?: number | null;
+  coordinateSource?: CoordinateSource | null;
+  coordinateConfidence?: CoordinateConfidence | null;
+  normalizedLocation?: NormalizedLocation | null;
   accommodationType: string;
   description: string | null;
   amenities?: string[];
@@ -377,6 +505,7 @@ export interface ResearchHotelOption {
   isSelected?: boolean;
   sourceIds: string[];
   sourceUrls?: string[];
+  evidenceRefs?: EvidenceRef[];
 }
 
 export interface AccommodationTierSummary {
@@ -422,6 +551,7 @@ export interface ResearchPracticalInfo {
   bestTimeToVisit: string | null;
   packing: string | null;
   sourceIds: string[];
+  evidenceRefs?: EvidenceRef[];
 }
 
 export interface ResearchBudgetItem {
@@ -441,8 +571,16 @@ export interface ResearchBudgetItem {
   priceSource?: string | null;
   confidenceStatus?: DataConfidence | null;
   sourceUrl?: string | null;
+  sourceIds?: string[];
+  evidenceRefs?: EvidenceRef[];
   calculationLabel?: string | null;
   assumptionNote?: string | null;
+  originalAmount?: number | null;
+  originalCurrency?: string | null;
+  convertedAmount?: number | null;
+  fxRate?: number | null;
+  fxRateDate?: string | null;
+  conversionStatus?: string | null;
 }
 
 export interface ResearchStatedBudget {
@@ -454,6 +592,8 @@ export interface ResearchStatedBudget {
 export interface ResearchBudget {
   currency: string | null;
   totalEstimate: number | null;
+  verifiedSubtotal?: number | null;
+  estimatedSubtotal?: number | null;
   perPersonEstimate: number | null;
   breakdown: ResearchBudgetItem[];
   notes: string[];
@@ -461,6 +601,10 @@ export interface ResearchBudget {
   withinBudget: boolean | null;
   completenessStatus?: BudgetCompleteness;
   missingCategories?: string[];
+  unpricedCategories?: string[];
+  unconvertedCategories?: string[];
+  hasStaleFx?: boolean;
+  fxDisclaimer?: string | null;
   remainingBudget?: number | null;
   shortfallAmount?: number | null;
   accommodationEstimate?: number | null;
@@ -490,6 +634,7 @@ export interface ResearchResult {
   practicalInfo: ResearchPracticalInfo;
   budget: ResearchBudget;
   sources: ResearchSource[];
+  evidenceRefs?: EvidenceRef[];
   destinationImage?: ImageMetadata | null;
   categoryStatuses?: CategoryResearchStatus[];
   bookingSelectionNote?: string | null;
@@ -497,6 +642,12 @@ export interface ResearchResult {
   completenessStatus?: ResearchCompletenessStatus;
   researchNotes: string[];
   lastResearchedAt?: string | null;
+  destinationHierarchy?: NormalizedLocation | null;
+  confirmedDestinations?: string[];
+  suggestedDestinations?: NormalizedLocation[];
+  requiresDestinationSpecificity?: boolean;
+  specificityMessage?: string | null;
+  destinationScopeMode?: DestinationScopeMode;
   schemaVersion: string;
   pricingDisclaimer: string;
 }
@@ -588,12 +739,22 @@ export function emptyProfile(): TripProfile {
 }
 
 export type WorkspaceView =
-  'overview' | 'research' | 'attractions' | 'itinerary' | 'budget';
+  | 'overview'
+  | 'research'
+  | 'attractions'
+  | 'itinerary'
+  | 'budget'
+  | 'bookings';
 
 export type TripLifecycleStatus = 'active' | 'completed' | 'archived';
 
 export type TripWorkspaceSection =
-  'assistant' | 'research' | 'attractions' | 'itinerary' | 'budget';
+  | 'assistant'
+  | 'research'
+  | 'attractions'
+  | 'itinerary'
+  | 'budget'
+  | 'bookings';
 
 export interface TripSummary {
   id: string;
@@ -635,6 +796,7 @@ export const WORKSPACE_VIEWS: WorkspaceView[] = [
   'attractions',
   'itinerary',
   'budget',
+  'bookings',
 ];
 
 export const WORKSPACE_SECTIONS: TripWorkspaceSection[] = [
@@ -643,6 +805,7 @@ export const WORKSPACE_SECTIONS: TripWorkspaceSection[] = [
   'attractions',
   'itinerary',
   'budget',
+  'bookings',
 ];
 
 export function workspaceSectionFromView(
@@ -659,6 +822,7 @@ export function sectionToWorkspaceView(section: string): WorkspaceView | null {
     case 'attractions':
     case 'itinerary':
     case 'budget':
+    case 'bookings':
       return section;
     default:
       return null;

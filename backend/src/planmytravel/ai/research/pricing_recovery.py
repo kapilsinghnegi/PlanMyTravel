@@ -29,8 +29,9 @@ _PRICING_RECOVERY_SYSTEM_PROMPT = """You extract grounded trip cost estimates fr
 web research findings for a travel budget breakdown.
 
 Rules:
-1. Express all `budget.breakdown` items in one `budget.currency` (prefer the traveller's
-   stated currency when present, otherwise the primary currency in the findings).
+1. Preserve each category item's real ISO currency from the evidence (`INR`, `JPY`, `USD`,
+   `EUR`, `GBP`, etc.) and NEVER relabel a foreign numeric price with the traveller's
+   currency without converting.
 2. Include relevant categories such as Accommodation, Food & Dining, Local Transport,
    Activities & Entry Fees, and Flights/Rail (if a departure location is provided).
 3. Use ONLY allowed `scope` values: `fixed_total`, `one_time`, `per_person`,
@@ -38,9 +39,10 @@ Rules:
    `per_group`, `round_trip`, `daily`, `unknown`.
 4. Only include numeric `amount` values supported by retrieved cost findings. If a
    category has no cost evidence at all, set `is_missing: true`, `amount: null`, and
-   `scope: "unknown"`. Never invent prices without evidence.
-5. Set `budget.total_estimate` to the arithmetic sum of the non-missing category totals
-   for the trip, and `budget.per_person_estimate` to `total_estimate / travellers`."""
+   `scope: "unknown"`. Never invent prices or `1` placeholders without evidence.
+5. Set `budget.total_estimate` to the arithmetic sum of the same-currency non-missing
+   category totals for the trip, and `budget.per_person_estimate` to
+   `total_estimate / travellers`."""
 
 
 async def recover_pricing_from_evidence(

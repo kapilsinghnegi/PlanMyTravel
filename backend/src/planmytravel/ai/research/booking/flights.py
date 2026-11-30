@@ -8,7 +8,12 @@ from datetime import UTC, date, datetime
 from planmytravel.ai.research.brief import ResearchBrief
 from planmytravel.ai.research.sources import normalize_url
 from planmytravel.core.config import Settings
-from planmytravel.planning.booking import BookingLinkBuilder, sanitize_external_url
+from planmytravel.planning.booking import (
+    BookingLinkBuilder,
+    classify_external_link_url,
+    sanitize_external_url,
+)
+from planmytravel.planning.money import resolve_explicit_or_parsed_money
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import (
     BookingCategoryState,
@@ -97,7 +102,13 @@ def normalize_and_enrich_flights(
         seen.add(dedupe_key)
 
         matched = [source_map[sid] for sid in route.source_ids if sid in source_map]
-        listing_url = sanitize_external_url(route.listing_url)
+        raw_listing = sanitize_external_url(route.listing_url)
+        listing_url = (
+            raw_listing
+            if raw_listing
+            and classify_external_link_url(raw_listing) in ("direct_booking", "official_provider")
+            else None
+        )
         if not listing_url:
             for src in matched:
                 if src.category in (
@@ -105,8 +116,28 @@ def normalize_and_enrich_flights(
                     SourceCategory.TRANSPORT,
                     SourceCategory.OFFICIAL,
                 ):
-                    listing_url = sanitize_external_url(src.url)
-                    break
+                    cand_url = sanitize_external_url(src.url)
+                    if cand_url and classify_external_link_url(cand_url) in (
+                        "direct_booking",
+                        "official_provider",
+                    ):
+                        listing_url = cand_url
+                        break
+
+        info_links = [
+            ExternalLinkSchema(
+                label=link.label,
+                url=link.url,
+                provider=link.provider,
+                link_type=link.link_type,
+                is_external=link.is_external,
+                is_search_link=link.is_search_link,
+                availability_note=link.availability_note,
+            )
+            for link in BookingLinkBuilder.informational_links_for_urls(
+                [*(s.url for s in matched), *([raw_listing] if raw_listing else [])]
+            )
+        ]
 
         links = [
             ExternalLinkSchema(
@@ -126,8 +157,20 @@ def normalize_and_enrich_flights(
             )
         ][:6]
 
+        parsed_money = resolve_explicit_or_parsed_money(
+            explicit_amount=route.price_amount,
+            explicit_currency=route.price_currency,
+            note=route.price_note,
+            context_text=f"{dep} {arr}",
+            context_currency=None,
+            default_scope=(route.price_scope.value if route.price_scope else "round_trip"),
+        )
+        eff_amount = (
+            float(parsed_money.amount) if parsed_money.amount is not None else route.price_amount
+        )
+        eff_currency = parsed_money.currency or route.price_currency
         price_status = BookingPriceStatus.UNAVAILABLE
-        if route.price_amount is not None:
+        if eff_amount is not None:
             if listing_url and any(s.verification == VerificationStatus.VERIFIED for s in matched):
                 price_status = BookingPriceStatus.SOURCED_INDICATIVE
             elif matched:
@@ -163,9 +206,22 @@ def normalize_and_enrich_flights(
                     "departure_location": dep,
                     "arrival_location": arr,
                     "listing_url": listing_url,
+                    "price_amount": eff_amount,
+                    "price_currency": eff_currency,
+                    "price_min": (
+                        float(parsed_money.amount_min)
+                        if parsed_money.amount_min is not None
+                        else route.price_min
+                    ),
+                    "price_max": (
+                        float(parsed_money.amount_max)
+                        if parsed_money.amount_max is not None
+                        else route.price_max
+                    ),
                     "price_status": price_status,
                     "price_scope": route.price_scope or PriceScope.ROUND_TRIP,
                     "booking_links": links,
+                    "informational_links": info_links,
                     "last_researched_at": route.last_researched_at or now,
                     "confidence_status": confidence,
                     "source_urls": [u for u in (normalize_url(s.url) for s in matched) if u][:4],

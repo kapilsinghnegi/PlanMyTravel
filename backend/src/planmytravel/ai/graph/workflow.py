@@ -29,6 +29,8 @@ from planmytravel.ai.graph.state import (
     TripGraphState,
 )
 from planmytravel.models.message import Message
+from planmytravel.planning.evidence import validate_evidence_refs
+from planmytravel.schemas.evidence import EvidenceSource
 from planmytravel.schemas.trip import AINotice, NextQuestion
 
 
@@ -117,6 +119,15 @@ async def run_conversational_turn(
         if isinstance(item, str) and item.strip()
     ]
 
+    raw_sources = list(final_state.get("sources") or [])
+    validated_sources = [
+        EvidenceSource.model_validate(s) for s in raw_sources if isinstance(s, dict)
+    ]
+    source_map = {s.id: s for s in validated_sources}
+    validated_refs = validate_evidence_refs(
+        final_state.get("evidence_refs") or [], source_map=source_map
+    )
+
     return GraphTurnResult(
         assistant_text=str(final_state.get("final_response") or ""),
         next_question=next_question,
@@ -124,4 +135,6 @@ async def run_conversational_turn(
         active_proposal=runtime.active_proposal,
         suggested_replies=suggestions,
         operation_result=dict(final_state.get("operation_result") or {}),
+        sources=validated_sources,
+        evidence_refs=validated_refs,
     )

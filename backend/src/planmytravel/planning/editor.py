@@ -28,13 +28,19 @@ from planmytravel.models.itinerary import (
 from planmytravel.planning.booking import BookingLinkBuilder
 from planmytravel.planning.budget import SoftBudgetOptimizer
 from planmytravel.planning.geo.distance import DistanceCalculator
-from planmytravel.planning.geo.travel_time import TravelTimeEstimator
+from planmytravel.planning.geo.hierarchy import (
+    DestinationScopeMode,
+    parse_destination_location,
+    sanitize_coordinates,
+)
+from planmytravel.planning.geo.travel_time import TransportMode, TravelTimeEstimator
 from planmytravel.planning.interfaces import (
     ItineraryPlan,
     PlannedDay,
     PlanningConstraints,
     ScheduledActivity,
 )
+from planmytravel.planning.money import FXRateTable
 from planmytravel.planning.scheduler import (
     _time_str_to_minutes,
     compute_day_feasibility_score,
@@ -235,6 +241,7 @@ def _working_to_plan(
                 cost_amount=a.cost_amount,
                 currency=a.currency,
                 source_evidence_ids=list(a.source_evidence_ids),
+                evidence_refs=list(a.metadata.get("evidence_refs") or []),
                 travel_from_prev_duration_minutes=a.metadata.get(
                     "travel_from_prev_duration_minutes"
                 ),
@@ -276,50 +283,108 @@ def _recompute_day_travel(day: WorkingDay, *, default_zone: str | None) -> int:
 
     for idx, act in enumerate(day.activities):
         act.order_index = idx
+        # Normalize invalid coordinates cleanly instead of failing or computing junk
+        a_lat, a_lon, _, _ = sanitize_coordinates(act.latitude, act.longitude)
+        if a_lat is None or a_lon is None:
+            act.latitude = None
+            act.longitude = None
         if idx == 0 or prev_act is None:
+            act.metadata.pop("travel_from_prev_duration_minutes", None)
+            act.metadata.pop("travel_from_prev_distance_km", None)
+            act.metadata.pop("travel_from_prev_straight_line_km", None)
+            act.metadata.pop("travel_distance_basis", None)
             prev_act = act
             continue
 
+        p_lat, p_lon, _, _ = sanitize_coordinates(prev_act.latitude, prev_act.longitude)
         dur_mins: int | None = act.metadata.get("travel_from_prev_duration_minutes")
-        dist_km: float | None = act.metadata.get("travel_from_prev_distance_km")
+        dist_km: float | None = None
+        straight_km: float | None = None
+        dist_basis: str | None = None
         mode: str | None = act.metadata.get("travel_mode")
+        disclaimer: str | None = act.metadata.get("travel_disclaimer")
 
-        if (
-            prev_act.latitude is not None
-            and prev_act.longitude is not None
-            and act.latitude is not None
-            and act.longitude is not None
-        ):
-            calc_dist = DistanceCalculator.haversine_distance(
-                prev_act.latitude, prev_act.longitude, act.latitude, act.longitude
-            )
+        if p_lat is not None and p_lon is not None and a_lat is not None and a_lon is not None:
+            calc_dist = DistanceCalculator.haversine_distance(p_lat, p_lon, a_lat, a_lon)
             if calc_dist is not None:
-                est = estimator.estimate(distance_km=calc_dist)
-                dur_mins = est.duration_minutes
-                dist_km = round(calc_dist, 1)
-                mode = est.mode.value
-        elif dur_mins is None:
+                raw_mode = str(mode or "").lower().strip()
+                if raw_mode in {m.value for m in TransportMode}:
+                    selected_mode = TransportMode(raw_mode)
+                elif calc_dist <= 1.2:
+                    selected_mode = TransportMode.WALKING
+                elif calc_dist >= 25.0:
+                    selected_mode = TransportMode.INTERCITY
+                else:
+                    selected_mode = TransportMode.PUBLIC_TRANSPORT
+                est = estimator.estimate(p_lat, p_lon, a_lat, a_lon, mode=selected_mode)
+                if est is not None:
+                    dur_mins = est.duration_minutes
+                    straight_km = round(calc_dist, 2)
+                    dist_km = (
+                        round(est.estimated_route_distance_km, 2)
+                        if est.estimated_route_distance_km is not None
+                        else straight_km
+                    )
+                    dist_basis = "estimated_route_from_straight_line"
+                    mode = est.mode.value
+                    disclaimer = est.disclaimer
+        else:
+            # Clear stale coordinate-derived distance whenever coordinates are absent/invalid
+            if act.metadata.get("travel_distance_basis") in {
+                "estimated_route_from_straight_line",
+                "straight_line",
+            }:
+                dur_mins = None
+                act.metadata.pop("travel_from_prev_duration_minutes", None)
+            act.metadata.pop("travel_from_prev_distance_km", None)
+            act.metadata.pop("travel_from_prev_straight_line_km", None)
+            act.metadata.pop("travel_distance_basis", None)
             z1 = str(
                 prev_act.metadata.get("geographic_zone")
                 or prev_act.location_name
                 or default_zone
                 or ""
+            ).strip()
+            z2 = str(
+                act.metadata.get("geographic_zone") or act.location_name or default_zone or ""
+            ).strip()
+            loc1 = parse_destination_location(z1) if z1 else None
+            loc2 = parse_destination_location(z2) if z2 else None
+            is_broad_pair = bool(
+                (loc1 and loc1.location_type == "country")
+                or (loc2 and loc2.location_type == "country")
             )
-            z2 = str(act.metadata.get("geographic_zone") or act.location_name or default_zone or "")
-            if z1 or z2:
+            if is_broad_pair and not bool(act.metadata.get("is_excursion")):
+                # Never fabricate transfer minutes from country-level centroids or labels
+                dur_mins = None
+                dist_basis = "unavailable"
+                disclaimer = (
+                    "Exact travel estimate unavailable for country-level stops without "
+                    "city/venue coordinates."
+                )
+                act.metadata.pop("travel_from_prev_duration_minutes", None)
+            elif dur_mins is None and (z1 or z2):
                 est = estimator.estimate_zone_transfer(
                     origin_zone=z1 or None,
                     dest_zone=z2 or None,
                     is_excursion=bool(act.metadata.get("is_excursion")),
                 )
                 dur_mins = est.duration_minutes
+                dist_basis = "zone_estimate"
                 mode = est.mode.value
+                disclaimer = est.disclaimer
 
         if isinstance(dur_mins, int) and dur_mins >= 0:
             act.metadata["travel_from_prev_duration_minutes"] = dur_mins
             total_transit += dur_mins
         if dist_km is not None:
             act.metadata["travel_from_prev_distance_km"] = dist_km
+        if straight_km is not None:
+            act.metadata["travel_from_prev_straight_line_km"] = straight_km
+        if dist_basis:
+            act.metadata["travel_distance_basis"] = dist_basis
+        if disclaimer:
+            act.metadata["travel_disclaimer"] = disclaimer
         if mode:
             act.metadata["travel_mode"] = mode
 
@@ -342,6 +407,7 @@ def _recalculate_budget_and_validation(
     *,
     constraints: PlanningConstraints,
     research_data: dict[str, Any] | None,
+    fx_rates: FXRateTable | None = None,
 ) -> tuple[float, dict[str, Any], ValidationSummarySchema]:
     day_details = dict(snap.generation_metadata.get("day_details") or {})
     day_scores: dict[int, int] = {}
@@ -375,7 +441,7 @@ def _recalculate_budget_and_validation(
 
     optimizer = SoftBudgetOptimizer()
     total_cost, analysis = optimizer.analyze_and_optimize(
-        plan, constraints, research_data=research_data
+        plan, constraints, research_data=research_data, fx_rates=fx_rates
     )
     snap.total_cost = total_cost
     plan_with_cost = ItineraryPlan(
@@ -708,6 +774,7 @@ def apply_operations_to_snapshot(
     research_data: dict[str, Any] | None = None,
     strict_schedule: bool = False,
     conflict_resolutions: dict[str, str] | None = None,
+    fx_rates: FXRateTable | None = None,
 ) -> EditOutcome:
     """Validate and apply canonical edit operations onto a cloned snapshot."""
     resolutions = dict(conflict_resolutions or {})
@@ -762,7 +829,13 @@ def apply_operations_to_snapshot(
                 )
             if "geographic_zone" not in meta and op.location_name:
                 meta["geographic_zone"] = op.location_name
+            if not op.source_evidence_ids and (op.is_custom or not respect_manual_edits):
+                meta["evidence_status"] = "user_provided"
+                meta.setdefault("evidence_refs", [])
 
+            add_lat, add_lon, _, _ = sanitize_coordinates(
+                op.latitude, op.longitude, source="user", confidence="high"
+            )
             new_act = WorkingActivity(
                 id=uuid.uuid4(),
                 order_index=len(day.activities),
@@ -774,8 +847,8 @@ def apply_operations_to_snapshot(
                 duration_minutes=dur,
                 location_name=op.location_name,
                 location_address=op.location_address,
-                latitude=op.latitude,
-                longitude=op.longitude,
+                latitude=add_lat,
+                longitude=add_lon,
                 cost_amount=op.cost_amount,
                 currency=op.currency or working.currency,
                 source_evidence_ids=list(op.source_evidence_ids or []),
@@ -863,10 +936,19 @@ def apply_operations_to_snapshot(
                 candidate_updates["location_name"] = op.location_name
             if op.location_address is not None:
                 candidate_updates["location_address"] = op.location_address
-            if op.latitude is not None:
-                candidate_updates["latitude"] = op.latitude
-            if op.longitude is not None:
-                candidate_updates["longitude"] = op.longitude
+            if "latitude" in op.model_fields_set or "longitude" in op.model_fields_set:
+                if op.latitude is None and op.longitude is None:
+                    candidate_updates["latitude"] = None
+                    candidate_updates["longitude"] = None
+                else:
+                    upd_lat, upd_lon, _, _ = sanitize_coordinates(
+                        op.latitude if op.latitude is not None else act.latitude,
+                        op.longitude if op.longitude is not None else act.longitude,
+                        source="user",
+                        confidence="high",
+                    )
+                    candidate_updates["latitude"] = upd_lat
+                    candidate_updates["longitude"] = upd_lon
             if op.cost_amount is not None:
                 if op.cost_amount < 0:
                     raise ScheduleValidationError("Cost amount cannot be negative")
@@ -953,6 +1035,12 @@ def apply_operations_to_snapshot(
                 act.is_manually_edited = True
                 merged_fields = list(dict.fromkeys([*act.manually_edited_fields, *applied_fields]))
                 act.manually_edited_fields = merged_fields
+                if op.source_evidence_ids is None and any(
+                    f
+                    in {"title", "description", "cost_amount", "location_name", "location_address"}
+                    for f in applied_fields
+                ):
+                    act.metadata["evidence_stale_after_edit"] = True
 
             # Optional day reassignment inside UPDATE_ACTIVITY
             if op.target_day_number is not None and op.target_day_number != day.day_number:
@@ -1117,6 +1205,7 @@ def apply_operations_to_snapshot(
         working,
         constraints=constraints,
         research_data=research_data,
+        fx_rates=fx_rates,
     )
     val_summary.feasibility_score_before = (
         int(before_feas) if isinstance(before_feas, (int, float)) else None
@@ -1231,9 +1320,65 @@ def parse_trip_constraints(
 
     restaurants: list[dict[str, Any]] = []
     day_trips: list[dict[str, Any]] = []
+    accommodations: list[dict[str, Any]] = []
+    selected_accommodation: dict[str, Any] | None = None
+    food_budget_amount: float | None = None
     if research_data:
         restaurants = list(research_data.get("restaurants") or [])
         day_trips = list(research_data.get("day_trips") or [])
+        acc_block = research_data.get("accommodation")
+        acc_hotels = acc_block.get("hotels") if isinstance(acc_block, dict) else None
+        raw_acc = (
+            acc_hotels
+            or (research_data.get("booking_options") or {}).get("accommodations")
+            or research_data.get("accommodations")
+            or []
+        )
+        for hotel in raw_acc:
+            if not isinstance(hotel, dict):
+                continue
+            cleaned_hotel = dict(hotel)
+            h_lat, h_lon, _, _ = sanitize_coordinates(
+                hotel.get("latitude"), hotel.get("longitude"), reject_null_island=True
+            )
+            cleaned_hotel["latitude"] = h_lat
+            cleaned_hotel["longitude"] = h_lon
+            accommodations.append(cleaned_hotel)
+            if cleaned_hotel.get("is_selected") and selected_accommodation is None:
+                selected_accommodation = cleaned_hotel
+
+        budget_block = research_data.get("budget")
+        raw_breakdown = (
+            (budget_block.get("breakdown") if isinstance(budget_block, dict) else None)
+            or research_data.get("budget_breakdown")
+            or []
+        )
+        for b_item in raw_breakdown:
+            if not isinstance(b_item, dict):
+                continue
+            cat = str(b_item.get("category") or "").strip().lower()
+            if any(k in cat for k in ("food", "dining", "meal", "restaurant")):
+                raw_food = (
+                    b_item.get("converted_amount")
+                    or b_item.get("amount")
+                    or b_item.get("estimated_amount")
+                )
+                if isinstance(raw_food, (int, float)) and float(raw_food) > 0:
+                    food_budget_amount = float(raw_food)
+                    break
+
+    raw_confirmed = requirements.get("confirmed_destinations") or []
+    confirmed_destinations = (
+        [str(c).strip() for c in raw_confirmed if str(c).strip()]
+        if isinstance(raw_confirmed, list)
+        else []
+    )
+    raw_scope = str(requirements.get("destination_scope_mode") or "auto").strip().lower()
+    scope_mode: DestinationScopeMode = (
+        raw_scope  # type: ignore[assignment]
+        if raw_scope in {"auto", "multi_region", "country_wide"}
+        else "auto"
+    )
 
     return PlanningConstraints(
         days_count=days_count,
@@ -1251,8 +1396,13 @@ def parse_trip_constraints(
         rooms=rooms,
         special_requirements=list(special),
         preferred_area=requirements.get("accommodation_preference"),
+        confirmed_destinations=confirmed_destinations,
+        destination_scope_mode=scope_mode,
         restaurants=restaurants,
         day_trips=day_trips,
+        selected_accommodation=selected_accommodation,
+        accommodations=accommodations,
+        food_budget_amount=food_budget_amount,
         research_data=research_data,
     )
 

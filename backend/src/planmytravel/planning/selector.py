@@ -14,12 +14,14 @@ from dataclasses import replace
 from typing import Any
 
 from planmytravel.planning.booking import BookingLinkBuilder
+from planmytravel.planning.geo.hierarchy import sanitize_coordinates
 from planmytravel.planning.images import ImageEnricher
 from planmytravel.planning.interfaces import (
     AttractionCandidate,
     AttractionSelector,
     PlanningConstraints,
 )
+from planmytravel.planning.money import resolve_explicit_or_parsed_money
 from planmytravel.planning.zones import (
     classify_geographic_zone,
     normalize_place_identity,
@@ -62,21 +64,23 @@ def _parse_duration_minutes(duration_str: str | None, default: int = 90) -> int:
     return default
 
 
-def _parse_cost_estimate(cost_str: str | None) -> float | None:
-    """Extract numeric cost estimate from text, returning None when unknown."""
+def _parse_cost_estimate(
+    cost_str: str | None,
+    *,
+    context_text: str = "",
+    context_currency: str | None = None,
+) -> float | None:
+    """Extract currency-anchored numeric cost estimate from text, returning None when unknown."""
     if not cost_str:
         return None
-    text = cost_str.lower().strip()
-    if "free" in text or "no admission" in text or "no major entry fee" in text:
-        return 0.0
-
-    match = re.search(r"(?:inr|rs\.?|₹|\$|€|£|usd|eur|gbp)?\s*(\d[\d,]*(?:\.\d+)?)", text)
-    if match:
-        try:
-            return float(match.group(1).replace(",", ""))
-        except ValueError:
-            return None
-    return None
+    parsed = resolve_explicit_or_parsed_money(
+        explicit_amount=None,
+        explicit_currency=None,
+        note=cost_str,
+        context_text=context_text,
+        context_currency=context_currency,
+    )
+    return parsed.amount_float
 
 
 class HybridAttractionSelector(AttractionSelector):
@@ -122,15 +126,43 @@ class HybridAttractionSelector(AttractionSelector):
             )
 
             raw_price_amt = item.get("price_amount")
-            cost = (
-                float(raw_price_amt)
-                if isinstance(raw_price_amt, (int, float))
-                else _parse_cost_estimate(item.get("price_note"))
+            dollar_ctx = (
+                currency
+                if currency.upper() in {"USD", "CAD", "AUD", "SGD", "NZD", "HKD", "TWD"}
+                else None
             )
-            item_currency = str(item.get("price_currency") or currency)
+            parsed = resolve_explicit_or_parsed_money(
+                explicit_amount=(
+                    float(raw_price_amt) if isinstance(raw_price_amt, (int, float)) else None
+                ),
+                explicit_currency=(
+                    str(item.get("price_currency")) if item.get("price_currency") else None
+                ),
+                note=item.get("price_note"),
+                context_text=destination,
+                context_currency=dollar_ctx,
+            )
+            cost = parsed.amount_float
+            item_currency = parsed.currency or (currency if cost == 0.0 else None) or currency
             candidate_id = str(item.get("id") or _generate_candidate_id(name, category))
             source_ids = list(item.get("source_ids") or [])
-            location_name = item.get("location") or item.get("region") or item.get("best_for")
+            norm_loc = (
+                item.get("normalized_location")
+                if isinstance(item.get("normalized_location"), dict)
+                else {}
+            )
+            location_name = (
+                item.get("location")
+                or item.get("region")
+                or norm_loc.get("city")
+                or norm_loc.get("admin_region")
+                or item.get("best_for")
+            )
+            clean_lat, clean_lon, _, _ = sanitize_coordinates(
+                item.get("latitude"),
+                item.get("longitude"),
+                reject_null_island=True,
+            )
             best_time = item.get("best_time")
             if not best_time and is_experience and "dinner" in desc.lower():
                 best_time = "evening"
@@ -196,12 +228,17 @@ class HybridAttractionSelector(AttractionSelector):
                     name=name,
                     category=category,
                     description=desc,
-                    latitude=item.get("latitude"),
-                    longitude=item.get("longitude"),
+                    latitude=clean_lat,
+                    longitude=clean_lon,
                     estimated_duration_minutes=int(duration),
                     cost_estimate=cost,
                     currency=item_currency,
                     source_ids=source_ids,
+                    evidence_refs=[
+                        ref.model_dump(mode="json") if hasattr(ref, "model_dump") else dict(ref)
+                        for ref in (item.get("evidence_refs") or [])
+                        if isinstance(ref, dict) or hasattr(ref, "model_dump")
+                    ],
                     tags=[category.lower(), "excursion" if zone.is_excursion else "city"],
                     location_name=location_name,
                     geographic_zone=zone.zone_name,

@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -30,6 +30,7 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import {
   Item,
@@ -66,6 +67,11 @@ import {
   researchViewState,
 } from '@/features/trip-creation/services/research-mapping';
 import {
+  buildSourceContext,
+  EntityCitations,
+  type SourceContext,
+} from './inline-citation';
+import {
   approveItineraryProposal,
   createItineraryProposal,
   downloadTripPdf,
@@ -87,7 +93,10 @@ import {
   userFacingApiError,
 } from '@/features/trip-creation/services/trip-api';
 import { notify } from '@/lib/notifications';
-import type { ResearchState } from '@/features/trip-creation/types';
+import type {
+  NormalizedLocation,
+  ResearchState,
+} from '@/features/trip-creation/types';
 import type {
   ApiEditOperation,
   ApiPublicationStatus,
@@ -194,6 +203,15 @@ export function ItineraryView({
   );
   const [isStartingJob, setIsStartingJob] = useState<boolean>(false);
   const [isSubmittingReview, setIsSubmittingReview] = useState<boolean>(false);
+  const [specificityRequired, setSpecificityRequired] = useState<boolean>(false);
+  const [specificityMessage, setSpecificityMessage] = useState<string | null>(
+    null
+  );
+  const [specificitySuggestions, setSpecificitySuggestions] = useState<
+    NormalizedLocation[]
+  >([]);
+  const [selectedCities, setSelectedCities] = useState<string[]>([]);
+  const [customCitiesInput, setCustomCitiesInput] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [selectedDayNumber, setSelectedDayNumber] = useState<number>(1);
@@ -224,6 +242,10 @@ export function ItineraryView({
     activeProposal !== undefined ? activeProposal : localProposal;
 
   const workingItinerary = draftItinerary ?? itinerary;
+  const itinerarySourceContext = useMemo(
+    () => buildSourceContext(workingItinerary?.sources ?? []),
+    [workingItinerary?.sources]
+  );
   const hasUnsavedChanges = pendingOps.length > 0;
 
   const triggerReload = useCallback(() => {
@@ -368,23 +390,95 @@ export function ItineraryView({
     };
   }, [tripId, guestSessionId, hasAuthIdentity, jobStatus, onItineraryChanged]);
 
-  const handleStartGeneration = async () => {
+  const handleStartGeneration = async (options?: {
+    confirmedDestinations?: string[];
+    destinationScopeMode?: 'auto' | 'multi_region' | 'country_wide';
+    allowBroadItinerary?: boolean;
+  }) => {
     if (!tripId || !hasAuthIdentity) return;
     setIsStartingJob(true);
     setError(null);
     try {
-      const newJob = await startItineraryGeneration(tripId, guestSessionId);
+      const newJob = await startItineraryGeneration(
+        tripId,
+        guestSessionId,
+        options
+      );
+      setSpecificityRequired(false);
+      setSpecificityMessage(null);
       notifyItineraryGenerationStarted(newJob);
       setJob(newJob);
       setItinerary(null);
       setDraftItinerary(null);
       setPendingOps([]);
+      if (options?.confirmedDestinations || options?.allowBroadItinerary) {
+        onItineraryChanged?.();
+      }
     } catch (err) {
-      notifyItineraryGenerationStartFailed(err);
+      if (
+        err instanceof TripApiError &&
+        err.code === 'destination_specificity_required'
+      ) {
+        setSpecificityRequired(true);
+        setSpecificityMessage(err.message);
+        const rawSuggestions = err.details?.suggested_destinations;
+        if (Array.isArray(rawSuggestions)) {
+          setSpecificitySuggestions(
+            rawSuggestions
+              .filter(
+                (item): item is Record<string, unknown> =>
+                  typeof item === 'object' && item !== null && 'name' in item
+              )
+              .map((item) => ({
+                name: String(item.name ?? ''),
+                normalizedName: String(
+                  item.normalized_name ?? item.name ?? ''
+                ),
+                locationType:
+                  (item.location_type as NormalizedLocation['locationType']) ??
+                  'city',
+              }))
+          );
+        }
+      } else {
+        notifyItineraryGenerationStartFailed(err);
+      }
       setError(userFacingApiError(err));
     } finally {
       setIsStartingJob(false);
     }
+  };
+
+  const suggestedDestinationsList =
+    specificitySuggestions.length > 0
+      ? specificitySuggestions
+      : (research.result?.suggestedDestinations ?? []);
+  const needsSpecificityDecision =
+    specificityRequired || Boolean(research.result?.requiresDestinationSpecificity);
+  const resolvedSpecificityMessage =
+    specificityMessage ??
+    research.result?.specificityMessage ??
+    'This trip uses a broad country or region destination. Confirm specific cities to visit, or generate a country-wide overview itinerary.';
+
+  const toggleSuggestedCity = (cityName: string, checked: boolean) => {
+    setSelectedCities((prev) =>
+      checked
+        ? Array.from(new Set([...prev, cityName]))
+        : prev.filter((item) => item !== cityName)
+    );
+  };
+
+  const handleConfirmCitiesAndGenerate = () => {
+    const customList = customCitiesInput
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const merged = Array.from(new Set([...selectedCities, ...customList]));
+    if (merged.length === 0) {
+      setError('Select or enter at least one city before continuing.');
+      return;
+    }
+    void handleStartGeneration({ confirmedDestinations: merged });
   };
 
   const handleReviewSubmit = async (selections: Record<string, string>) => {
@@ -688,6 +782,9 @@ export function ItineraryView({
           start_time: payload.start_time,
           end_time: payload.end_time,
           location_name: payload.location_name,
+          location_address: payload.location_address,
+          latitude: payload.latitude,
+          longitude: payload.longitude,
           cost_amount: payload.cost_amount,
           currency: payload.currency,
           description: payload.description,
@@ -710,9 +807,9 @@ export function ItineraryView({
             endTime: payload.end_time,
             durationMinutes: null,
             locationName: payload.location_name,
-            locationAddress: null,
-            latitude: null,
-            longitude: null,
+            locationAddress: payload.location_address,
+            latitude: payload.latitude,
+            longitude: payload.longitude,
             costAmount: payload.cost_amount,
             currency: payload.currency,
             sourceEvidenceIds: [],
@@ -752,6 +849,9 @@ export function ItineraryView({
               item.startTime = payload.start_time;
               item.endTime = payload.end_time;
               item.locationName = payload.location_name;
+              item.locationAddress = payload.location_address;
+              item.latitude = payload.latitude;
+              item.longitude = payload.longitude;
               item.costAmount = payload.cost_amount;
               item.currency = payload.currency;
               item.description = payload.description;
@@ -779,6 +879,9 @@ export function ItineraryView({
                       start_time: payload.start_time,
                       end_time: payload.end_time,
                       location_name: payload.location_name,
+                      location_address: payload.location_address,
+                      latitude: payload.latitude,
+                      longitude: payload.longitude,
                       cost_amount: payload.cost_amount,
                       currency: payload.currency,
                       description: payload.description,
@@ -818,6 +921,9 @@ export function ItineraryView({
               moved.startTime = payload.start_time;
               moved.endTime = payload.end_time;
               moved.locationName = payload.location_name;
+              moved.locationAddress = payload.location_address;
+              moved.latitude = payload.latitude;
+              moved.longitude = payload.longitude;
               moved.costAmount = payload.cost_amount;
               moved.currency = payload.currency;
               moved.description = payload.description;
@@ -839,6 +945,9 @@ export function ItineraryView({
             start_time: payload.start_time,
             end_time: payload.end_time,
             location_name: payload.location_name,
+            location_address: payload.location_address,
+            latitude: payload.latitude,
+            longitude: payload.longitude,
             cost_amount: payload.cost_amount,
             currency: payload.currency,
             description: payload.description,
@@ -853,6 +962,9 @@ export function ItineraryView({
                 found.startTime = payload.start_time;
                 found.endTime = payload.end_time;
                 found.locationName = payload.location_name;
+                found.locationAddress = payload.location_address;
+                found.latitude = payload.latitude;
+                found.longitude = payload.longitude;
                 found.costAmount = payload.cost_amount;
                 found.currency = payload.currency;
                 found.description = payload.description;
@@ -1015,6 +1127,12 @@ export function ItineraryView({
       image_license?: string | null;
       image_license_url?: string | null;
       image_alt_text?: string | null;
+      accommodation_anchor?: {
+        id?: string | null;
+        name?: string | null;
+        neighborhood?: string | null;
+        selection_source?: string | null;
+      } | null;
     }
   >;
   const selectedDayMeta = selectedDay
@@ -1112,7 +1230,7 @@ export function ItineraryView({
                   variant="outline"
                   size="sm"
                   disabled={isStartingJob}
-                  onClick={handleStartGeneration}
+                  onClick={() => void handleStartGeneration()}
                   className="shrink-0 gap-1.5"
                 >
                   <RefreshCw className="size-3.5" />
@@ -1219,12 +1337,86 @@ export function ItineraryView({
                     : 'Confirm your trip details and complete destination research before building an itinerary.'}
                 </p>
               </div>
-              <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
-                {hasResult ? (
+              <div className="mt-2 flex w-full flex-col items-center gap-3">
+                {hasResult && needsSpecificityDecision ? (
+                  <div className="w-full space-y-3 rounded-lg border p-4 text-left">
+                    <div className="space-y-1">
+                      <p className="text-sm font-semibold">
+                        Confirm destinations before building itinerary
+                      </p>
+                      <p className="text-muted-foreground text-xs">
+                        {resolvedSpecificityMessage}
+                      </p>
+                    </div>
+                    {suggestedDestinationsList.length > 0 && (
+                      <div className="flex flex-wrap gap-2">
+                        {suggestedDestinationsList.map((loc) => {
+                          const checked = selectedCities.includes(loc.name);
+                          return (
+                            <label
+                              key={loc.normalizedName || loc.name}
+                              className="bg-muted/40 flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs"
+                            >
+                              <Checkbox
+                                checked={checked}
+                                onCheckedChange={(val) =>
+                                  toggleSuggestedCity(loc.name, val === true)
+                                }
+                              />
+                              <span>{loc.name}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                    <div className="flex flex-col gap-1">
+                      <label
+                        htmlFor="custom-confirmed-cities"
+                        className="text-xs font-medium"
+                      >
+                        Or enter specific cities / areas (comma-separated)
+                      </label>
+                      <Input
+                        id="custom-confirmed-cities"
+                        placeholder="e.g. Tokyo, Kyoto"
+                        value={customCitiesInput}
+                        onChange={(e) => setCustomCitiesInput(e.target.value)}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={isStartingJob}
+                        onClick={() =>
+                          void handleStartGeneration({
+                            allowBroadItinerary: true,
+                            destinationScopeMode: 'country_wide',
+                          })
+                        }
+                      >
+                        Generate Country-Wide Itinerary
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={isStartingJob}
+                        onClick={handleConfirmCitiesAndGenerate}
+                        className="gap-1.5"
+                      >
+                        <Sparkles className="size-3.5" />
+                        {isStartingJob
+                          ? 'Starting Planner...'
+                          : 'Confirm Cities & Generate'}
+                      </Button>
+                    </div>
+                  </div>
+                ) : hasResult ? (
                   <Button
                     type="button"
                     disabled={isStartingJob}
-                    onClick={handleStartGeneration}
+                    onClick={() => void handleStartGeneration()}
                     className="gap-2"
                   >
                     <Sparkles className="size-3.5" />
@@ -1549,6 +1741,14 @@ export function ItineraryView({
                             {selectedDayMeta.geographic_zone}
                           </Badge>
                         )}
+                        {selectedDayMeta?.accommodation_anchor?.name && (
+                          <Badge
+                            variant="outline"
+                            className="max-w-full whitespace-normal"
+                          >
+                            Stay: {selectedDayMeta.accommodation_anchor.name}
+                          </Badge>
+                        )}
                       </div>
                       {selectedDay.date && (
                         <p className="text-muted-foreground mt-0.5 text-xs">
@@ -1634,6 +1834,7 @@ export function ItineraryView({
                           index={idx + 1}
                           totalCount={selectedDay.activities.length}
                           destination={destination}
+                          sourceContext={itinerarySourceContext}
                           disabled={!canEditWorkingCopy}
                           onEdit={() => {
                             setEditingActivity(activity);
@@ -1717,6 +1918,7 @@ function ActivityItem({
   index,
   totalCount,
   destination,
+  sourceContext,
   disabled,
   onEdit,
   onDelete,
@@ -1727,12 +1929,17 @@ function ActivityItem({
   index: number;
   totalCount: number;
   destination: string;
+  sourceContext?: SourceContext;
   disabled: boolean;
   onEdit: () => void;
   onDelete: () => void;
   onMoveUp: () => void;
   onMoveDown: () => void;
 }) {
+  const ctx = useMemo(
+    () => sourceContext ?? buildSourceContext([]),
+    [sourceContext]
+  );
   const timeFormatted = formatActivityTime(
     activity.startTime,
     activity.endTime
@@ -1755,13 +1962,21 @@ function ActivityItem({
   const transitMins =
     (activity.metadata?.travel_from_prev_duration_minutes as number) || null;
   const transitDist =
-    (activity.metadata?.travel_from_prev_distance_km as number) || null;
+    typeof activity.metadata?.travel_from_prev_distance_km === 'number'
+      ? (activity.metadata.travel_from_prev_distance_km as number)
+      : null;
+  const transitBasis =
+    (activity.metadata?.travel_distance_basis as string) || null;
   const travelMode = (activity.metadata?.travel_mode as string) || null;
   const travelDisclaimer =
     (activity.metadata?.travel_disclaimer as string) || null;
   const openingHours = (activity.metadata?.opening_hours as string) || null;
   const hoursVerified = activity.metadata?.opening_hours_verified as
-    boolean | undefined;
+    | boolean
+    | undefined;
+  const priceTier = (activity.metadata?.price_tier as string) || null;
+  const affordabilityStatus =
+    (activity.metadata?.affordability_status as string) || null;
 
   return (
     <div className="flex flex-col gap-1.5">
@@ -1772,7 +1987,10 @@ function ActivityItem({
         >
           <Car className="size-3" />
           <span>
-            ~{transitMins} mins{transitDist ? ` (${transitDist} km)` : ''}{' '}
+            ~{transitMins} mins
+            {transitDist !== null
+              ? ` (${transitDist} km, ${transitBasis === 'straight_line' ? 'straight-line' : 'est. route'})`
+              : ''}{' '}
             {travelMode ? `via ${travelMode.replace(/_/g, ' ')}` : 'transit'}{' '}
             (approx.)
           </span>
@@ -1810,6 +2028,21 @@ function ActivityItem({
               <Badge variant="secondary" className="text-[11px]">
                 {activityTypeLabel(activity.activityType)}
               </Badge>
+              {priceTier && priceTier !== 'unknown' && (
+                <Badge variant="outline" className="text-[11px] capitalize">
+                  {priceTier}
+                </Badge>
+              )}
+              {affordabilityStatus === 'within_budget' && (
+                <Badge variant="secondary" className="text-[11px]">
+                  Within budget
+                </Badge>
+              )}
+              {affordabilityStatus === 'above_budget' && (
+                <Badge variant="destructive" className="text-[11px]">
+                  Above budget
+                </Badge>
+              )}
               {activity.isMustVisit && (
                 <Badge variant="default" className="text-[11px]">
                   Must Visit
@@ -1833,6 +2066,19 @@ function ActivityItem({
                   Edited
                 </Badge>
               )}
+              <EntityCitations
+                evidenceRefs={activity.evidenceRefs}
+                sourceIds={activity.sourceEvidenceIds}
+                sourceMap={ctx.sourceMap}
+                citationNumberById={ctx.citationNumberById}
+                sourceByNumber={ctx.sourceByNumber}
+                showUnsourcedBadge={
+                  activity.isCustom &&
+                  (activity.evidenceRefs?.length ?? 0) === 0 &&
+                  activity.sourceEvidenceIds.length === 0
+                }
+                unsourcedLabel="User-added"
+              />
               {!disabled && (
                 <>
                   <Button

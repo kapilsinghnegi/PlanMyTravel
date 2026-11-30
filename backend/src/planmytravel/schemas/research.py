@@ -5,7 +5,17 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from planmytravel.planning.geo.hierarchy import (
+    CoordinateConfidence,
+    CoordinateSource,
+    DestinationScopeMode,
+    NormalizedLocation,
+    sanitize_coordinates,
+)
+from planmytravel.planning.money import CanonicalMoney
+from planmytravel.schemas.evidence import EvidenceRef, EvidenceSourceType, EvidenceTrustLevel
 
 RESEARCH_SCHEMA_VERSION = "2.0"
 RESEARCH_PRICING_DISCLAIMER = (
@@ -80,9 +90,12 @@ class AccommodationTier(enum.StrEnum):
 
 class BudgetFitStatus(enum.StrEnum):
     WITHIN_BUDGET = "within_budget"
+    ESTIMATED_WITHIN_BUDGET = "estimated_within_budget"
     NEAR_BUDGET = "near_budget"
     OVER_BUDGET = "over_budget"
     INCOMPLETE_ESTIMATE = "incomplete_estimate"
+    CONVERSION_UNAVAILABLE = "conversion_unavailable"
+    STALE_FX = "stale_fx"
     INSUFFICIENT_EVIDENCE = "insufficient_evidence"
 
 
@@ -222,12 +235,17 @@ class ResearchSource(BaseModel):
     id: str = Field(min_length=1, max_length=16)
     title: str = Field(min_length=1, max_length=300)
     url: str = Field(min_length=1, max_length=2000)
+    publisher: str | None = Field(default=None, max_length=200)
     domain: str = Field(min_length=1, max_length=200)
     category: SourceCategory = SourceCategory.OTHER
+    source_type: EvidenceSourceType = EvidenceSourceType.UNKNOWN
+    trust_level: EvidenceTrustLevel = EvidenceTrustLevel.UNVERIFIED
     confidence: float = Field(default=0.5, ge=0, le=1)
     verification: VerificationStatus = VerificationStatus.UNVERIFIED
     retrieved_at: datetime
+    published_at: str | None = Field(default=None, max_length=40)
     section: str = Field(default="general", max_length=60)
+    content_hash: str | None = Field(default=None, max_length=64)
 
 
 class SourceUsage(BaseModel):
@@ -245,6 +263,7 @@ class DestinationInsight(BaseModel):
 
     title: str = Field(min_length=1, max_length=160)
     detail: str = Field(min_length=1, max_length=1200)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
 
 
 class Attraction(BaseModel):
@@ -257,25 +276,55 @@ class Attraction(BaseModel):
     location: str | None = Field(default=None, max_length=200)
     geographic_zone: str | None = Field(default=None, max_length=120)
     address: str | None = Field(default=None, max_length=300)
-    latitude: float | None = Field(default=None, ge=-90.0, le=90.0)
-    longitude: float | None = Field(default=None, ge=-180.0, le=180.0)
+    latitude: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    longitude: float | None = Field(default=None, ge=-180.0, le=180.0, allow_inf_nan=False)
+    coordinate_source: CoordinateSource | None = None
+    coordinate_confidence: CoordinateConfidence | None = None
+    normalized_location: NormalizedLocation | None = None
     opening_hours: str | None = Field(default=None, max_length=200)
     estimated_duration: str | None = Field(default=None, max_length=80)
     estimated_duration_minutes: int | None = Field(default=None, ge=1, le=1440)
     price_note: str | None = Field(default=None, max_length=200)
     price_amount: float | None = Field(default=None, ge=0)
+    price_min: float | None = Field(default=None, ge=0)
+    price_max: float | None = Field(default=None, ge=0)
     price_currency: str | None = Field(default=None, max_length=8)
+    price_unit: str | None = Field(default=None, max_length=60)
     price_scope: PriceScope = PriceScope.PER_PERSON
+    canonical_money: CanonicalMoney | None = None
     best_time: str | None = Field(default=None, max_length=200)
     is_day_trip: bool = False
     rating: float | None = Field(default=None, ge=0, le=5)
     review_count: int | None = Field(default=None, ge=0)
     source_ids: list[str] = Field(default_factory=list, max_length=4)
     source_urls: list[str] = Field(default_factory=list, max_length=4)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
     booking_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
+    informational_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
     image: ImageMetadataSchema | None = None
     last_researched_at: datetime | None = None
     confidence_status: DataConfidence = DataConfidence.ESTIMATED
+
+    @field_validator("latitude", "longitude", mode="before")
+    @classmethod
+    def _reject_bool_coords(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Coordinate must be a finite number, not a boolean.")
+        return value
+
+    @model_validator(mode="after")
+    def _sanitize_geo_coords(self) -> Attraction:
+        lat, lon, _, _ = sanitize_coordinates(
+            self.latitude, self.longitude, reject_null_island=True
+        )
+        object.__setattr__(self, "latitude", lat)
+        object.__setattr__(self, "longitude", lon)
+        if lat is None or lon is None:
+            if self.coordinate_source not in (None, "unknown"):
+                object.__setattr__(self, "coordinate_source", "unknown")
+            if self.coordinate_confidence not in (None, "unknown"):
+                object.__setattr__(self, "coordinate_confidence", "unknown")
+        return self
 
 
 class LocalExperience(BaseModel):
@@ -289,21 +338,54 @@ class LocalExperience(BaseModel):
     description: str = Field(min_length=1, max_length=1200)
     location: str | None = Field(default=None, max_length=200)
     geographic_zone: str | None = Field(default=None, max_length=120)
+    address: str | None = Field(default=None, max_length=300)
+    latitude: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    longitude: float | None = Field(default=None, ge=-180.0, le=180.0, allow_inf_nan=False)
+    coordinate_source: CoordinateSource | None = None
+    coordinate_confidence: CoordinateConfidence | None = None
+    normalized_location: NormalizedLocation | None = None
     estimated_duration: str | None = Field(default=None, max_length=80)
     price_note: str | None = Field(default=None, max_length=200)
     price_amount: float | None = Field(default=None, ge=0)
+    price_min: float | None = Field(default=None, ge=0)
+    price_max: float | None = Field(default=None, ge=0)
     price_currency: str | None = Field(default=None, max_length=8)
+    price_unit: str | None = Field(default=None, max_length=60)
     price_scope: PriceScope = PriceScope.PER_PERSON
+    canonical_money: CanonicalMoney | None = None
     best_for: str | None = Field(default=None, max_length=300)
     is_day_trip: bool = False
     rating: float | None = Field(default=None, ge=0, le=5)
     review_count: int | None = Field(default=None, ge=0)
     source_ids: list[str] = Field(default_factory=list, max_length=4)
     source_urls: list[str] = Field(default_factory=list, max_length=4)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
     booking_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
+    informational_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
     image: ImageMetadataSchema | None = None
     last_researched_at: datetime | None = None
     confidence_status: DataConfidence = DataConfidence.ESTIMATED
+
+    @field_validator("latitude", "longitude", mode="before")
+    @classmethod
+    def _reject_bool_coords(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Coordinate must be a finite number, not a boolean.")
+        return value
+
+    @model_validator(mode="after")
+    def _sanitize_geo_coords(self) -> LocalExperience:
+        lat, lon, _, _ = sanitize_coordinates(
+            self.latitude, self.longitude, reject_null_island=True
+        )
+        object.__setattr__(self, "latitude", lat)
+        object.__setattr__(self, "longitude", lon)
+        if lat is None or lon is None:
+            if self.coordinate_source not in (None, "unknown"):
+                object.__setattr__(self, "coordinate_source", "unknown")
+            if self.coordinate_confidence not in (None, "unknown"):
+                object.__setattr__(self, "coordinate_confidence", "unknown")
+        return self
 
 
 class RestaurantRecommendation(BaseModel):
@@ -316,18 +398,56 @@ class RestaurantRecommendation(BaseModel):
     cuisine: str = Field(default="Local Cuisine", max_length=100)
     area: str | None = Field(default=None, max_length=160)
     geographic_zone: str | None = Field(default=None, max_length=120)
+    address: str | None = Field(default=None, max_length=300)
+    latitude: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    longitude: float | None = Field(default=None, ge=-180.0, le=180.0, allow_inf_nan=False)
+    coordinate_source: CoordinateSource | None = None
+    coordinate_confidence: CoordinateConfidence | None = None
+    normalized_location: NormalizedLocation | None = None
     description: str = Field(min_length=1, max_length=800)
     meal_types: list[str] = Field(default_factory=list, max_length=4)
+    opening_hours: str | None = Field(default=None, max_length=200)
     price_note: str | None = Field(default=None, max_length=200)
     price_amount: float | None = Field(default=None, ge=0)
+    price_min: float | None = Field(default=None, ge=0)
+    price_max: float | None = Field(default=None, ge=0)
     price_currency: str | None = Field(default=None, max_length=8)
+    price_unit: str | None = Field(default=None, max_length=60)
     price_scope: PriceScope = PriceScope.PER_PERSON
+    canonical_money: CanonicalMoney | None = None
+    price_tier: Literal["budget", "midrange", "premium", "unknown"] = "unknown"
+    affordability_status: Literal["within_budget", "above_budget", "unverified"] = "unverified"
+    dietary_tags: list[str] = Field(default_factory=list, max_length=8)
     rating: float | None = Field(default=None, ge=0, le=5)
     review_count: int | None = Field(default=None, ge=0)
     source_ids: list[str] = Field(default_factory=list, max_length=4)
+    source_urls: list[str] = Field(default_factory=list, max_length=4)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
     booking_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
+    informational_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
     image: ImageMetadataSchema | None = None
     confidence_status: DataConfidence = DataConfidence.ESTIMATED
+
+    @field_validator("latitude", "longitude", mode="before")
+    @classmethod
+    def _reject_bool_coords(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Coordinate must be a finite number, not a boolean.")
+        return value
+
+    @model_validator(mode="after")
+    def _sanitize_geo_coords(self) -> RestaurantRecommendation:
+        lat, lon, _, _ = sanitize_coordinates(
+            self.latitude, self.longitude, reject_null_island=True
+        )
+        object.__setattr__(self, "latitude", lat)
+        object.__setattr__(self, "longitude", lon)
+        if lat is None or lon is None:
+            if self.coordinate_source not in (None, "unknown"):
+                object.__setattr__(self, "coordinate_source", "unknown")
+            if self.coordinate_confidence not in (None, "unknown"):
+                object.__setattr__(self, "coordinate_confidence", "unknown")
+        return self
 
 
 class DayTripOption(BaseModel):
@@ -338,19 +458,52 @@ class DayTripOption(BaseModel):
     id: str | None = Field(default=None, max_length=80)
     name: str = Field(min_length=1, max_length=160)
     region: str | None = Field(default=None, max_length=160)
+    address: str | None = Field(default=None, max_length=300)
+    latitude: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    longitude: float | None = Field(default=None, ge=-180.0, le=180.0, allow_inf_nan=False)
+    coordinate_source: CoordinateSource | None = None
+    coordinate_confidence: CoordinateConfidence | None = None
+    normalized_location: NormalizedLocation | None = None
     description: str = Field(min_length=1, max_length=1200)
     distance_note: str | None = Field(default=None, max_length=160)
     travel_time_note: str | None = Field(default=None, max_length=160)
     recommended_duration: str | None = Field(default=None, max_length=120)
     price_note: str | None = Field(default=None, max_length=200)
     price_amount: float | None = Field(default=None, ge=0)
+    price_min: float | None = Field(default=None, ge=0)
+    price_max: float | None = Field(default=None, ge=0)
     price_currency: str | None = Field(default=None, max_length=8)
+    price_unit: str | None = Field(default=None, max_length=60)
     price_scope: PriceScope = PriceScope.PER_GROUP
+    canonical_money: CanonicalMoney | None = None
     highlights: list[str] = Field(default_factory=list, max_length=6)
     source_ids: list[str] = Field(default_factory=list, max_length=4)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
     booking_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
+    informational_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
     image: ImageMetadataSchema | None = None
     confidence_status: DataConfidence = DataConfidence.ESTIMATED
+
+    @field_validator("latitude", "longitude", mode="before")
+    @classmethod
+    def _reject_bool_coords(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Coordinate must be a finite number, not a boolean.")
+        return value
+
+    @model_validator(mode="after")
+    def _sanitize_geo_coords(self) -> DayTripOption:
+        lat, lon, _, _ = sanitize_coordinates(
+            self.latitude, self.longitude, reject_null_island=True
+        )
+        object.__setattr__(self, "latitude", lat)
+        object.__setattr__(self, "longitude", lon)
+        if lat is None or lon is None:
+            if self.coordinate_source not in (None, "unknown"):
+                object.__setattr__(self, "coordinate_source", "unknown")
+            if self.coordinate_confidence not in (None, "unknown"):
+                object.__setattr__(self, "coordinate_confidence", "unknown")
+        return self
 
 
 class TransportOption(BaseModel):
@@ -361,6 +514,7 @@ class TransportOption(BaseModel):
     cost_estimate: str | None = Field(default=None, max_length=200)
     tips: str | None = Field(default=None, max_length=400)
     source_ids: list[str] = Field(default_factory=list, max_length=4)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
 
 
 class TransportRouteOption(BaseModel):
@@ -383,14 +537,20 @@ class TransportRouteOption(BaseModel):
     cabin_or_class: str | None = Field(default=None, max_length=80)
     price_note: str | None = Field(default=None, max_length=200)
     price_amount: float | None = Field(default=None, ge=0)
+    price_min: float | None = Field(default=None, ge=0)
+    price_max: float | None = Field(default=None, ge=0)
     price_currency: str | None = Field(default=None, max_length=8)
+    price_unit: str | None = Field(default=None, max_length=60)
     price_scope: PriceScope = PriceScope.ROUND_TRIP
+    canonical_money: CanonicalMoney | None = None
     price_status: BookingPriceStatus = BookingPriceStatus.ESTIMATED
     is_selected: bool = False
     listing_url: str | None = Field(default=None, max_length=2000)
     source_ids: list[str] = Field(default_factory=list, max_length=4)
     source_urls: list[str] = Field(default_factory=list, max_length=4)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
     booking_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
+    informational_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
     last_researched_at: datetime | None = None
     confidence_status: DataConfidence = DataConfidence.ESTIMATED
 
@@ -409,13 +569,19 @@ class TransferOption(BaseModel):
     duration_note: str | None = Field(default=None, max_length=120)
     price_note: str | None = Field(default=None, max_length=200)
     price_amount: float | None = Field(default=None, ge=0)
+    price_min: float | None = Field(default=None, ge=0)
+    price_max: float | None = Field(default=None, ge=0)
     price_currency: str | None = Field(default=None, max_length=8)
+    price_unit: str | None = Field(default=None, max_length=60)
     price_scope: PriceScope = PriceScope.ONE_TIME
+    canonical_money: CanonicalMoney | None = None
     price_status: BookingPriceStatus = BookingPriceStatus.ESTIMATED
     is_approximate: bool = True
     source_ids: list[str] = Field(default_factory=list, max_length=4)
     source_urls: list[str] = Field(default_factory=list, max_length=4)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
     booking_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
+    informational_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
     last_researched_at: datetime | None = None
 
 
@@ -443,6 +609,7 @@ class AccommodationArea(BaseModel):
     price_range: str | None = Field(default=None, max_length=200)
     best_for: str | None = Field(default=None, max_length=300)
     source_ids: list[str] = Field(default_factory=list, max_length=4)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
     booking_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
 
 
@@ -455,8 +622,11 @@ class HotelOption(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     area: str | None = Field(default=None, max_length=160)
     address: str | None = Field(default=None, max_length=300)
-    latitude: float | None = Field(default=None, ge=-90.0, le=90.0)
-    longitude: float | None = Field(default=None, ge=-180.0, le=180.0)
+    latitude: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    longitude: float | None = Field(default=None, ge=-180.0, le=180.0, allow_inf_nan=False)
+    coordinate_source: CoordinateSource | None = None
+    coordinate_confidence: CoordinateConfidence | None = None
+    normalized_location: NormalizedLocation | None = None
     accommodation_type: str = Field(default="Hotel", max_length=80)
     description: str | None = Field(default=None, max_length=800)
     amenities: list[str] = Field(default_factory=list, max_length=12)
@@ -472,6 +642,7 @@ class HotelOption(BaseModel):
     total_stay_price: float | None = Field(default=None, ge=0)
     total_stay_price_min: float | None = Field(default=None, ge=0)
     total_stay_price_max: float | None = Field(default=None, ge=0)
+    canonical_money: CanonicalMoney | None = None
     nights: int | None = Field(default=None, ge=1)
     price_status: BookingPriceStatus = BookingPriceStatus.ESTIMATED
     price_note: str | None = Field(default=None, max_length=200)
@@ -493,6 +664,7 @@ class HotelOption(BaseModel):
     source_name: str | None = Field(default=None, max_length=120)
     listing_url: str | None = Field(default=None, max_length=2000)
     booking_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
+    informational_links: list[ExternalLinkSchema] = Field(default_factory=list, max_length=6)
     image: ImageMetadataSchema | None = None
     last_checked_at: datetime | None = None
     confidence_status: DataConfidence = DataConfidence.ESTIMATED
@@ -502,6 +674,28 @@ class HotelOption(BaseModel):
     is_selected: bool = False
     source_ids: list[str] = Field(default_factory=list, max_length=4)
     source_urls: list[str] = Field(default_factory=list, max_length=4)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
+
+    @field_validator("latitude", "longitude", mode="before")
+    @classmethod
+    def _reject_bool_coords(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Coordinate must be a finite number, not a boolean.")
+        return value
+
+    @model_validator(mode="after")
+    def _sanitize_geo_coords(self) -> HotelOption:
+        lat, lon, _, _ = sanitize_coordinates(
+            self.latitude, self.longitude, reject_null_island=True
+        )
+        object.__setattr__(self, "latitude", lat)
+        object.__setattr__(self, "longitude", lon)
+        if lat is None or lon is None:
+            if self.coordinate_source not in (None, "unknown"):
+                object.__setattr__(self, "coordinate_source", "unknown")
+            if self.coordinate_confidence not in (None, "unknown"):
+                object.__setattr__(self, "coordinate_confidence", "unknown")
+        return self
 
 
 class AccommodationTierSummary(BaseModel):
@@ -555,6 +749,7 @@ class PracticalInfo(BaseModel):
     best_time_to_visit: str | None = Field(default=None, max_length=1200)
     packing: str | None = Field(default=None, max_length=1200)
     source_ids: list[str] = Field(default_factory=list, max_length=6)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
 
 
 class BudgetBreakdownItem(BaseModel):
@@ -578,6 +773,16 @@ class BudgetBreakdownItem(BaseModel):
     source_url: str | None = Field(default=None, max_length=2000)
     calculation_label: str | None = Field(default=None, max_length=240)
     assumption_note: str | None = Field(default=None, max_length=240)
+    original_amount: float | None = Field(default=None, ge=0)
+    original_currency: str | None = Field(default=None, max_length=8)
+    converted_amount: float | None = Field(default=None, ge=0)
+    fx_rate: float | None = Field(default=None, gt=0)
+    fx_rate_date: str | None = Field(default=None, max_length=20)
+    fx_provider: str | None = Field(default=None, max_length=40)
+    conversion_status: str | None = Field(default=None, max_length=24)
+    canonical_money: CanonicalMoney | None = None
+    source_ids: list[str] = Field(default_factory=list, max_length=4)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
 
     @field_validator("scope", mode="before")
     @classmethod
@@ -649,6 +854,13 @@ class BudgetEstimate(BudgetDraft):
     rooms: int | None = Field(default=None, ge=1)
     travellers: int | None = Field(default=None, ge=1)
     unconverted_currencies: dict[str, float] = Field(default_factory=dict)
+    verified_subtotal: float | None = Field(default=None, ge=0)
+    estimated_subtotal: float | None = Field(default=None, ge=0)
+    unpriced_categories: list[str] = Field(default_factory=list)
+    unconverted_categories: list[str] = Field(default_factory=list)
+    has_stale_fx: bool = False
+    fx_disclaimer: str | None = Field(default=None, max_length=400)
+    fx_rates_used: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ResearchBody(BaseModel):
@@ -679,6 +891,7 @@ class ResearchContent(ResearchBody):
 
     budget: BudgetEstimate
     sources: list[ResearchSource] = Field(default_factory=list)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
     destination_image: ImageMetadataSchema | None = None
     category_statuses: list[CategoryResearchStatus] = Field(default_factory=list, max_length=16)
     booking_selection_note: str | None = Field(default=None, max_length=400)
@@ -687,6 +900,12 @@ class ResearchContent(ResearchBody):
     category_snapshots: dict[str, dict[str, Any]] = Field(default_factory=dict)
     research_notes: list[str] = Field(default_factory=list, max_length=8)
     last_researched_at: datetime | None = None
+    destination_hierarchy: NormalizedLocation | None = None
+    confirmed_destinations: list[str] = Field(default_factory=list, max_length=20)
+    suggested_destinations: list[NormalizedLocation] = Field(default_factory=list, max_length=12)
+    requires_destination_specificity: bool = False
+    specificity_message: str | None = Field(default=None, max_length=400)
+    destination_scope_mode: DestinationScopeMode = "auto"
     schema_version: str = RESEARCH_SCHEMA_VERSION
     pricing_disclaimer: str = RESEARCH_PRICING_DISCLAIMER
 

@@ -1,6 +1,6 @@
 import uuid
 
-from fastapi import APIRouter, Query, Request, Response, status
+from fastapi import APIRouter, Body, Query, Request, Response, status
 
 from planmytravel.api.deps import (
     CurrentIdentity,
@@ -26,6 +26,7 @@ from planmytravel.schemas.itinerary import (
     ItineraryDayDetailResponse,
     ItineraryEditProposalResponse,
     ItineraryExportResponse,
+    ItineraryJobCreateRequest,
     ItineraryJobResponse,
     ItineraryResponse,
     ItineraryUpdateRequest,
@@ -50,6 +51,7 @@ async def start_itinerary_job(
     service: ItineraryServiceDep,
     settings: SettingsDep,
     limiter: RateLimiterDep,
+    payload: ItineraryJobCreateRequest | None = Body(default=None),
 ) -> ItineraryJobResponse:
     """Start or retrieve an active background itinerary generation job."""
     await limiter.check(
@@ -61,7 +63,13 @@ async def start_itinerary_job(
         identity=guest_session_id,
         trip_id=trip_id,
     )
-    return await service.start_generation_job(trip_id, guest_session_id)
+    return await service.start_generation_job(
+        trip_id,
+        guest_session_id,
+        confirmed_destinations=payload.confirmed_destinations if payload else None,
+        destination_scope_mode=payload.destination_scope_mode if payload else None,
+        allow_broad_itinerary=payload.allow_broad_itinerary if payload else False,
+    )
 
 
 @jobs_router.get("/latest", response_model=ItineraryJobResponse | None)
@@ -97,6 +105,7 @@ async def start_itinerary_job_alias(
     service: ItineraryServiceDep,
     settings: SettingsDep,
     limiter: RateLimiterDep,
+    payload: ItineraryJobCreateRequest | None = Body(default=None),
 ) -> ItineraryJobResponse:
     await limiter.check(
         request=request,
@@ -107,7 +116,13 @@ async def start_itinerary_job_alias(
         identity=guest_session_id,
         trip_id=trip_id,
     )
-    return await service.start_generation_job(trip_id, guest_session_id)
+    return await service.start_generation_job(
+        trip_id,
+        guest_session_id,
+        confirmed_destinations=payload.confirmed_destinations if payload else None,
+        destination_scope_mode=payload.destination_scope_mode if payload else None,
+        allow_broad_itinerary=payload.allow_broad_itinerary if payload else False,
+    )
 
 
 @router.get("/jobs/latest", response_model=ItineraryJobResponse | None)

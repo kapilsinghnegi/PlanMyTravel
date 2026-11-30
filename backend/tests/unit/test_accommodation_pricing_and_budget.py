@@ -178,11 +178,11 @@ def test_pricing_normalization_units_taxes_currency_and_freshness() -> None:
     assert h_total.total_stay_price == 12000.0
     assert h_total.price_per_night == 3000.0
 
-    # 4. Stale evidence (>14d) never gets VERIFIED_OFFER; foreign currency preserved
+    # 4. Stale evidence (>14d) never gets VERIFIED_OFFER; explicit USD preserved on INR trip
     h_stale = normalize_hotel_pricing(
         HotelOption(
             name="Airport Express",
-            price_note="from $80 per night",
+            price_note="from USD 80 per night",
             listing_url="https://www.booking.com/hotel/in/airport.html",
             checkin_date="2026-12-18",
             checkout_date="2026-12-20",
@@ -196,6 +196,22 @@ def test_pricing_normalization_units_taxes_currency_and_freshness() -> None:
     )
     assert h_stale.is_starting_price is True
     assert h_stale.source_currency == "USD"
+
+    # Ambiguous bare "$" without USD context never turns into INR
+    h_amb = normalize_hotel_pricing(
+        HotelOption(
+            name="Ambiguous Dollar Inn",
+            price_note="from $80 per night",
+            source_ids=["s2"],
+        ),
+        stay=stay,
+        trip_currency="INR",
+        matched_sources=[stale_src],
+        listing_url=None,
+        now=now,
+    )
+    assert h_amb.price_per_night is None
+    assert h_amb.source_currency is None
     assert h_stale.currency == "USD"
     assert h_stale.taxes_status == TaxesStatus.UNKNOWN
     assert h_stale.price_status != BookingPriceStatus.VERIFIED_OFFER
@@ -368,7 +384,11 @@ def test_total_trip_budget_fit_over_budget_and_manual_preservation() -> None:
     assert content.budget.stated_budget.basis == "total"
     assert content.budget.total_estimate is not None
     assert content.budget.per_person_estimate == round(content.budget.total_estimate / 2, 2)
-    assert content.budget.budget_fit == BudgetFitStatus.WITHIN_BUDGET
+    assert content.budget.within_budget is True
+    assert content.budget.budget_fit in (
+        BudgetFitStatus.WITHIN_BUDGET,
+        BudgetFitStatus.ESTIMATED_WITHIN_BUDGET,
+    )
     assert content.accommodation.recommended_tier == AccommodationTier.MIDRANGE
 
     # User selects Premium hotel (22,000 x 2 = 44,000 + 21,500 non-stay = 65,500 > 50,000)
@@ -634,7 +654,11 @@ async def test_ahmedabad_end_to_end_persistence_and_selection(
     assert latest.result.budget.total_estimate is not None
     assert latest.result.budget.stated_budget is not None
     assert latest.result.budget.stated_budget.amount == 50_000.0
-    assert latest.result.budget.budget_fit == BudgetFitStatus.WITHIN_BUDGET
+    assert latest.result.budget.within_budget is True
+    assert latest.result.budget.budget_fit in (
+        BudgetFitStatus.WITHIN_BUDGET,
+        BudgetFitStatus.ESTIMATED_WITHIN_BUDGET,
+    )
     assert len(latest.result.accommodation.tiers) == 3
     assert latest.result.accommodation.recommended_tier == AccommodationTier.MIDRANGE
 
@@ -651,4 +675,8 @@ async def test_ahmedabad_end_to_end_persistence_and_selection(
     )
     assert updated.result is not None
     assert updated.result.budget.accommodation_estimate == 4400.0
-    assert updated.result.budget.budget_fit == BudgetFitStatus.WITHIN_BUDGET
+    assert updated.result.budget.within_budget is True
+    assert updated.result.budget.budget_fit in (
+        BudgetFitStatus.WITHIN_BUDGET,
+        BudgetFitStatus.ESTIMATED_WITHIN_BUDGET,
+    )

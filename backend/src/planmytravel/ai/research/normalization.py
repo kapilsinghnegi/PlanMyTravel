@@ -8,8 +8,28 @@ from datetime import UTC, datetime
 from typing import Any
 
 from planmytravel.ai.research.visual import image_metadata_from_enriched
-from planmytravel.planning.booking import BookingLink, BookingLinkBuilder
+from planmytravel.planning.booking import (
+    BookingLink,
+    BookingLinkBuilder,
+    classify_external_link_url,
+    sanitize_external_url,
+)
+from planmytravel.planning.evidence import (
+    build_entity_evidence_refs,
+    coerce_evidence_source,
+    index_evidence_snippets,
+)
+from planmytravel.planning.geo.hierarchy import normalize_entity_location, sanitize_coordinates
 from planmytravel.planning.images import ImageEnricher
+from planmytravel.planning.money import (
+    FXRateTable,
+    parse_monetary_text,
+    resolve_explicit_or_parsed_money,
+)
+from planmytravel.planning.restaurants import (
+    extract_explicit_dietary_tags,
+    score_and_rank_restaurants,
+)
 from planmytravel.planning.zones import (
     classify_geographic_zone,
     extract_zone_label,
@@ -39,6 +59,52 @@ def _stable_id(prefix: str, normalized_name: str) -> str:
     return f"{prefix}-{slug}-{digest}"
 
 
+def _resolve_entity_geo(
+    *,
+    name: str,
+    location_text: str | None,
+    geographic_zone: str | None,
+    address: str | None,
+    destination: str,
+    latitude: float | None,
+    longitude: float | None,
+    coordinate_source: str | None,
+    coordinate_confidence: str | None,
+) -> dict[str, Any]:
+    clean_lat, clean_lon, _, _ = sanitize_coordinates(
+        latitude, longitude, reject_null_island=True
+    )
+    has_coords = clean_lat is not None and clean_lon is not None
+    coord_src = (
+        coordinate_source
+        if has_coords and coordinate_source and coordinate_source != "unknown"
+        else ("research_evidence" if has_coords else "unknown")
+    )
+    coord_conf = (
+        coordinate_confidence
+        if has_coords and coordinate_confidence and coordinate_confidence != "unknown"
+        else ("medium" if has_coords else "unknown")
+    )
+    norm_loc = normalize_entity_location(
+        name=name,
+        location_text=location_text,
+        geographic_zone=geographic_zone,
+        address=address,
+        parent_destination=destination,
+        latitude=clean_lat,
+        longitude=clean_lon,
+        coordinate_source=coord_src,  # type: ignore[arg-type]
+        coordinate_confidence=coord_conf,  # type: ignore[arg-type]
+    )
+    return {
+        "latitude": clean_lat,
+        "longitude": clean_lon,
+        "coordinate_source": coord_src,
+        "coordinate_confidence": coord_conf,
+        "normalized_location": norm_loc,
+    }
+
+
 def _parse_duration_minutes(duration_str: str | None) -> int | None:
     if not duration_str:
         return None
@@ -62,19 +128,63 @@ def _parse_duration_minutes(duration_str: str | None) -> int | None:
     return None
 
 
-def _parse_price_amount(price_note: str | None) -> float | None:
-    if not price_note:
-        return None
-    low = price_note.lower()
-    if "free" in low or "no entry fee" in low or "no major entry fee" in low:
-        return 0.0
-    m = re.search(r"(?:inr|rs\.?|₹|\$|€|£|usd|eur|gbp)?\s*(\d[\d,]*(?:\.\d+)?)", low)
-    if m:
-        try:
-            return float(m.group(1).replace(",", ""))
-        except ValueError:
-            return None
-    return None
+def _parse_price_amount(
+    price_note: str | None,
+    *,
+    context_text: str = "",
+    context_currency: str | None = None,
+) -> float | None:
+    parsed = parse_monetary_text(
+        price_note,
+        context_text=context_text,
+        context_currency=context_currency,
+    )
+    return parsed.amount_float
+
+
+def _attach_norm_evidence(
+    *,
+    entity_name: str,
+    source_ids: list[str],
+    source_map: dict[str, ResearchSource],
+    evidence: list[dict[str, Any]] | None,
+    has_price: bool = False,
+    price_text: str | None = None,
+    price_is_estimated: bool = True,
+    price_is_unavailable: bool = False,
+    opening_hours: str | None = None,
+    has_location: bool = False,
+    location_text: str | None = None,
+    coordinate_source: str | None = None,
+    listing_url: str | None = None,
+    primary_claim_type: Any = None,
+) -> list[Any]:
+    from planmytravel.schemas.evidence import EvidenceClaimType
+
+    ev_sources = {
+        sid: canon
+        for sid, src in source_map.items()
+        if (canon := coerce_evidence_source(src)) is not None
+    }
+    url_map = {src.url: sid for sid, src in ev_sources.items()}
+    ev_by_sid = index_evidence_snippets(evidence)
+    return build_entity_evidence_refs(
+        entity_name=entity_name,
+        source_ids=source_ids,
+        source_map=ev_sources,
+        evidence_by_sid=ev_by_sid,
+        has_price=has_price,
+        price_text=price_text,
+        price_is_estimated=price_is_estimated,
+        price_is_unavailable=price_is_unavailable,
+        opening_hours=opening_hours,
+        has_location=has_location,
+        location_text=location_text,
+        coordinate_source=coordinate_source,
+        listing_url=listing_url,
+        url_map=url_map,
+        primary_claim_type=primary_claim_type or EvidenceClaimType.FACT,
+    )
 
 
 def _links_to_schema(links: list[BookingLink]) -> list[ExternalLinkSchema]:
@@ -148,6 +258,62 @@ def _build_image_schema(
     return image_metadata_from_enriched(img)
 
 
+def _resolve_entity_pricing(
+    *,
+    explicit_amount: float | None,
+    explicit_currency: str | None,
+    price_note: str | None,
+    default_scope: str,
+    destination: str,
+    target_currency: str | None,
+    fx_rates: FXRateTable | None,
+    confidence: DataConfidence,
+) -> dict[str, Any]:
+    parsed = resolve_explicit_or_parsed_money(
+        explicit_amount=explicit_amount,
+        explicit_currency=explicit_currency,
+        note=price_note,
+        context_text=destination,
+        context_currency=None,
+        default_scope=default_scope,
+    )
+    if parsed.amount is None:
+        return {
+            "price_amount": None,
+            "price_min": None,
+            "price_max": None,
+            "price_currency": None,
+            "canonical_money": None,
+        }
+    amt_float = float(parsed.amount)
+    curr = parsed.currency
+    if amt_float == 0.0:
+        curr = curr or target_currency
+    ev_status = (
+        "verified"
+        if confidence == DataConfidence.VERIFIED
+        else ("estimated" if curr else "unverified")
+    )
+    canon = (
+        fx_rates.convert(
+            parsed.amount,
+            curr,
+            target_currency,
+            scope=parsed.scope or default_scope,
+            evidence_status=ev_status,
+        )
+        if fx_rates is not None and curr
+        else None
+    )
+    return {
+        "price_amount": amt_float,
+        "price_min": float(parsed.amount_min) if parsed.amount_min is not None else amt_float,
+        "price_max": float(parsed.amount_max) if parsed.amount_max is not None else amt_float,
+        "price_currency": curr,
+        "canonical_money": canon,
+    }
+
+
 def normalize_attractions(
     attractions: list[Attraction],
     *,
@@ -157,6 +323,7 @@ def normalize_attractions(
     default_currency: str | None,
     now: datetime,
     enricher: ImageEnricher,
+    fx_rates: FXRateTable | None = None,
 ) -> list[Attraction]:
     """Deduplicate by normalized place identity and enrich zone, links, and confidence."""
     deduped: list[Attraction] = []
@@ -169,21 +336,39 @@ def normalize_attractions(
         seen_identities.add(norm)
 
         dur_mins = att.estimated_duration_minutes or _parse_duration_minutes(att.estimated_duration)
+        geo = _resolve_entity_geo(
+            name=att.name,
+            location_text=att.location,
+            geographic_zone=att.geographic_zone,
+            address=att.address,
+            destination=destination,
+            latitude=att.latitude,
+            longitude=att.longitude,
+            coordinate_source=att.coordinate_source,
+            coordinate_confidence=att.coordinate_confidence,
+        )
         zone = classify_geographic_zone(
             name=att.name,
             description=att.description,
             location=att.location,
             explicit_zone=att.geographic_zone,
             destination=destination,
-            latitude=att.latitude,
-            longitude=att.longitude,
+            latitude=geo["latitude"],
+            longitude=geo["longitude"],
             estimated_duration_minutes=dur_mins,
             explicit_is_day_trip=att.is_day_trip,
         )
-        price_amt = att.price_amount
-        if price_amt is None:
-            price_amt = _parse_price_amount(att.price_note)
-        price_curr = att.price_currency or (default_currency if price_amt is not None else None)
+        confidence = _confidence_from_sources(att.source_ids, source_map, now=now)
+        pricing = _resolve_entity_pricing(
+            explicit_amount=att.price_amount,
+            explicit_currency=att.price_currency,
+            price_note=att.price_note,
+            default_scope=att.price_scope.value if att.price_scope else "per_person",
+            destination=destination,
+            target_currency=default_currency,
+            fx_rates=fx_rates,
+            confidence=confidence,
+        )
 
         matched_urls = [source_map[sid].url for sid in att.source_ids if sid in source_map]
         official_url = matched_urls[0] if matched_urls else None
@@ -195,6 +380,9 @@ def normalize_attractions(
                 category=att.category,
             )
         )
+        info_links = _links_to_schema(
+            BookingLinkBuilder.informational_links_for_urls(matched_urls)
+        )
         attr_id = att.id or _stable_id("attr", norm)
         image = att.image or _build_image_schema(
             name=att.name,
@@ -205,22 +393,49 @@ def normalize_attractions(
             entity_type="attraction",
             entity_id=attr_id,
         )
-        confidence = _confidence_from_sources(att.source_ids, source_map, now=now)
 
         deduped.append(
             att.model_copy(
                 update={
                     "id": attr_id,
                     "geographic_zone": zone.zone_name,
+                    "latitude": geo["latitude"],
+                    "longitude": geo["longitude"],
+                    "coordinate_source": geo["coordinate_source"],
+                    "coordinate_confidence": geo["coordinate_confidence"],
+                    "normalized_location": geo["normalized_location"],
                     "is_day_trip": zone.is_excursion,
                     "estimated_duration_minutes": dur_mins,
-                    "price_amount": price_amt,
-                    "price_currency": price_curr,
+                    "price_amount": pricing["price_amount"],
+                    "price_min": (
+                        att.price_min if att.price_min is not None else pricing["price_min"]
+                    ),
+                    "price_max": (
+                        att.price_max if att.price_max is not None else pricing["price_max"]
+                    ),
+                    "price_currency": pricing["price_currency"],
+                    "canonical_money": pricing["canonical_money"],
                     "source_urls": matched_urls[:4],
                     "booking_links": links,
+                    "informational_links": info_links,
                     "image": image,
                     "last_researched_at": att.last_researched_at or now,
                     "confidence_status": confidence,
+                    "evidence_refs": _attach_norm_evidence(
+                        entity_name=att.name,
+                        source_ids=att.source_ids,
+                        source_map=source_map,
+                        evidence=evidence,
+                        has_price=bool(pricing["price_amount"] is not None or att.price_note),
+                        price_text=att.price_note,
+                        price_is_estimated=confidence != DataConfidence.VERIFIED,
+                        opening_hours=att.opening_hours,
+                        has_location=bool(
+                            att.address or att.location or geo["latitude"] is not None
+                        ),
+                        location_text=att.address or att.location,
+                        coordinate_source=geo["coordinate_source"],
+                    ),
                 }
             )
         )
@@ -237,6 +452,7 @@ def normalize_experiences(
     default_currency: str | None,
     now: datetime,
     enricher: ImageEnricher,
+    fx_rates: FXRateTable | None = None,
 ) -> list[LocalExperience]:
     deduped: list[LocalExperience] = []
     seen = set(existing_identities)
@@ -248,19 +464,39 @@ def normalize_experiences(
         seen.add(norm)
 
         dur_mins = _parse_duration_minutes(exp.estimated_duration)
+        geo = _resolve_entity_geo(
+            name=exp.name,
+            location_text=exp.location,
+            geographic_zone=exp.geographic_zone,
+            address=exp.address,
+            destination=destination,
+            latitude=exp.latitude,
+            longitude=exp.longitude,
+            coordinate_source=exp.coordinate_source,
+            coordinate_confidence=exp.coordinate_confidence,
+        )
         zone = classify_geographic_zone(
             name=exp.name,
             description=exp.description,
             location=exp.location,
             explicit_zone=exp.geographic_zone,
             destination=destination,
+            latitude=geo["latitude"],
+            longitude=geo["longitude"],
             estimated_duration_minutes=dur_mins,
             explicit_is_day_trip=exp.is_day_trip,
         )
-        price_amt = exp.price_amount
-        if price_amt is None:
-            price_amt = _parse_price_amount(exp.price_note)
-        price_curr = exp.price_currency or (default_currency if price_amt is not None else None)
+        confidence = _confidence_from_sources(exp.source_ids, source_map, now=now)
+        pricing = _resolve_entity_pricing(
+            explicit_amount=exp.price_amount,
+            explicit_currency=exp.price_currency,
+            price_note=exp.price_note,
+            default_scope=exp.price_scope.value if exp.price_scope else "per_person",
+            destination=destination,
+            target_currency=default_currency,
+            fx_rates=fx_rates,
+            confidence=confidence,
+        )
         matched_urls = [source_map[sid].url for sid in exp.source_ids if sid in source_map]
         links = _links_to_schema(
             BookingLinkBuilder.experience_links(
@@ -269,6 +505,9 @@ def normalize_experiences(
                 official_url=matched_urls[0] if matched_urls else None,
                 category=exp.category,
             )
+        )
+        info_links = _links_to_schema(
+            BookingLinkBuilder.informational_links_for_urls(matched_urls)
         )
         exp_id = exp.id or _stable_id("exp", norm)
         image = exp.image or _build_image_schema(
@@ -280,21 +519,47 @@ def normalize_experiences(
             entity_type="experience",
             entity_id=exp_id,
         )
-        confidence = _confidence_from_sources(exp.source_ids, source_map, now=now)
 
         deduped.append(
             exp.model_copy(
                 update={
                     "id": exp_id,
                     "geographic_zone": zone.zone_name,
+                    "latitude": geo["latitude"],
+                    "longitude": geo["longitude"],
+                    "coordinate_source": geo["coordinate_source"],
+                    "coordinate_confidence": geo["coordinate_confidence"],
+                    "normalized_location": geo["normalized_location"],
                     "is_day_trip": zone.is_excursion,
-                    "price_amount": price_amt,
-                    "price_currency": price_curr,
+                    "price_amount": pricing["price_amount"],
+                    "price_min": (
+                        exp.price_min if exp.price_min is not None else pricing["price_min"]
+                    ),
+                    "price_max": (
+                        exp.price_max if exp.price_max is not None else pricing["price_max"]
+                    ),
+                    "price_currency": pricing["price_currency"],
+                    "canonical_money": pricing["canonical_money"],
                     "source_urls": matched_urls[:4],
                     "booking_links": links,
+                    "informational_links": info_links,
                     "image": image,
                     "last_researched_at": exp.last_researched_at or now,
                     "confidence_status": confidence,
+                    "evidence_refs": _attach_norm_evidence(
+                        entity_name=exp.name,
+                        source_ids=exp.source_ids,
+                        source_map=source_map,
+                        evidence=evidence,
+                        has_price=bool(pricing["price_amount"] is not None or exp.price_note),
+                        price_text=exp.price_note,
+                        price_is_estimated=confidence != DataConfidence.VERIFIED,
+                        has_location=bool(
+                            exp.address or exp.location or geo["latitude"] is not None
+                        ),
+                        location_text=exp.address or exp.location,
+                        coordinate_source=geo["coordinate_source"],
+                    ),
                 }
             )
         )
@@ -307,8 +572,11 @@ def normalize_restaurants(
     destination: str,
     source_map: dict[str, ResearchSource],
     evidence: list[dict[str, Any]] | None,
+    default_currency: str | None = None,
     now: datetime,
     enricher: ImageEnricher,
+    fx_rates: FXRateTable | None = None,
+    requirements: TripRequirements | None = None,
 ) -> list[RestaurantRecommendation]:
     out: list[RestaurantRecommendation] = []
     seen: set[str] = set()
@@ -323,6 +591,28 @@ def normalize_restaurants(
             explicit_zone=rest.geographic_zone,
             destination=destination,
         )
+        geo = _resolve_entity_geo(
+            name=rest.name,
+            location_text=rest.area,
+            geographic_zone=zone_name,
+            address=rest.address,
+            destination=destination,
+            latitude=rest.latitude,
+            longitude=rest.longitude,
+            coordinate_source=rest.coordinate_source,
+            coordinate_confidence=rest.coordinate_confidence,
+        )
+        confidence = _confidence_from_sources(rest.source_ids, source_map, now=now)
+        pricing = _resolve_entity_pricing(
+            explicit_amount=rest.price_amount,
+            explicit_currency=rest.price_currency,
+            price_note=rest.price_note,
+            default_scope=rest.price_scope.value if rest.price_scope else "per_person",
+            destination=destination,
+            target_currency=default_currency,
+            fx_rates=fx_rates,
+            confidence=confidence,
+        )
         matched_urls = [source_map[sid].url for sid in rest.source_ids if sid in source_map]
         links = _links_to_schema(
             BookingLinkBuilder.experience_links(
@@ -331,6 +621,9 @@ def normalize_restaurants(
                 official_url=matched_urls[0] if matched_urls else None,
                 category="restaurant",
             )
+        )
+        info_links = _links_to_schema(
+            BookingLinkBuilder.informational_links_for_urls(matched_urls)
         )
         rest_id = rest.id or _stable_id("rest", norm)
         image = rest.image or _build_image_schema(
@@ -347,15 +640,49 @@ def normalize_restaurants(
                 update={
                     "id": rest_id,
                     "geographic_zone": zone_name,
+                    "latitude": geo["latitude"],
+                    "longitude": geo["longitude"],
+                    "coordinate_source": geo["coordinate_source"],
+                    "coordinate_confidence": geo["coordinate_confidence"],
+                    "normalized_location": geo["normalized_location"],
+                    "price_amount": pricing["price_amount"],
+                    "price_min": (
+                        rest.price_min if rest.price_min is not None else pricing["price_min"]
+                    ),
+                    "price_max": (
+                        rest.price_max if rest.price_max is not None else pricing["price_max"]
+                    ),
+                    "price_currency": pricing["price_currency"],
+                    "canonical_money": pricing["canonical_money"],
+                    "dietary_tags": rest.dietary_tags
+                    or extract_explicit_dietary_tags(rest.description, rest.cuisine),
+                    "source_urls": matched_urls[:4],
                     "booking_links": links,
+                    "informational_links": info_links,
                     "image": image,
-                    "confidence_status": _confidence_from_sources(
-                        rest.source_ids, source_map, now=now
+                    "confidence_status": confidence,
+                    "evidence_refs": _attach_norm_evidence(
+                        entity_name=rest.name,
+                        source_ids=rest.source_ids,
+                        source_map=source_map,
+                        evidence=evidence,
+                        has_price=bool(pricing["price_amount"] is not None or rest.price_note),
+                        price_text=rest.price_note,
+                        price_is_estimated=confidence != DataConfidence.VERIFIED,
+                        opening_hours=rest.opening_hours,
+                        has_location=bool(rest.address or rest.area or geo["latitude"] is not None),
+                        location_text=rest.address or rest.area,
+                        coordinate_source=geo["coordinate_source"],
                     ),
                 }
             )
         )
-    return out
+    return score_and_rank_restaurants(
+        out,
+        destination=destination,
+        requirements=requirements,
+        fx_rates=fx_rates,
+    )
 
 
 def normalize_day_trips(
@@ -364,8 +691,10 @@ def normalize_day_trips(
     destination: str,
     source_map: dict[str, ResearchSource],
     evidence: list[dict[str, Any]] | None,
+    default_currency: str | None = None,
     now: datetime,
     enricher: ImageEnricher,
+    fx_rates: FXRateTable | None = None,
 ) -> list[DayTripOption]:
     out: list[DayTripOption] = []
     seen: set[str] = set()
@@ -375,6 +704,17 @@ def normalize_day_trips(
             continue
         seen.add(norm)
 
+        confidence = _confidence_from_sources(trip.source_ids, source_map, now=now)
+        pricing = _resolve_entity_pricing(
+            explicit_amount=trip.price_amount,
+            explicit_currency=trip.price_currency,
+            price_note=trip.price_note,
+            default_scope=trip.price_scope.value if trip.price_scope else "per_group",
+            destination=destination,
+            target_currency=default_currency,
+            fx_rates=fx_rates,
+            confidence=confidence,
+        )
         matched_urls = [source_map[sid].url for sid in trip.source_ids if sid in source_map]
         links = _links_to_schema(
             BookingLinkBuilder.experience_links(
@@ -384,7 +724,21 @@ def normalize_day_trips(
                 category="day trip",
             )
         )
+        info_links = _links_to_schema(
+            BookingLinkBuilder.informational_links_for_urls(matched_urls)
+        )
         trip_id = trip.id or _stable_id("trip", norm)
+        geo = _resolve_entity_geo(
+            name=trip.name,
+            location_text=trip.region,
+            geographic_zone=trip.region,
+            address=trip.address,
+            destination=destination,
+            latitude=trip.latitude,
+            longitude=trip.longitude,
+            coordinate_source=trip.coordinate_source,
+            coordinate_confidence=trip.coordinate_confidence,
+        )
         image = trip.image or _build_image_schema(
             name=trip.name,
             destination=destination,
@@ -398,10 +752,37 @@ def normalize_day_trips(
             trip.model_copy(
                 update={
                     "id": trip_id,
+                    "latitude": geo["latitude"],
+                    "longitude": geo["longitude"],
+                    "coordinate_source": geo["coordinate_source"],
+                    "coordinate_confidence": geo["coordinate_confidence"],
+                    "normalized_location": geo["normalized_location"],
+                    "price_amount": pricing["price_amount"],
+                    "price_min": (
+                        trip.price_min if trip.price_min is not None else pricing["price_min"]
+                    ),
+                    "price_max": (
+                        trip.price_max if trip.price_max is not None else pricing["price_max"]
+                    ),
+                    "price_currency": pricing["price_currency"],
+                    "canonical_money": pricing["canonical_money"],
                     "booking_links": links,
+                    "informational_links": info_links,
                     "image": image,
-                    "confidence_status": _confidence_from_sources(
-                        trip.source_ids, source_map, now=now
+                    "confidence_status": confidence,
+                    "evidence_refs": _attach_norm_evidence(
+                        entity_name=trip.name,
+                        source_ids=trip.source_ids,
+                        source_map=source_map,
+                        evidence=evidence,
+                        has_price=bool(pricing["price_amount"] is not None or trip.price_note),
+                        price_text=trip.price_note,
+                        price_is_estimated=confidence != DataConfidence.VERIFIED,
+                        has_location=bool(
+                            trip.address or trip.region or geo["latitude"] is not None
+                        ),
+                        location_text=trip.address or trip.region,
+                        coordinate_source=geo["coordinate_source"],
                     ),
                 }
             )
@@ -441,7 +822,14 @@ def normalize_hotels(
             continue
         seen.add(norm)
 
-        listing_url = hotel.listing_url
+        matched_urls = [source_map[sid].url for sid in hotel.source_ids if sid in source_map]
+        raw_listing = sanitize_external_url(hotel.listing_url)
+        listing_url = (
+            raw_listing
+            if raw_listing
+            and classify_external_link_url(raw_listing) in ("direct_booking", "official_provider")
+            else None
+        )
         if not listing_url and hotel.source_ids:
             for sid in hotel.source_ids:
                 if sid in source_map and source_map[sid].category in (
@@ -449,8 +837,18 @@ def normalize_hotels(
                     SourceCategory.ACCOMMODATION,
                     SourceCategory.OFFICIAL,
                 ):
-                    listing_url = source_map[sid].url
-                    break
+                    cand_url = sanitize_external_url(source_map[sid].url)
+                    if cand_url and classify_external_link_url(cand_url) in (
+                        "direct_booking",
+                        "official_provider",
+                    ):
+                        listing_url = cand_url
+                        break
+        info_links = _links_to_schema(
+            BookingLinkBuilder.informational_links_for_urls(
+                [*matched_urls, *([raw_listing] if raw_listing else [])]
+            )
+        )
 
         links = _links_to_schema(
             BookingLinkBuilder.hotel_search_links(
@@ -482,11 +880,28 @@ def normalize_hotels(
         ):
             matches_budget = hotel.price_per_night <= nightly_budget_cap
 
+        geo = _resolve_entity_geo(
+            name=hotel.name,
+            location_text=hotel.area,
+            geographic_zone=hotel.area,
+            address=hotel.address,
+            destination=destination,
+            latitude=hotel.latitude,
+            longitude=hotel.longitude,
+            coordinate_source=hotel.coordinate_source,
+            coordinate_confidence=hotel.coordinate_confidence,
+        )
         out_hotels.append(
             hotel.model_copy(
                 update={
                     "id": hotel.id or _stable_id("hotel", norm),
+                    "latitude": geo["latitude"],
+                    "longitude": geo["longitude"],
+                    "coordinate_source": geo["coordinate_source"],
+                    "coordinate_confidence": geo["coordinate_confidence"],
+                    "normalized_location": geo["normalized_location"],
                     "booking_links": links,
+                    "informational_links": info_links,
                     "image": image,
                     "last_checked_at": hotel.last_checked_at or now,
                     "matches_budget": matches_budget,
@@ -537,14 +952,27 @@ def normalize_routes(
     for idx, route in enumerate(routes):
         origin = route.departure_location or default_origin
         arrival = route.arrival_location or destination
+        matched_urls = [source_map[sid].url for sid in route.source_ids if sid in source_map]
+        raw_listing = sanitize_external_url(route.listing_url)
+        clean_listing = (
+            raw_listing
+            if raw_listing
+            and classify_external_link_url(raw_listing) in ("direct_booking", "official_provider")
+            else None
+        )
         links = _links_to_schema(
             BookingLinkBuilder.transport_route_links(
                 origin=origin,
                 destination=arrival,
                 mode=route.mode,
                 travel_date=travel_date,
-                listing_url=route.listing_url,
+                listing_url=clean_listing,
                 provider_name=route.operator,
+            )
+        )
+        info_links = _links_to_schema(
+            BookingLinkBuilder.informational_links_for_urls(
+                [*matched_urls, *([raw_listing] if raw_listing else [])]
             )
         )
         out.append(
@@ -554,7 +982,9 @@ def normalize_routes(
                     or _stable_id("route", f"{route.mode}-{origin or ''}-{arrival}-{idx}"),
                     "departure_location": origin,
                     "arrival_location": arrival,
+                    "listing_url": clean_listing,
                     "booking_links": links,
+                    "informational_links": info_links,
                     "confidence_status": _confidence_from_sources(
                         route.source_ids, source_map, now=now
                     ),

@@ -7,6 +7,11 @@ from datetime import datetime
 from typing import Protocol
 from urllib.parse import urlsplit, urlunsplit
 
+from planmytravel.planning.evidence import (
+    _derive_publisher,
+    classify_source_type,
+    classify_trust_level,
+)
 from planmytravel.schemas.research import ResearchSource, SourceCategory, VerificationStatus
 
 _TRACKING_PREFIXES = ("utm_", "gclid", "fbclid", "mc_cid", "mc_eid")
@@ -107,13 +112,23 @@ def normalize_sources(
         if not domain:
             continue
         title = " ".join(raw.title.split()) or domain
+        src_type = classify_source_type(url, category=SourceCategory.OTHER.value)
+        trust = classify_trust_level(
+            source_type=src_type,
+            verification=VerificationStatus.UNVERIFIED.value,
+            confidence=0.5,
+            domain=domain,
+        )
         sources.append(
             ResearchSource(
                 id=source_id_for_url(url),
                 title=title[:300],
                 url=url,
+                publisher=_derive_publisher(domain, title),
                 domain=domain[:200],
                 category=SourceCategory.OTHER,
+                source_type=src_type,
+                trust_level=trust,
                 retrieved_at=retrieved_at,
                 section="general",
             )
@@ -146,17 +161,39 @@ def sources_from_evidence(
         retrieved_at = getattr(item, "retrieved_at", None) or default_retrieved_at
         section = str(getattr(item, "section", "general") or "general")[:60]
         confidence = getattr(item, "confidence", None)
+        conf_val = float(confidence) if isinstance(confidence, (int, float)) else 0.5
+        category_val = _category(getattr(item, "source_type", None))
+        verification_val = _verification(getattr(item, "verification", None))
+        src_type = classify_source_type(url, category=category_val.value)
+        trust = classify_trust_level(
+            source_type=src_type,
+            verification=verification_val.value,
+            confidence=conf_val,
+            domain=domain,
+        )
+        raw_content = getattr(item, "content", None)
+        content_hash = (
+            hashlib.sha256(raw_content.encode("utf-8")).hexdigest()[:64]
+            if isinstance(raw_content, str) and raw_content.strip()
+            else None
+        )
+        raw_published = getattr(item, "published_at", None)
         sources.append(
             ResearchSource(
                 id=source_id_for_url(url),
                 title=title[:300],
                 url=url,
+                publisher=_derive_publisher(domain, title),
                 domain=domain[:200],
-                category=_category(getattr(item, "source_type", None)),
-                confidence=(float(confidence) if isinstance(confidence, (int, float)) else 0.5),
-                verification=_verification(getattr(item, "verification", None)),
+                category=category_val,
+                source_type=src_type,
+                trust_level=trust,
+                confidence=conf_val,
+                verification=verification_val,
                 retrieved_at=retrieved_at,
+                published_at=str(raw_published)[:40] if raw_published else None,
                 section=section,
+                content_hash=content_hash,
             )
         )
         if len(sources) >= max_sources:

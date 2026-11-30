@@ -10,6 +10,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from planmytravel.db.base import Base, JSONType, TimestampMixin
 
 if TYPE_CHECKING:
+    from planmytravel.models.booking import TripBooking
     from planmytravel.models.conversation import Conversation
     from planmytravel.models.itinerary import Itinerary, ItineraryGenerationJob
     from planmytravel.models.research import ResearchJob, ResearchResult
@@ -133,6 +134,11 @@ class Trip(TimestampMixin, Base):
         cascade="all, delete-orphan",
     )
     share_links: Mapped[list["TripShareLink"]] = relationship(
+        back_populates="trip",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    bookings: Mapped[list["TripBooking"]] = relationship(
         back_populates="trip",
         cascade="all, delete-orphan",
         passive_deletes=True,

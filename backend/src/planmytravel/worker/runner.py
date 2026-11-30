@@ -9,6 +9,7 @@ import socket
 import uuid
 from contextlib import suppress
 from datetime import UTC, datetime
+from typing import Any
 
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -28,8 +29,9 @@ from planmytravel.core.exceptions import (
 )
 from planmytravel.models.itinerary import ItineraryGenerationJob
 from planmytravel.models.message import MessageRole
-from planmytravel.models.research import ResearchJob, ResearchJobStatus
+from planmytravel.models.research import ResearchJob, ResearchJobStatus, ResearchResult
 from planmytravel.models.trip import Trip
+from planmytravel.planning.zones import normalize_place_identity
 from planmytravel.repositories.conversations import ConversationRepository
 from planmytravel.repositories.itinerary_job import ItineraryJobRepository
 from planmytravel.repositories.messages import MessageRepository
@@ -451,6 +453,16 @@ class ResearchWorker:
             assert job is not None
             existing = await results.get_for_job(job_id)
             if existing is None:
+                if getattr(job, "run_type", "full") != "category_retry":
+                    prev_record = None
+                    if getattr(job, "previous_result_id", None) is not None:
+                        prev_record = await session.get(ResearchResult, job.previous_result_id)
+                    if prev_record is None:
+                        prev_record = await results.get_active_for_trip(job.trip_id)
+                    if prev_record is not None and isinstance(prev_record.result, dict):
+                        content = _preserve_selected_hotels_across_refresh(
+                            prev_record.result, content
+                        )
                 payload = content.model_dump(mode="json")
                 sources = payload.pop("sources", [])
                 await results.add(
@@ -870,6 +882,49 @@ class ItineraryWorker:
                     "Itinerary worker %s lost its lease on job %s", self.worker_id, job_id
                 )
                 return
+
+
+def _preserve_selected_hotels_across_refresh(
+    previous_result_payload: dict[str, Any],
+    content: ResearchContent,
+) -> ResearchContent:
+    """Carry over explicit hotel selections across full refreshes only when matched."""
+    prev_acc = previous_result_payload.get("accommodation")
+    prev_hotels = prev_acc.get("hotels") if isinstance(prev_acc, dict) else []
+    if not isinstance(prev_hotels, list) or not content.accommodation.hotels:
+        return content
+
+    selected_ids: set[str] = set()
+    selected_names: set[str] = set()
+    for prev_h in prev_hotels:
+        if not isinstance(prev_h, dict) or not prev_h.get("is_selected"):
+            continue
+        if prev_h.get("id"):
+            selected_ids.add(str(prev_h["id"]))
+        if prev_h.get("name"):
+            ident = normalize_place_identity(str(prev_h["name"]))
+            if ident:
+                selected_names.add(ident)
+
+    if not selected_ids and not selected_names:
+        return content
+
+    updated_hotels = []
+    for hotel in content.accommodation.hotels:
+        matched = (bool(hotel.id) and hotel.id in selected_ids) or (
+            bool(hotel.name) and normalize_place_identity(hotel.name) in selected_names
+        )
+        updated_hotels.append(
+            hotel.model_copy(update={"is_selected": True})
+            if matched and not hotel.is_selected
+            else hotel
+        )
+
+    return content.model_copy(
+        update={
+            "accommodation": content.accommodation.model_copy(update={"hotels": updated_hotels})
+        }
+    )
 
 
 __all__ = [

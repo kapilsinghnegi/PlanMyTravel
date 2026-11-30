@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass
 
 from planmytravel.planning.geo.distance import DistanceCalculator
+from planmytravel.planning.geo.hierarchy import parse_destination_location, sanitize_coordinates
 
 _PARENS_RE = re.compile(r"\([^)]*\)")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9\s]+")
@@ -61,19 +62,47 @@ def extract_mentioned_distance_km(text: str | None) -> float | None:
         return None
 
 
+def _default_destination_zone(destination: str) -> str:
+    """Return 'Central <City>' for city destinations, or the real region/country name if broad."""
+    parsed = parse_destination_location(destination)
+    if parsed is None:
+        return destination.strip() or "Destination"
+    if parsed.location_type in ("country", "region"):
+        if parsed.location_type == "country":
+            return parsed.country_name or parsed.name
+        return parsed.name
+    city_label = parsed.city or parsed.name
+    return f"Central {city_label}"
+
+
 def extract_zone_label(
     *,
     location: str | None,
     explicit_zone: str | None,
     destination: str,
 ) -> str:
-    """Derive a clean, human-readable geographic zone label."""
-    if explicit_zone and explicit_zone.strip():
-        return " ".join(explicit_zone.strip().split())
-
+    """Derive a clean, human-readable geographic zone label without promoting countries."""
+    parsed_dest = parse_destination_location(destination)
+    is_broad_dest = bool(parsed_dest and parsed_dest.location_type in ("country", "region"))
     dest_clean = destination.strip().lower()
+    dest_city_clean = (
+        (parsed_dest.city or parsed_dest.name).lower() if parsed_dest else dest_clean
+    )
+
+    if explicit_zone and explicit_zone.strip():
+        clean_explicit = " ".join(explicit_zone.strip().split())
+        # Guard against synthetic "Central <Country>" or "<Country> Surroundings" values
+        if is_broad_dest and clean_explicit.lower() in {
+            f"central {dest_clean}",
+            f"{dest_clean} surroundings",
+            f"central {dest_city_clean}",
+            f"{dest_city_clean} surroundings",
+        }:
+            return _default_destination_zone(destination)
+        return clean_explicit
+
     if not location or not location.strip():
-        return f"Central {destination.strip()}"
+        return _default_destination_zone(destination)
 
     raw = " ".join(location.strip().split())
     # Strip leading prepositions like "Near ", "South-west of "
@@ -89,17 +118,30 @@ def extract_zone_label(
     )
     cleaned = cleaned.strip(" ,.-")
     if not cleaned:
-        return f"Central {destination.strip()}"
+        return _default_destination_zone(destination)
 
     parts = [p.strip() for p in cleaned.split(",") if p.strip()]
-    if len(parts) > 1 and parts[-1].lower() == dest_clean:
+    if len(parts) > 1 and parts[-1].lower() in {dest_clean, dest_city_clean}:
         parts = parts[:-1]
 
     zone = parts[0] if parts else cleaned
-    if zone.lower() in {"city centre", "city center", "downtown", "centre", "center", dest_clean}:
-        return f"Central {destination.strip()}"
-    if dest_clean in zone.lower() and ("outskirt" in zone.lower() or "city" in zone.lower()):
-        return f"{destination.strip()} Surroundings"
+    if zone.lower() in {
+        "city centre",
+        "city center",
+        "downtown",
+        "centre",
+        "center",
+        dest_clean,
+        dest_city_clean,
+    }:
+        return _default_destination_zone(destination)
+    if (dest_clean in zone.lower() or dest_city_clean in zone.lower()) and (
+        "outskirt" in zone.lower() or "city" in zone.lower()
+    ):
+        if is_broad_dest:
+            return _default_destination_zone(destination)
+        city_label = parsed_dest.city or parsed_dest.name if parsed_dest else destination.strip()
+        return f"{city_label} Surroundings"
     return zone[:80]
 
 
@@ -138,16 +180,22 @@ def classify_geographic_zone(
     mentioned_km = extract_mentioned_distance_km(combined_text)
 
     coord_km: float | None = None
+    parsed_dest = parse_destination_location(destination)
+    allow_center_dist = not (parsed_dest and parsed_dest.location_type in ("country", "region"))
+    s_lat, s_lon, _, _ = sanitize_coordinates(latitude, longitude)
     if (
-        city_center is not None
-        and DistanceCalculator.is_valid_coordinate(latitude, longitude)
+        allow_center_dist
+        and city_center is not None
+        and s_lat is not None
+        and s_lon is not None
         and DistanceCalculator.is_valid_coordinate(city_center[0], city_center[1])
     ):
         coord_km = DistanceCalculator.haversine_distance(
-            city_center[0], city_center[1], latitude, longitude
+            city_center[0], city_center[1], s_lat, s_lon
         )
 
     effective_km = coord_km if coord_km is not None else mentioned_km
+    default_core = _default_destination_zone(destination).lower()
 
     is_excursion = bool(explicit_is_day_trip)
     if effective_km is not None and effective_km >= EXCURSION_DISTANCE_THRESHOLD_KM:
@@ -171,7 +219,7 @@ def classify_geographic_zone(
         is_excursion = True
 
     if is_excursion:
-        if zone_name.lower() == f"central {destination.strip().lower()}" and name.strip():
+        if zone_name.lower() == default_core and name.strip():
             excursion_label = re.sub(r"[\u2010-\u2015\u2212]", "-", name).strip()
             excursion_label = re.sub(
                 r"\b(?:hill[- ]station|day[- ]?trip|excursion|visit|tour|trek)\b",
@@ -189,8 +237,9 @@ def classify_geographic_zone(
             k in combined_text for k in ("outskirts", "suburb", "clement town", "valley", "ridge")
         )
         or (
-            zone_name.lower() != f"central {destination.strip().lower()}"
+            zone_name.lower() != default_core
             and destination.lower() not in zone_name.lower()
+            and not (parsed_dest and parsed_dest.location_type in ("country", "region"))
         )
     ):
         tier = "suburban"

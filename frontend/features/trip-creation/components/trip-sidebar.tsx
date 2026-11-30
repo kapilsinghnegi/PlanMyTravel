@@ -21,6 +21,7 @@ import {
   Search,
   Settings,
   Sun,
+  TicketCheck,
   User,
   Wallet,
 } from 'lucide-react';
@@ -84,6 +85,7 @@ const NAV_ITEMS: Array<{
   { name: 'Attractions', view: 'attractions', icon: MapPin },
   { name: 'Itinerary', view: 'itinerary', icon: Calendar },
   { name: 'Budget', view: 'budget', icon: Wallet },
+  { name: 'Bookings', view: 'bookings', icon: TicketCheck },
 ];
 
 const noopSubscribe = () => () => {};

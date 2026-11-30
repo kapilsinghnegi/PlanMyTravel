@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from planmytravel.models.trip import TripLifecycleStatus, TripStatus
+from planmytravel.schemas.evidence import EvidenceRef, EvidenceSource
 from planmytravel.schemas.itinerary import ItineraryEditProposalResponse
 from planmytravel.schemas.requirements import Budget, QuestionField, TravelDates, TripRequirements
 
@@ -79,6 +80,8 @@ class MessageResponse(BaseModel):
     id: uuid.UUID
     role: Literal["user", "assistant"]
     content: str
+    sources: list[EvidenceSource] = Field(default_factory=list)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
     created_at: datetime
 
 

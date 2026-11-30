@@ -2,6 +2,7 @@ from fastapi import APIRouter
 
 from planmytravel.api.v1.endpoints import (
     auth,
+    bookings,
     health,
     itineraries,
     provider_settings,
@@ -15,6 +16,7 @@ api_router.include_router(health.router)
 api_router.include_router(auth.router)
 api_router.include_router(provider_settings.router)
 api_router.include_router(trips.router)
+api_router.include_router(bookings.router)
 api_router.include_router(research.router)
 api_router.include_router(itineraries.router)
 api_router.include_router(itineraries.jobs_router)

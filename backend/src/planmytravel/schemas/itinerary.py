@@ -5,7 +5,7 @@ import enum
 import uuid
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from planmytravel.models.itinerary import (
     ActivityType,
@@ -15,6 +15,8 @@ from planmytravel.models.itinerary import (
     ItineraryStatus,
     ProposalStatus,
 )
+from planmytravel.planning.geo.hierarchy import sanitize_coordinates
+from planmytravel.schemas.evidence import EvidenceRef, EvidenceSource
 
 # ============================================================================
 # Generation & Attraction Review Schemas
@@ -38,6 +40,7 @@ class AttractionCandidateResponse(BaseModel):
     cost_estimate: float | None = None
     currency: str = "USD"
     source_ids: list[str] = Field(default_factory=list)
+    evidence_refs: list[dict[str, Any]] = Field(default_factory=list)
     location_name: str | None = None
     geographic_zone: str | None = None
     opening_hours: str | None = None
@@ -65,6 +68,14 @@ class AttractionReviewRequest(BaseModel):
     selections: dict[str, str] = Field(
         description="Candidate IDs mapped to 'recommended', 'must_visit', or 'excluded'"
     )
+
+
+class ItineraryJobCreateRequest(BaseModel):
+    """Optional destination scope overrides when starting itinerary generation."""
+
+    confirmed_destinations: list[str] | None = None
+    destination_scope_mode: Literal["auto", "multi_region", "country_wide"] | None = None
+    allow_broad_itinerary: bool = False
 
 
 class ItineraryJobResponse(BaseModel):
@@ -95,8 +106,8 @@ class ActivityCreateRequest(BaseModel):
     duration_minutes: int | None = Field(default=None, ge=1, le=1440)
     location_name: str | None = Field(default=None, max_length=255)
     location_address: str | None = Field(default=None, max_length=500)
-    latitude: float | None = Field(default=None, ge=-90.0, le=90.0)
-    longitude: float | None = Field(default=None, ge=-180.0, le=180.0)
+    latitude: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    longitude: float | None = Field(default=None, ge=-180.0, le=180.0, allow_inf_nan=False)
     cost_amount: float | None = Field(default=None, ge=0.0)
     currency: str | None = Field(default="USD", max_length=10)
     source_evidence_ids: list[str] = Field(default_factory=list)
@@ -104,6 +115,24 @@ class ActivityCreateRequest(BaseModel):
     is_must_visit: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
     expected_version_number: int | None = Field(default=None, ge=1)
+
+    @field_validator("latitude", "longitude", mode="before")
+    @classmethod
+    def _reject_bool_coords(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Coordinate must be a finite number, not a boolean.")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_coords_pair(self) -> ActivityCreateRequest:
+        if (self.latitude is None) != (self.longitude is None):
+            raise ValueError("Both latitude and longitude must be provided together.")
+        lat, lon, _, _ = sanitize_coordinates(
+            self.latitude, self.longitude, reject_null_island=True
+        )
+        object.__setattr__(self, "latitude", lat)
+        object.__setattr__(self, "longitude", lon)
+        return self
 
 
 class ActivityUpdateRequest(BaseModel):
@@ -115,8 +144,8 @@ class ActivityUpdateRequest(BaseModel):
     duration_minutes: int | None = Field(default=None, ge=1, le=1440)
     location_name: str | None = Field(default=None, max_length=255)
     location_address: str | None = Field(default=None, max_length=500)
-    latitude: float | None = Field(default=None, ge=-90.0, le=90.0)
-    longitude: float | None = Field(default=None, ge=-180.0, le=180.0)
+    latitude: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    longitude: float | None = Field(default=None, ge=-180.0, le=180.0, allow_inf_nan=False)
     cost_amount: float | None = Field(default=None, ge=0.0)
     currency: str | None = Field(default=None, max_length=10)
     source_evidence_ids: list[str] | None = None
@@ -125,6 +154,24 @@ class ActivityUpdateRequest(BaseModel):
     day_number: int | None = Field(default=None, ge=1)
     metadata: dict[str, Any] | None = None
     expected_version_number: int | None = Field(default=None, ge=1)
+
+    @field_validator("latitude", "longitude", mode="before")
+    @classmethod
+    def _reject_bool_coords(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Coordinate must be a finite number, not a boolean.")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_coords_pair(self) -> ActivityUpdateRequest:
+        if (self.latitude is None) != (self.longitude is None):
+            raise ValueError("Both latitude and longitude must be provided together.")
+        lat, lon, _, _ = sanitize_coordinates(
+            self.latitude, self.longitude, reject_null_island=True
+        )
+        object.__setattr__(self, "latitude", lat)
+        object.__setattr__(self, "longitude", lon)
+        return self
 
 
 class ActivityReorderRequest(BaseModel):
@@ -157,6 +204,7 @@ class ItineraryActivityResponse(BaseModel):
     cost_amount: float | None = None
     currency: str | None = None
     source_evidence_ids: list[str] = Field(default_factory=list)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
     is_custom: bool = False
     is_manually_edited: bool = False
     manually_edited_fields: list[str] = Field(default_factory=list)
@@ -261,6 +309,8 @@ class ItineraryResponse(BaseModel):
     days_count: int = 0
     activities_count: int = 0
     days: list[ItineraryDayResponse] = Field(default_factory=list)
+    sources: list[EvidenceSource] = Field(default_factory=list)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
     generation_metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: dt.datetime
     updated_at: dt.datetime
@@ -313,8 +363,8 @@ class EditOperationSchema(BaseModel):
     duration_minutes: int | None = Field(default=None, ge=1, le=1440)
     location_name: str | None = Field(default=None, max_length=255)
     location_address: str | None = Field(default=None, max_length=500)
-    latitude: float | None = Field(default=None, ge=-90.0, le=90.0)
-    longitude: float | None = Field(default=None, ge=-180.0, le=180.0)
+    latitude: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    longitude: float | None = Field(default=None, ge=-180.0, le=180.0, allow_inf_nan=False)
     cost_amount: float | None = Field(default=None, ge=0.0)
     currency: str | None = Field(default=None, max_length=10)
     source_evidence_ids: list[str] | None = None
@@ -328,6 +378,24 @@ class EditOperationSchema(BaseModel):
     itinerary_title: str | None = Field(default=None, max_length=255)
     itinerary_description: str | None = None
     reason: str | None = Field(default=None, max_length=400)
+
+    @field_validator("latitude", "longitude", mode="before")
+    @classmethod
+    def _reject_bool_coords(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Coordinate must be a finite number, not a boolean.")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_coords_pair(self) -> EditOperationSchema:
+        if (self.latitude is None) != (self.longitude is None):
+            raise ValueError("Both latitude and longitude must be provided together.")
+        lat, lon, _, _ = sanitize_coordinates(
+            self.latitude, self.longitude, reject_null_island=True
+        )
+        object.__setattr__(self, "latitude", lat)
+        object.__setattr__(self, "longitude", lon)
+        return self
 
 
 class FieldConflictDetailSchema(BaseModel):

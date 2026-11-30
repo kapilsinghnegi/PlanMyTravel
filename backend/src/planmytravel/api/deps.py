@@ -31,6 +31,7 @@ from planmytravel.db.session import get_session
 from planmytravel.models.user import User
 from planmytravel.repositories.users import UserRepository
 from planmytravel.services.auth_service import AuthService
+from planmytravel.services.booking_service import BookingService
 from planmytravel.services.itinerary_service import ItineraryService
 from planmytravel.services.pdf_export_service import TripPdfExportService
 from planmytravel.services.provider_settings_service import ProviderSettingsService
@@ -265,6 +266,13 @@ def get_provider_settings_service(
     return ProviderSettingsService(session=session, settings=settings)
 
 
+def get_booking_service(
+    session: Annotated[AsyncSession, Depends(get_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> BookingService:
+    return BookingService(session=session, settings=settings)
+
+
 def get_rate_limiter(
     request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
@@ -295,3 +303,4 @@ TripSharingServiceDep = Annotated[TripSharingService, Depends(get_sharing_servic
 ProviderSettingsServiceDep = Annotated[
     ProviderSettingsService, Depends(get_provider_settings_service)
 ]
+BookingServiceDep = Annotated[BookingService, Depends(get_booking_service)]

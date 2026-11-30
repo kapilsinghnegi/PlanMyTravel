@@ -17,12 +17,20 @@ from planmytravel.core.auth import RequestIdentity
 from planmytravel.core.config import Settings
 from planmytravel.core.exceptions import TripNotFoundError
 from planmytravel.models.itinerary import ItineraryStatus
+from planmytravel.planning.booking import sanitize_external_url
 from planmytravel.planning.budget import format_currency_amount
+from planmytravel.repositories.bookings import TripBookingRepository
 from planmytravel.repositories.itinerary import ItineraryRepository
 from planmytravel.repositories.research import ResearchResultRepository
 from planmytravel.repositories.trips import TripRepository
-from planmytravel.schemas.requirements import TravelDatePrecision, TravelDates
-from planmytravel.schemas.research import BookingPriceStatus, DataConfidence, PriceScope
+from planmytravel.schemas.evidence import EvidenceCoverageStatus
+from planmytravel.schemas.requirements import TravelDatePrecision, TravelDates, TripRequirements
+from planmytravel.schemas.research import (
+    BookingPriceStatus,
+    BudgetFitStatus,
+    DataConfidence,
+    PriceScope,
+)
 from planmytravel.schemas.sharing import (
     SharedBudgetBreakdownItem,
     SharedHotelOption,
@@ -31,9 +39,10 @@ from planmytravel.schemas.sharing import (
     SharedTripResponse,
 )
 from planmytravel.services.access import ensure_guest_session_active
+from planmytravel.services.fx_service import build_trip_fx_table
 from planmytravel.services.trip_snapshot import assemble_trip_snapshot
 
-_ACCENT_RGB = (15, 76, 92)       # Deep teal-navy
+_ACCENT_RGB = (15, 76, 92)  # Deep teal-navy
 _ACCENT_LIGHT_RGB = (236, 244, 246)
 _TEXT_RGB = (28, 34, 42)
 _MUTED_RGB = (100, 110, 122)
@@ -196,8 +205,7 @@ def _format_verification_label(
     if is_missing or price_status == BookingPriceStatus.UNAVAILABLE:
         return "Unverified"
     if price_source == "verified_source" or (
-        price_status == BookingPriceStatus.VERIFIED_OFFER
-        and confidence == DataConfidence.VERIFIED
+        price_status == BookingPriceStatus.VERIFIED_OFFER and confidence == DataConfidence.VERIFIED
     ):
         return "Verified"
     if price_status == BookingPriceStatus.VERIFIED_OFFER:
@@ -227,6 +235,22 @@ def _format_money_range(
     if low is not None and high is not None and abs(high - low) > 0.5:
         return f"{_format_money(low, currency)} - {_format_money(high, currency)}"
     return _format_money(low if low is not None else high, currency)
+
+
+def _format_citation_suffix(
+    citation_numbers: list[int] | None,
+    *,
+    is_unverified: bool = False,
+) -> str:
+    unique: list[int] = []
+    for num in citation_numbers or []:
+        if isinstance(num, int) and num > 0 and num not in unique:
+            unique.append(num)
+    if unique:
+        return " " + " ".join(f"[{n}]" for n in unique[:5])
+    if is_unverified:
+        return " [Unverified]"
+    return ""
 
 
 def _safe_filename(display_name: str, itinerary: SharedItinerary | None) -> str:
@@ -370,9 +394,7 @@ def _render_banner(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
     subtitle_parts = [_format_dates(ov.travel_dates, ov.duration_days)]
     if it is not None:
         status_label = (
-            "Finalized"
-            if it.status == ItineraryStatus.FINALIZED
-            else it.status.value.capitalize()
+            "Finalized" if it.status == ItineraryStatus.FINALIZED else it.status.value.capitalize()
         )
         subtitle_parts.append(f"Itinerary v{it.version_number} ({status_label})")
     else:
@@ -386,7 +408,20 @@ def _render_banner(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
 def _render_overview(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
     ov = snapshot.overview
     pdf.section_heading("1. Trip Overview")
-    pdf.kv_row("Destination", ov.destination or "Not specified")
+    dest_label = ov.destination or "Not specified"
+    if ov.destination_hierarchy is not None and ov.destination:
+        if ov.destination_hierarchy.location_type in ("country", "region"):
+            dest_label = f"{ov.destination} ({ov.destination_hierarchy.location_type.capitalize()})"
+        elif (
+            ov.destination_hierarchy.normalized_name
+            and ov.destination_hierarchy.normalized_name != ov.destination
+        ):
+            dest_label = ov.destination_hierarchy.normalized_name
+    pdf.kv_row("Destination", dest_label)
+    if ov.confirmed_destinations:
+        pdf.kv_row("Confirmed Cities / Areas", ", ".join(ov.confirmed_destinations))
+    elif ov.destination_scope_mode == "country_wide":
+        pdf.kv_row("Itinerary Scope", "Country-wide overview")
     if ov.departure_location:
         pdf.kv_row("Departure From", ov.departure_location)
     pdf.kv_row("Dates & Duration", _format_dates(ov.travel_dates, ov.duration_days))
@@ -418,10 +453,10 @@ def _render_breakdown_table(
     if not items:
         return
     pdf.ensure_space(20)
-    col_cat = pdf.epw * 0.34
-    col_amt = pdf.epw * 0.22
-    col_scope = pdf.epw * 0.24
-    col_status = pdf.epw * 0.20
+    col_cat = pdf.epw * 0.31
+    col_amt = pdf.epw * 0.31
+    col_scope = pdf.epw * 0.20
+    col_status = pdf.epw * 0.18
 
     pdf.set_x(pdf.l_margin)
     pdf.set_fill_color(*_ACCENT_LIGHT_RGB)
@@ -438,14 +473,31 @@ def _render_breakdown_table(
         cur = item.currency or default_currency
         if item.is_missing:
             amt_str = "Unverified"
+        elif item.conversion_status == "unavailable" and item.original_amount is not None:
+            orig = _format_money(item.original_amount, item.original_currency or cur)
+            amt_str = f"{orig} (FX N/A)"
         elif item.amount_min is not None or item.amount_max is not None:
             amt_str = _format_money_range(
                 item.amount_min if item.amount_min is not None else item.amount,
                 item.amount_max if item.amount_max is not None else item.amount,
                 cur,
             )
+            if (
+                item.original_amount is not None
+                and item.original_currency
+                and item.original_currency.upper() != cur.upper()
+            ):
+                orig = _format_money(item.original_amount, item.original_currency)
+                amt_str = f"{amt_str} ({orig})"
         else:
             amt_str = _format_money(item.amount, cur)
+            if (
+                item.original_amount is not None
+                and item.original_currency
+                and item.original_currency.upper() != cur.upper()
+            ):
+                orig = _format_money(item.original_amount, item.original_currency)
+                amt_str = f"{amt_str} ({orig})"
         status_str = _format_verification_label(
             is_missing=item.is_missing,
             price_source=item.price_source,
@@ -454,13 +506,40 @@ def _render_breakdown_table(
         scope_str = _format_scope_label(item.pricing_basis or item.scope)
 
         pdf.set_x(pdf.l_margin)
-        pdf.set_font_style("", 8.5)
+        pdf.set_font_style("", 8.0)
         pdf.set_text_color(*_TEXT_RGB)
-        pdf.cell(col_cat, 6, pdf.txt(item.category[:34]), border=1)
-        pdf.cell(col_amt, 6, pdf.txt(amt_str[:22]), border=1)
-        pdf.cell(col_scope, 6, pdf.txt(scope_str[:24]), border=1)
-        pdf.cell(col_status, 6, pdf.txt(status_str), border=1)
+        cite_suf = _format_citation_suffix(item.citation_numbers)
+        cat_txt = f"{item.category[: max(10, 28 - len(cite_suf))]}{cite_suf}"
+        pdf.cell(col_cat, 6, pdf.txt(cat_txt), border=1)
+        pdf.cell(col_amt, 6, pdf.txt(amt_str[:30]), border=1)
+        pdf.cell(col_scope, 6, pdf.txt(scope_str[:20]), border=1)
+        pdf.cell(col_status, 6, pdf.txt(status_str[:18]), border=1)
         pdf.ln(6)
+
+
+def _format_budget_fit_label(
+    *,
+    fit_status: str | None,
+    is_within_budget: bool | None,
+) -> str:
+    if fit_status == BudgetFitStatus.WITHIN_BUDGET.value or is_within_budget is True:
+        return "Within target budget"
+    if fit_status == BudgetFitStatus.ESTIMATED_WITHIN_BUDGET.value:
+        return "Estimated within target budget (partial/indicative)"
+    if fit_status == BudgetFitStatus.NEAR_BUDGET.value:
+        return "Near target budget"
+    if fit_status == BudgetFitStatus.OVER_BUDGET.value or is_within_budget is False:
+        return "Exceeds target budget"
+    if fit_status == BudgetFitStatus.CONVERSION_UNAVAILABLE.value:
+        return "Incomplete: currency conversion unavailable"
+    if fit_status == BudgetFitStatus.STALE_FX.value:
+        return "Incomplete: stale exchange rate"
+    if fit_status in (
+        BudgetFitStatus.INCOMPLETE_ESTIMATE.value,
+        BudgetFitStatus.INSUFFICIENT_EVIDENCE.value,
+    ):
+        return "Incomplete estimate (unverified items)"
+    return "Comparison pending"
 
 
 def _render_budget(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
@@ -476,6 +555,14 @@ def _render_budget(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
             _format_money(it_budget.total_estimated_cost, cur)
             + f" ({it_budget.completeness_status.capitalize()} estimate)",
         )
+        if it_budget.verified_subtotal is not None or it_budget.estimated_subtotal is not None:
+            parts: list[str] = []
+            if it_budget.verified_subtotal is not None and it_budget.verified_subtotal > 0:
+                parts.append(f"Verified: {_format_money(it_budget.verified_subtotal, cur)}")
+            if it_budget.estimated_subtotal is not None and it_budget.estimated_subtotal > 0:
+                parts.append(f"Estimated: {_format_money(it_budget.estimated_subtotal, cur)}")
+            if parts:
+                pdf.kv_row("Verified vs Estimated", " · ".join(parts))
         if it_budget.per_person_estimate is not None:
             pdf.kv_row(
                 "Per-Person Equivalent",
@@ -483,12 +570,9 @@ def _render_budget(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
                 f"({it_budget.travellers} traveller{'s' if it_budget.travellers != 1 else ''})",
             )
         if it_budget.budget_limit is not None:
-            fit_note = (
-                "Within target budget"
-                if it_budget.is_within_budget is True
-                else "Exceeds target budget"
-                if it_budget.is_within_budget is False
-                else "Comparison pending"
+            fit_note = _format_budget_fit_label(
+                fit_status=it_budget.budget_fit_status,
+                is_within_budget=it_budget.is_within_budget,
             )
             pdf.kv_row(
                 "Target Total Budget",
@@ -497,6 +581,20 @@ def _render_budget(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
         if it_budget.explanation:
             pdf.paragraph(it_budget.explanation, size=9, muted=True)
         _render_breakdown_table(pdf, it_budget.breakdown, cur)
+        if it_budget.unconverted_categories:
+            pdf.ln(1.5)
+            pdf.paragraph(
+                "Unconverted currencies (excluded from total): "
+                + ", ".join(it_budget.unconverted_categories),
+                size=8.5,
+                muted=True,
+            )
+        if it_budget.has_stale_fx:
+            pdf.paragraph(
+                "Some reference exchange rates are older than 5 days and should be rechecked.",
+                size=8.5,
+                muted=True,
+            )
         if it_budget.missing_categories:
             pdf.ln(1.5)
             pdf.paragraph(
@@ -504,6 +602,8 @@ def _render_budget(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
                 size=8.5,
                 muted=True,
             )
+        if it_budget.fx_disclaimer:
+            pdf.paragraph(it_budget.fx_disclaimer, size=8, muted=True)
         if it_budget.assumptions:
             for assumption in it_budget.assumptions[:4]:
                 pdf.paragraph(f"- {assumption}", size=8.5, muted=True)
@@ -517,16 +617,45 @@ def _render_budget(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
             _format_money(res_budget.total_estimate, cur)
             + f" ({res_budget.completeness_status.value.capitalize()})",
         )
+        if res_budget.verified_subtotal is not None or res_budget.estimated_subtotal is not None:
+            parts = []
+            if res_budget.verified_subtotal is not None and res_budget.verified_subtotal > 0:
+                parts.append(f"Verified: {_format_money(res_budget.verified_subtotal, cur)}")
+            if res_budget.estimated_subtotal is not None and res_budget.estimated_subtotal > 0:
+                parts.append(f"Estimated: {_format_money(res_budget.estimated_subtotal, cur)}")
+            if parts:
+                pdf.kv_row("Verified vs Estimated", " · ".join(parts))
         if res_budget.per_person_estimate is not None:
             pdf.kv_row("Per-Person Equivalent", _format_money(res_budget.per_person_estimate, cur))
         if res_budget.stated_budget is not None:
+            fit_note = _format_budget_fit_label(
+                fit_status=res_budget.budget_fit.value,
+                is_within_budget=res_budget.within_budget,
+            )
+            stated_fmt = _format_money(
+                res_budget.stated_budget.amount, res_budget.stated_budget.currency
+            )
             pdf.kv_row(
                 "Target Total Budget",
-                _format_money(res_budget.stated_budget.amount, res_budget.stated_budget.currency),
+                f"{stated_fmt} ({fit_note})",
             )
         if res_budget.budget_fit_explanation:
             pdf.paragraph(res_budget.budget_fit_explanation, size=9, muted=True)
         _render_breakdown_table(pdf, res_budget.breakdown, cur)
+        if res_budget.unconverted_categories:
+            pdf.ln(1.5)
+            pdf.paragraph(
+                "Unconverted currencies (excluded from total): "
+                + ", ".join(res_budget.unconverted_categories),
+                size=8.5,
+                muted=True,
+            )
+        if res_budget.has_stale_fx:
+            pdf.paragraph(
+                "Some reference exchange rates are older than 5 days and should be rechecked.",
+                size=8.5,
+                muted=True,
+            )
         if res_budget.missing_categories:
             pdf.ln(1.5)
             pdf.paragraph(
@@ -534,6 +663,8 @@ def _render_budget(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
                 size=8.5,
                 muted=True,
             )
+        if res_budget.fx_disclaimer:
+            pdf.paragraph(res_budget.fx_disclaimer, size=8, muted=True)
         for assumption in res_budget.assumptions[:4]:
             pdf.paragraph(f"- {assumption}", size=8.5, muted=True)
         return
@@ -602,7 +733,16 @@ def _render_accommodation(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
         )
         pdf.set_font_style("B", 10)
         pdf.set_text_color(*_TEXT_RGB)
-        pdf.multi_cell(pdf.epw, 5.5, pdf.txt(f"{prefix}{hotel.name}{tier_str} ({status_str})"))
+        hotel_cite = _format_citation_suffix(
+            hotel.citation_numbers,
+            is_unverified=not hotel.citation_numbers
+            and hotel.price_status == BookingPriceStatus.UNAVAILABLE,
+        )
+        pdf.multi_cell(
+            pdf.epw,
+            5.5,
+            pdf.txt(f"{prefix}{hotel.name}{tier_str} ({status_str}){hotel_cite}"),
+        )
 
         meta_parts: list[str] = []
         if hotel.area:
@@ -626,14 +766,10 @@ def _render_accommodation(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
         )
         stay_str = _format_money_range(stay_low, stay_high, hotel.currency)
         nightly_low = (
-            hotel.price_range_min
-            if hotel.price_range_min is not None
-            else hotel.price_per_night
+            hotel.price_range_min if hotel.price_range_min is not None else hotel.price_per_night
         )
         nightly_high = (
-            hotel.price_range_max
-            if hotel.price_range_max is not None
-            else hotel.price_per_night
+            hotel.price_range_max if hotel.price_range_max is not None else hotel.price_per_night
         )
         nightly_str = _format_money_range(nightly_low, nightly_high, hotel.currency)
         price_line = f"Stay total: {stay_str}"
@@ -643,14 +779,24 @@ def _render_accommodation(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
             price_line += f" ({hotel.nights} night{'s' if hotel.nights != 1 else ''})"
         pdf.paragraph(price_line, size=9)
 
-        first_link = hotel.booking_links[0].url if hotel.booking_links else None
-        booking_url = hotel.listing_url or first_link
+        first_link = hotel.booking_links[0] if hotel.booking_links else None
+        booking_url = (first_link.url if first_link else None) or hotel.listing_url
+        link_tag = (
+            f" [{first_link.link_type.replace('_', ' ')}]"
+            if first_link and first_link.link_type
+            else ""
+        )
         if booking_url:
             pdf.ensure_space(7)
             pdf.set_x(pdf.l_margin)
             pdf.set_font_style("", 8.5)
             pdf.set_text_color(*_ACCENT_RGB)
-            pdf.cell(pdf.epw, 5, pdf.txt(f"Booking link: {booking_url[:95]}"), link=booking_url)
+            pdf.cell(
+                pdf.epw,
+                5,
+                pdf.txt(f"Booking link{link_tag}: {booking_url[:90]}"),
+                link=booking_url,
+            )
             pdf.ln(5.5)
 
 
@@ -680,8 +826,11 @@ def _render_itinerary(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
         pdf.multi_cell(pdf.epw, 6.5, pdf.txt(day_header), fill=True)
         pdf.ln(1)
 
-        if day.theme or day.geographic_zone:
-            sub = " · ".join(p for p in (day.theme, day.geographic_zone) if p)
+        if day.theme or day.geographic_zone or day.accommodation_anchor_name:
+            anchor_label = (
+                f"Stay: {day.accommodation_anchor_name}" if day.accommodation_anchor_name else None
+            )
+            sub = " · ".join(p for p in (day.theme, day.geographic_zone, anchor_label) if p)
             pdf.paragraph(sub, size=8.5, muted=True)
         if day.description:
             pdf.paragraph(day.description, size=9)
@@ -704,10 +853,16 @@ def _render_itinerary(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
 
                 pdf.set_font_style("B", 9.5)
                 pdf.set_text_color(*_TEXT_RGB)
+                is_act_unverified = not act.citation_numbers and any(
+                    r.status == EvidenceCoverageStatus.UNVERIFIED for r in act.evidence_refs
+                )
+                act_cite = _format_citation_suffix(
+                    act.citation_numbers, is_unverified=is_act_unverified
+                )
                 pdf.multi_cell(
                     pdf.epw - 2,
                     5,
-                    pdf.txt(f"{time_prefix}{act.title} ({type_label})"),
+                    pdf.txt(f"{time_prefix}{act.title} ({type_label}){act_cite}"),
                 )
 
                 loc_parts = [p for p in (act.location_name, act.location_address) if p]
@@ -716,6 +871,30 @@ def _render_itinerary(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
                     pdf.set_font_style("", 8.5)
                     pdf.set_text_color(*_MUTED_RGB)
                     pdf.multi_cell(pdf.epw - 4, 4.5, pdf.txt("Location: " + " — ".join(loc_parts)))
+
+                if act.order_index > 0 and (
+                    act.travel_from_prev_duration_minutes is not None
+                    or act.travel_from_prev_distance_km is not None
+                ):
+                    if act.travel_from_prev_distance_km is not None:
+                        basis_label = (
+                            "straight-line"
+                            if act.travel_distance_basis == "straight_line"
+                            else "approx. route"
+                        )
+                        transit_str = (
+                            f"Transit from previous: ~{act.travel_from_prev_duration_minutes or 0} "
+                            f"min ({act.travel_from_prev_distance_km:.1f} km, {basis_label})"
+                        )
+                    else:
+                        transit_str = (
+                            f"Transit from previous: ~{act.travel_from_prev_duration_minutes} min "
+                            "(route distance unavailable without coordinates)"
+                        )
+                    pdf.set_x(pdf.l_margin + 4)
+                    pdf.set_font_style("", 8.0)
+                    pdf.set_text_color(*_MUTED_RGB)
+                    pdf.multi_cell(pdf.epw - 4, 4.2, pdf.txt(transit_str))
 
                 if act.description:
                     pdf.set_x(pdf.l_margin + 4)
@@ -740,8 +919,94 @@ def _render_itinerary(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
             pdf.paragraph(f"Day note: {day.notes}", size=8.5, muted=True)
 
 
+def _render_bookings(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
+    pdf.section_heading("5. Booking Readiness & External Links")
+    readiness = snapshot.booking_readiness
+    if readiness is None and not snapshot.bookings:
+        pdf.paragraph(
+            "No booking checklist items have been generated for this trip yet.",
+            size=9,
+            muted=True,
+        )
+        return
+
+    if readiness is not None:
+        pdf.kv_row("Checklist Status", readiness.status_label)
+        pdf.kv_row(
+            "Progress",
+            f"{readiness.booked_count} of {readiness.required_count} required booking(s) "
+            f"booked ({readiness.pending_count} pending, {readiness.skipped_count} skipped, "
+            f"{readiness.not_required_count} not required)",
+        )
+        if readiness.outstanding_categories:
+            cats = ", ".join(
+                c.replace("_", " ").capitalize() for c in readiness.outstanding_categories
+            )
+            pdf.kv_row("Outstanding Actions", cats)
+        pdf.paragraph(readiness.summary, size=9, muted=True)
+        pdf.ln(1)
+
+    for item in snapshot.bookings:
+        pdf.ensure_space(18)
+        cat_label = item.category.replace("_", " ").capitalize()
+        status_label = item.booking_status.replace("_", " ").capitalize()
+        pdf.set_x(pdf.l_margin)
+        pdf.set_font_style("B", 9.5)
+        pdf.set_text_color(*_TEXT_RGB)
+        booking_cite = _format_citation_suffix(item.citation_numbers)
+        pdf.multi_cell(
+            pdf.epw,
+            5,
+            pdf.txt(f"[{cat_label}] {item.title} — {status_label}{booking_cite}"),
+        )
+
+        meta_parts: list[str] = []
+        if item.travel_dates_label:
+            meta_parts.append(item.travel_dates_label)
+        if item.external_provider_name:
+            meta_parts.append(f"Provider: {item.external_provider_name}")
+        if item.price_amount is not None:
+            money = _format_money(item.price_amount, item.currency)
+            if (
+                item.converted_amount is not None
+                and item.display_currency
+                and item.currency
+                and item.currency.upper() != item.display_currency.upper()
+            ):
+                conv_money = _format_money(item.converted_amount, item.display_currency)
+                money = f"~{conv_money} ({money})"
+            unit = f" {item.price_unit}" if item.price_unit else ""
+            meta_parts.append(f"{money}{unit} ({item.price_status.capitalize()})")
+        if meta_parts:
+            pdf.paragraph("  |  ".join(meta_parts), size=8.5, muted=True)
+
+        link_url = item.external_booking_url or (
+            item.alternative_links[0].url if item.alternative_links else None
+        )
+        link_type = (
+            item.primary_link_type
+            if item.primary_link_type and item.primary_link_type != "unavailable"
+            else (item.alternative_links[0].link_type if item.alternative_links else "unavailable")
+        )
+        if link_url and link_type != "unavailable":
+            type_tag = link_type.replace("_", " ").capitalize()
+            pdf.ensure_space(6)
+            pdf.set_x(pdf.l_margin + 2)
+            pdf.set_font_style("", 8.5)
+            pdf.set_text_color(*_ACCENT_RGB)
+            pdf.cell(
+                pdf.epw - 2,
+                4.5,
+                pdf.txt(f"External link [{type_tag}]: {link_url[:90]}"),
+                link=link_url,
+            )
+            pdf.ln(5)
+        else:
+            pdf.paragraph("Booking link: Unavailable", size=8.5, muted=True)
+
+
 def _render_notes_and_sources(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
-    pdf.section_heading("5. Travel Notes & Practical Information")
+    pdf.section_heading("6. Travel Notes & Practical Information")
     practical = snapshot.practical_info
     has_any_notes = False
     if practical is not None:
@@ -785,18 +1050,26 @@ def _render_notes_and_sources(pdf: _TripPDF, snapshot: SharedTripResponse) -> No
     pdf.multi_cell(pdf.epw, 4.8, pdf.txt(snapshot.pricing_disclaimer), fill=True)
 
     if snapshot.sources:
-        pdf.section_heading("6. Research & Source Attribution")
-        for idx, src in enumerate(snapshot.sources[:25], start=1):
+        pdf.section_heading("7. Research & Source Attribution")
+        for idx, src in enumerate(snapshot.sources[:35], start=1):
             pdf.ensure_space(10)
             pdf.set_x(pdf.l_margin)
             pdf.set_font_style("", 8.5)
             pdf.set_text_color(*_TEXT_RGB)
+            num = src.citation_number or idx
+            src_origin = src.publisher or src.domain
             ver = src.verification.value.capitalize()
-            pdf.multi_cell(pdf.epw, 4.5, pdf.txt(f"{idx}. {src.title} ({src.domain} · {ver})"))
-            pdf.set_x(pdf.l_margin + 4)
-            pdf.set_text_color(*_ACCENT_RGB)
-            pdf.cell(pdf.epw - 4, 4.5, pdf.txt(src.url[:100]), link=src.url)
-            pdf.ln(5)
+            pdf.multi_cell(
+                pdf.epw,
+                4.5,
+                pdf.txt(f"[{num}] {src.title} ({src_origin} · {ver})"),
+            )
+            safe_url = sanitize_external_url(src.url)
+            if safe_url:
+                pdf.set_x(pdf.l_margin + 4)
+                pdf.set_text_color(*_ACCENT_RGB)
+                pdf.cell(pdf.epw - 4, 4.5, pdf.txt(safe_url[:100]), link=safe_url)
+                pdf.ln(5)
 
 
 def render_trip_pdf_bytes(snapshot: SharedTripResponse) -> bytes:
@@ -809,6 +1082,7 @@ def render_trip_pdf_bytes(snapshot: SharedTripResponse) -> bytes:
     _render_budget(pdf, snapshot)
     _render_accommodation(pdf, snapshot)
     _render_itinerary(pdf, snapshot)
+    _render_bookings(pdf, snapshot)
     _render_notes_and_sources(pdf, snapshot)
     raw = pdf.output()
     return bytes(raw)
@@ -823,6 +1097,7 @@ class TripPdfExportService:
         self.trips = TripRepository(session)
         self.itineraries = ItineraryRepository(session)
         self.research = ResearchResultRepository(session)
+        self.bookings = TripBookingRepository(session)
 
     async def export_trip_pdf(
         self,
@@ -836,12 +1111,29 @@ class TripPdfExportService:
             raise TripNotFoundError(f"Trip {trip_id} not found")
         ensure_guest_session_active(trip, self.settings)
 
+        try:
+            req = TripRequirements.model_validate(trip.requirements or {})
+        except Exception:
+            req = TripRequirements()
+        target_curr = req.budget.currency if req.budget else None
+        booking_items = await self.bookings.list_for_trip(trip.id)
+        fx_rates = await build_trip_fx_table(
+            self.session,
+            self.settings,
+            target_currency=target_curr,
+            payloads=(trip.requirements,),
+            destination=req.destination,
+            extra_currencies=[b.currency for b in booking_items if b.currency],
+        )
+
         snapshot = await assemble_trip_snapshot(
             trip=trip,
             itinerary_repo=self.itineraries,
             research_repo=self.research,
+            booking_repo=self.bookings,
             itinerary_id=itinerary_id,
             prefer_finalized=False,
+            fx_rates=fx_rates,
         )
         pdf_bytes = await asyncio.to_thread(render_trip_pdf_bytes, snapshot)
         filename = _safe_filename(snapshot.overview.display_name, snapshot.itinerary)

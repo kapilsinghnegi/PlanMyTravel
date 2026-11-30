@@ -22,10 +22,12 @@ from planmytravel.db.base import utcnow
 from planmytravel.models.sharing import TripShareLink
 from planmytravel.models.trip import Trip
 from planmytravel.models.user import User
+from planmytravel.repositories.bookings import TripBookingRepository
 from planmytravel.repositories.itinerary import ItineraryRepository
 from planmytravel.repositories.research import ResearchResultRepository
 from planmytravel.repositories.sharing import TripShareRepository
 from planmytravel.repositories.trips import TripRepository
+from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.sharing import (
     CreateShareLinkRequest,
     CreateShareLinkResponse,
@@ -34,6 +36,7 @@ from planmytravel.schemas.sharing import (
     ShareLinkResponse,
     ShareLinkStatus,
 )
+from planmytravel.services.fx_service import build_trip_fx_table
 from planmytravel.services.trip_snapshot import assemble_trip_snapshot
 
 _SHARE_UNAVAILABLE_MESSAGE = "This shared trip link is invalid, expired, or has been revoked."
@@ -92,6 +95,7 @@ class TripSharingService:
         self.shares = TripShareRepository(session)
         self.itineraries = ItineraryRepository(session)
         self.research = ResearchResultRepository(session)
+        self.bookings = TripBookingRepository(session)
 
     async def _require_owned_user_trip(
         self,
@@ -200,12 +204,29 @@ class TripSharingService:
         await self.shares.record_access(link.id)
         await self.session.commit()
 
+        try:
+            req = TripRequirements.model_validate(trip.requirements or {})
+        except Exception:
+            req = TripRequirements()
+        target_curr = req.budget.currency if req.budget else None
+        booking_items = await self.bookings.list_for_trip(trip.id)
+        fx_rates = await build_trip_fx_table(
+            self.session,
+            self.settings,
+            target_currency=target_curr,
+            payloads=(trip.requirements,),
+            destination=req.destination,
+            extra_currencies=[b.currency for b in booking_items if b.currency],
+        )
+
         return await assemble_trip_snapshot(
             trip=trip,
             itinerary_repo=self.itineraries,
             research_repo=self.research,
+            booking_repo=self.bookings,
             itinerary_id=None,
             prefer_finalized=True,
             shared_at=link.created_at,
             expires_at=link.expires_at,
+            fx_rates=fx_rates,
         )

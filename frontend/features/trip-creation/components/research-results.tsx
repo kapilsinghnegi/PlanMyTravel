@@ -1,11 +1,13 @@
 'use client';
 
+import { useMemo } from 'react';
 import type {
   AccommodationTierSummary,
   AttractionSelectionStatus,
   AttractionUserState,
   BudgetFitStatus,
   CategoryResearchStatus,
+  EvidenceRef,
   ResearchAccommodation,
   ResearchAttraction,
   ResearchBudget,
@@ -69,6 +71,21 @@ import {
   X,
 } from 'lucide-react';
 import { ConfidenceBadge, EntityImage, ExternalLinksBar } from './entity-image';
+import {
+  buildSourceContext,
+  EntityCitations,
+  type SourceContext,
+} from './inline-citation';
+
+function useResolvedSourceContext(
+  sourceContext?: SourceContext,
+  sources?: ResearchSource[]
+): SourceContext {
+  return useMemo(
+    () => sourceContext ?? buildSourceContext(sources ?? []),
+    [sourceContext, sources]
+  );
+}
 
 interface ResearchResultsProps {
   result: ResearchResult;
@@ -202,6 +219,8 @@ function Attractions({
   selectionsById,
   onUpdateSelection,
   updatingAttractionId,
+  sourceContext,
+  sources,
 }: {
   attractions: ResearchAttraction[];
   destination?: string;
@@ -217,7 +236,10 @@ function Attractions({
     state: AttractionUserState;
   }) => void;
   updatingAttractionId?: string | null;
+  sourceContext?: SourceContext;
+  sources?: ResearchSource[];
 }) {
+  const ctx = useResolvedSourceContext(sourceContext, sources);
   if (attractions.length === 0) {
     if (!showEmptyAlert) {
       return null;
@@ -304,6 +326,13 @@ function Attractions({
                     <Badge variant="outline">Skipped</Badge>
                   )}
                   <ConfidenceBadge confidence={attraction.confidenceStatus} />
+                  <EntityCitations
+                    evidenceRefs={attraction.evidenceRefs}
+                    sourceIds={attraction.sourceIds}
+                    sourceMap={ctx.sourceMap}
+                    citationNumberById={ctx.citationNumberById}
+                    sourceByNumber={ctx.sourceByNumber}
+                  />
                 </div>
                 <ItemDescription className="line-clamp-none">
                   {attraction.description}
@@ -372,10 +401,15 @@ function Attractions({
 function LocalExperiences({
   experiences,
   destination,
+  sourceContext,
+  sources,
 }: {
   experiences: ResearchLocalExperience[];
   destination?: string;
+  sourceContext?: SourceContext;
+  sources?: ResearchSource[];
 }) {
+  const ctx = useResolvedSourceContext(sourceContext, sources);
   if (experiences.length === 0) {
     return null;
   }
@@ -406,6 +440,13 @@ function LocalExperiences({
                   <Badge variant="secondary">Excursion</Badge>
                 )}
                 <ConfidenceBadge confidence={experience.confidenceStatus} />
+                <EntityCitations
+                  evidenceRefs={experience.evidenceRefs}
+                  sourceIds={experience.sourceIds}
+                  sourceMap={ctx.sourceMap}
+                  citationNumberById={ctx.citationNumberById}
+                  sourceByNumber={ctx.sourceByNumber}
+                />
               </div>
               <ItemDescription className="line-clamp-none">
                 {experience.description}
@@ -443,10 +484,15 @@ function LocalExperiences({
 function DayTrips({
   dayTrips,
   destination,
+  sourceContext,
+  sources,
 }: {
   dayTrips: ResearchDayTrip[];
   destination?: string;
+  sourceContext?: SourceContext;
+  sources?: ResearchSource[];
 }) {
+  const ctx = useResolvedSourceContext(sourceContext, sources);
   if (dayTrips.length === 0) {
     return null;
   }
@@ -474,6 +520,13 @@ function DayTrips({
                   <Badge variant="secondary">{trip.region}</Badge>
                 )}
                 <ConfidenceBadge confidence={trip.confidenceStatus} />
+                <EntityCitations
+                  evidenceRefs={trip.evidenceRefs}
+                  sourceIds={trip.sourceIds}
+                  sourceMap={ctx.sourceMap}
+                  citationNumberById={ctx.citationNumberById}
+                  sourceByNumber={ctx.sourceByNumber}
+                />
               </div>
               <ItemDescription className="line-clamp-none">
                 {trip.description}
@@ -514,10 +567,15 @@ function DayTrips({
 function Restaurants({
   restaurants,
   destination,
+  sourceContext,
+  sources,
 }: {
   restaurants: ResearchRestaurant[];
   destination?: string;
+  sourceContext?: SourceContext;
+  sources?: ResearchSource[];
 }) {
+  const ctx = useResolvedSourceContext(sourceContext, sources);
   if (restaurants.length === 0) {
     return null;
   }
@@ -540,7 +598,43 @@ function Restaurants({
               <div className="flex flex-wrap items-center gap-1.5">
                 <ItemTitle>{rest.name}</ItemTitle>
                 <Badge variant="outline">{rest.cuisine}</Badge>
+                {rest.priceTier && rest.priceTier !== 'unknown' && (
+                  <Badge variant="secondary" className="text-[10px] capitalize">
+                    {rest.priceTier}
+                  </Badge>
+                )}
+                {rest.affordabilityStatus &&
+                  rest.affordabilityStatus !== 'unverified' && (
+                    <Badge
+                      variant={
+                        rest.affordabilityStatus === 'within_budget'
+                          ? 'secondary'
+                          : 'destructive'
+                      }
+                      className="text-[10px]"
+                    >
+                      {rest.affordabilityStatus === 'within_budget'
+                        ? 'Within budget'
+                        : 'Above budget'}
+                    </Badge>
+                  )}
+                {(rest.dietaryTags ?? []).map((tag) => (
+                  <Badge
+                    key={tag}
+                    variant="outline"
+                    className="text-[10px] capitalize"
+                  >
+                    {tag}
+                  </Badge>
+                ))}
                 <ConfidenceBadge confidence={rest.confidenceStatus} />
+                <EntityCitations
+                  evidenceRefs={rest.evidenceRefs}
+                  sourceIds={rest.sourceIds}
+                  sourceMap={ctx.sourceMap}
+                  citationNumberById={ctx.citationNumberById}
+                  sourceByNumber={ctx.sourceByNumber}
+                />
               </div>
               <ItemDescription className="line-clamp-none">
                 {rest.description}
@@ -551,6 +645,11 @@ function Restaurants({
                     <MapPin className="size-3" />
                     {rest.area ?? rest.geographicZone}
                   </span>
+                )}
+                {rest.openingHours ? (
+                  <span>Hours: {rest.openingHours}</span>
+                ) : (
+                  <span>Hours unverified</span>
                 )}
                 {rest.priceNote && <span>{rest.priceNote}</span>}
                 {rest.rating !== null && (
@@ -563,6 +662,7 @@ function Restaurants({
               </div>
               <ExternalLinksBar
                 links={rest.bookingLinks}
+                informationalLinks={rest.informationalLinks}
                 imageSearchUrl={
                   rest.image?.imageSearchUrl ??
                   `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(
@@ -583,10 +683,16 @@ function budgetFitLabel(fit?: BudgetFitStatus | null): string {
   switch (fit) {
     case 'within_budget':
       return 'Within budget';
+    case 'estimated_within_budget':
+      return 'Estimated within budget (partial/indicative)';
     case 'near_budget':
       return 'Near budget';
     case 'over_budget':
       return 'Over budget';
+    case 'conversion_unavailable':
+      return 'Currency conversion unavailable';
+    case 'stale_fx':
+      return 'Stale exchange rate (>5 days)';
     case 'incomplete_estimate':
       return 'Incomplete estimate';
     default:
@@ -620,10 +726,15 @@ function formatMoneyRange(
 function Budget({
   budget,
   selectionNote,
+  sourceContext,
+  sources,
 }: {
   budget: ResearchBudget;
   selectionNote?: string | null;
+  sourceContext?: SourceContext;
+  sources?: ResearchSource[];
 }) {
+  const ctx = useResolvedSourceContext(sourceContext, sources);
   const total = formatResearchMoney(budget.totalEstimate, budget.currency);
   const perPerson = formatResearchMoney(
     budget.perPersonEstimate,
@@ -706,6 +817,24 @@ function Budget({
                   : ''}
               </p>
             )}
+            {((budget.verifiedSubtotal != null &&
+              budget.verifiedSubtotal > 0) ||
+              (budget.estimatedSubtotal != null &&
+                budget.estimatedSubtotal > 0)) && (
+              <p className="text-muted-foreground text-[11px]">
+                {budget.verifiedSubtotal != null &&
+                  budget.verifiedSubtotal > 0 &&
+                  `Verified: ${formatResearchMoney(budget.verifiedSubtotal, budget.currency)}`}
+                {budget.verifiedSubtotal != null &&
+                  budget.verifiedSubtotal > 0 &&
+                  budget.estimatedSubtotal != null &&
+                  budget.estimatedSubtotal > 0 &&
+                  ' · '}
+                {budget.estimatedSubtotal != null &&
+                  budget.estimatedSubtotal > 0 &&
+                  `Estimated: ${formatResearchMoney(budget.estimatedSubtotal, budget.currency)}`}
+              </p>
+            )}
           </ItemContent>
         </Item>
 
@@ -744,6 +873,29 @@ function Budget({
         </p>
       )}
 
+      {budget.unconvertedCategories &&
+        budget.unconvertedCategories.length > 0 && (
+          <Alert>
+            <AlertTitle>Unconverted currency categories</AlertTitle>
+            <AlertDescription className="text-xs">
+              Live exchange rates were unavailable for:{' '}
+              {budget.unconvertedCategories.join(', ')}. Their original currency
+              amounts are shown below and excluded from the{' '}
+              {budget.currency ?? 'trip'} total.
+            </AlertDescription>
+          </Alert>
+        )}
+
+      {budget.hasStaleFx && (
+        <Alert>
+          <AlertTitle>Stale exchange rate detected</AlertTitle>
+          <AlertDescription className="text-xs">
+            One or more FX conversions used reference rates older than 5 days.
+            Confirm live conversion rates before booking.
+          </AlertDescription>
+        </Alert>
+      )}
+
       {budget.missingCategories && budget.missingCategories.length > 0 && (
         <Alert>
           <AlertTitle>Unpriced budget categories</AlertTitle>
@@ -761,13 +913,28 @@ function Budget({
               item.pricingBasis ?? item.scope
             );
             const sourceLabel = formatPriceSourceLabel(item.priceSource);
+            const targetCurr = item.currency ?? budget.currency;
+            const origMoney =
+              item.originalAmount != null && item.originalCurrency
+                ? formatResearchMoney(
+                    item.originalAmount,
+                    item.originalCurrency
+                  )
+                : null;
+            const hasDistinctOriginal =
+              Boolean(origMoney) &&
+              Boolean(item.originalCurrency) &&
+              item.originalCurrency !== targetCurr;
+            const isFxUnavailable = item.conversionStatus === 'unavailable';
             const amountText = item.isMissing
               ? 'Unverified'
-              : (formatMoneyRange(
-                  item.amountMin ?? item.amount,
-                  item.amountMax ?? item.amount,
-                  item.currency ?? budget.currency
-                ) ?? '—');
+              : isFxUnavailable && origMoney
+                ? `${origMoney} (FX unavailable)`
+                : (formatMoneyRange(
+                    item.amountMin ?? item.amount,
+                    item.amountMax ?? item.amount,
+                    targetCurr
+                  ) ?? '—');
             return (
               <Item key={item.category} variant="outline" size="sm">
                 <ItemContent>
@@ -789,6 +956,21 @@ function Budget({
                         {sourceLabel}
                       </Badge>
                     )}
+                    {item.conversionStatus === 'stale' && (
+                      <Badge
+                        variant="outline"
+                        className="text-[10px] font-normal"
+                      >
+                        Stale FX
+                      </Badge>
+                    )}
+                    <EntityCitations
+                      evidenceRefs={item.evidenceRefs}
+                      sourceIds={item.sourceIds}
+                      sourceMap={ctx.sourceMap}
+                      citationNumberById={ctx.citationNumberById}
+                      sourceByNumber={ctx.sourceByNumber}
+                    />
                   </div>
                   {item.calculationLabel && !item.isMissing && (
                     <ItemDescription className="text-foreground/85 font-medium">
@@ -800,7 +982,19 @@ function Budget({
                   )}
                   {item.note && <ItemDescription>{item.note}</ItemDescription>}
                 </ItemContent>
-                <span className="text-sm font-medium">{amountText}</span>
+                <div className="text-right">
+                  <span className="text-sm font-medium">
+                    {hasDistinctOriginal && !isFxUnavailable
+                      ? `~${amountText}`
+                      : amountText}
+                  </span>
+                  {hasDistinctOriginal && !isFxUnavailable && (
+                    <p className="text-muted-foreground text-[11px]">
+                      Orig: {origMoney}
+                      {item.fxRateDate ? ` · FX ${item.fxRateDate}` : ''}
+                    </p>
+                  )}
+                </div>
               </Item>
             );
           })}
@@ -814,6 +1008,12 @@ function Budget({
             &amp; pricing.
           </AlertDescription>
         </Alert>
+      )}
+
+      {budget.fxDisclaimer && (
+        <p className="text-muted-foreground text-[11px]">
+          {budget.fxDisclaimer}
+        </p>
       )}
 
       {budget.adjustmentSuggestions &&
@@ -853,13 +1053,16 @@ function RouteGroup({
   icon,
   onSelectRoute,
   selectingOptionId,
+  sourceContext,
 }: {
   title: string;
   routes: NonNullable<ResearchTransportation['routes']>;
   icon: React.ReactNode;
   onSelectRoute?: (routeId: string) => void;
   selectingOptionId?: string | null;
+  sourceContext?: SourceContext;
 }) {
+  const ctx = useResolvedSourceContext(sourceContext);
   if (routes.length === 0) return null;
 
   return (
@@ -905,6 +1108,13 @@ function RouteGroup({
                       </Badge>
                     )}
                     <ConfidenceBadge confidence={route.confidenceStatus} />
+                    <EntityCitations
+                      evidenceRefs={route.evidenceRefs}
+                      sourceIds={route.sourceIds}
+                      sourceMap={ctx.sourceMap}
+                      citationNumberById={ctx.citationNumberById}
+                      sourceByNumber={ctx.sourceByNumber}
+                    />
                   </div>
                   {onSelectRoute && route.id && route.priceAmount !== null && (
                     <Button
@@ -968,11 +1178,16 @@ function Transportation({
   transportation,
   onSelectRoute,
   selectingOptionId,
+  sourceContext,
+  sources,
 }: {
   transportation: ResearchTransportation;
   onSelectRoute?: (routeId: string) => void;
   selectingOptionId?: string | null;
+  sourceContext?: SourceContext;
+  sources?: ResearchSource[];
 }) {
+  const ctx = useResolvedSourceContext(sourceContext, sources);
   const routes = transportation.routes ?? [];
   const transfers = transportation.transfers ?? [];
   const flightRoutes = routes.filter((r) => /flight|air/i.test(r.mode));
@@ -993,6 +1208,7 @@ function Transportation({
         icon={<PlaneTakeoff />}
         onSelectRoute={onSelectRoute}
         selectingOptionId={selectingOptionId}
+        sourceContext={ctx}
       />
       <RouteGroup
         title="Trains & rail"
@@ -1000,6 +1216,7 @@ function Transportation({
         icon={<TrainFront />}
         onSelectRoute={onSelectRoute}
         selectingOptionId={selectingOptionId}
+        sourceContext={ctx}
       />
       <RouteGroup
         title="Buses & intercity routes"
@@ -1007,6 +1224,7 @@ function Transportation({
         icon={<Compass />}
         onSelectRoute={onSelectRoute}
         selectingOptionId={selectingOptionId}
+        sourceContext={ctx}
       />
 
       {transfers.length > 0 && (
@@ -1042,6 +1260,13 @@ function Transportation({
                         {priceStatusLabel(tr.priceStatus)}
                       </Badge>
                     )}
+                    <EntityCitations
+                      evidenceRefs={tr.evidenceRefs}
+                      sourceIds={tr.sourceIds}
+                      sourceMap={ctx.sourceMap}
+                      citationNumberById={ctx.citationNumberById}
+                      sourceByNumber={ctx.sourceByNumber}
+                    />
                   </div>
                   {tr.route && (
                     <p className="text-muted-foreground text-xs">{tr.route}</p>
@@ -1073,27 +1298,32 @@ function Transportation({
 
       {transportation.options.length > 0 && (
         <ItemGroup className="gap-2">
-          {transportation.options.map((option) => (
-            <Item key={option.mode} variant="outline" size="sm">
-              <ItemMedia variant="icon">
-                <Compass />
-              </ItemMedia>
-              <ItemContent>
-                <ItemTitle className="capitalize">{option.mode}</ItemTitle>
-                <ItemDescription className="line-clamp-none">
-                  {option.description}
-                </ItemDescription>
-                {option.costEstimate && (
-                  <p className="text-muted-foreground text-xs">
-                    {option.costEstimate}
-                  </p>
-                )}
-                {option.tips && (
-                  <p className="text-muted-foreground text-xs">{option.tips}</p>
-                )}
-              </ItemContent>
-            </Item>
-          ))}
+          {transportation.options.map((option) => {
+            console.log(option);
+            return (
+              <Item key={option.description} variant="outline" size="sm">
+                <ItemMedia variant="icon">
+                  <Compass />
+                </ItemMedia>
+                <ItemContent>
+                  <ItemTitle className="capitalize">{option.mode}</ItemTitle>
+                  <ItemDescription className="line-clamp-none">
+                    {option.description}
+                  </ItemDescription>
+                  {option.costEstimate && (
+                    <p className="text-muted-foreground text-xs">
+                      {option.costEstimate}
+                    </p>
+                  )}
+                  {option.tips && (
+                    <p className="text-muted-foreground text-xs">
+                      {option.tips}
+                    </p>
+                  )}
+                </ItemContent>
+              </Item>
+            );
+          })}
         </ItemGroup>
       )}
     </div>
@@ -1105,12 +1335,15 @@ function HotelCard({
   destination,
   onSelectHotel,
   selectingOptionId,
+  sourceContext,
 }: {
   hotel: ResearchHotelOption;
   destination?: string;
   onSelectHotel?: (hotelId: string) => void;
   selectingOptionId?: string | null;
+  sourceContext?: SourceContext;
 }) {
+  const ctx = useResolvedSourceContext(sourceContext);
   const nightlyRange = formatMoneyRange(
     hotel.priceRangeMin ?? hotel.pricePerNight,
     hotel.priceRangeMax ?? hotel.pricePerNight,
@@ -1141,11 +1374,16 @@ function HotelCard({
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
             <ItemTitle>{hotel.name}</ItemTitle>
+            {hotel.isSelected && (
+              <Badge variant="default" className="text-[10px]">
+                Selected stay
+              </Badge>
+            )}
             <Badge variant="outline" className="text-[10px] capitalize">
               {hotel.accommodationType}
             </Badge>
             {hotel.recommendationLabel && (
-              <Badge variant="default" className="text-[10px]">
+              <Badge variant="secondary" className="text-[10px]">
                 {hotel.recommendationLabel}
               </Badge>
             )}
@@ -1163,6 +1401,13 @@ function HotelCard({
               </Badge>
             )}
             <ConfidenceBadge confidence={hotel.confidenceStatus} />
+            <EntityCitations
+              evidenceRefs={hotel.evidenceRefs}
+              sourceIds={hotel.sourceIds}
+              sourceMap={ctx.sourceMap}
+              citationNumberById={ctx.citationNumberById}
+              sourceByNumber={ctx.sourceByNumber}
+            />
           </div>
           {onSelectHotel && hotel.id && hotel.pricePerNight !== null && (
             <Button
@@ -1283,12 +1528,17 @@ function Accommodation({
   destination,
   onSelectHotel,
   selectingOptionId,
+  sourceContext,
+  sources,
 }: {
   accommodation: ResearchAccommodation;
   destination?: string;
   onSelectHotel?: (hotelId: string) => void;
   selectingOptionId?: string | null;
+  sourceContext?: SourceContext;
+  sources?: ResearchSource[];
 }) {
+  const ctx = useResolvedSourceContext(sourceContext, sources);
   const hotels = accommodation.hotels ?? [];
   const tierSummaries: AccommodationTierSummary[] =
     accommodation.tiers && accommodation.tiers.length > 0
@@ -1433,6 +1683,7 @@ function Accommodation({
                         destination={destination}
                         onSelectHotel={onSelectHotel}
                         selectingOptionId={selectingOptionId}
+                        sourceContext={ctx}
                       />
                     ))}
                   </ItemGroup>
@@ -1512,10 +1763,23 @@ const PRACTICAL_FIELDS: Array<[keyof ResearchPracticalInfo, string]> = [
   ['packing', 'What to pack'],
 ];
 
-function PracticalInfo({ info }: { info: ResearchPracticalInfo }) {
+function PracticalInfo({
+  info,
+  evidenceRefs,
+  sourceContext,
+  sources,
+}: {
+  info: ResearchPracticalInfo;
+  evidenceRefs?: EvidenceRef[];
+  sourceContext?: SourceContext;
+  sources?: ResearchSource[];
+}) {
+  const ctx = useResolvedSourceContext(sourceContext, sources);
   const entries = PRACTICAL_FIELDS.flatMap(([key, label]) => {
     const value = info[key];
-    return typeof value === 'string' && value.trim() ? [{ label, value }] : [];
+    return typeof value === 'string' && value.trim()
+      ? [{ key: String(key), label, value }]
+      : [];
   });
 
   if (entries.length === 0) {
@@ -1524,16 +1788,32 @@ function PracticalInfo({ info }: { info: ResearchPracticalInfo }) {
 
   return (
     <ItemGroup className="gap-2">
-      {entries.map((entry) => (
-        <Item key={entry.label} variant="outline" size="sm">
-          <ItemContent>
-            <ItemTitle>{entry.label}</ItemTitle>
-            <ItemDescription className="line-clamp-none">
-              {entry.value}
-            </ItemDescription>
-          </ItemContent>
-        </Item>
-      ))}
+      {entries.map((entry) => {
+        const fieldRefs = (evidenceRefs ?? []).filter(
+          (r) =>
+            r.claimKey === entry.key ||
+            r.claimKey === `practical_info.${entry.key}` ||
+            r.claimKey === 'practical_info'
+        );
+        return (
+          <Item key={entry.label} variant="outline" size="sm">
+            <ItemContent>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <ItemTitle>{entry.label}</ItemTitle>
+                <EntityCitations
+                  evidenceRefs={fieldRefs}
+                  sourceMap={ctx.sourceMap}
+                  citationNumberById={ctx.citationNumberById}
+                  sourceByNumber={ctx.sourceByNumber}
+                />
+              </div>
+              <ItemDescription className="line-clamp-none">
+                {entry.value}
+              </ItemDescription>
+            </ItemContent>
+          </Item>
+        );
+      })}
     </ItemGroup>
   );
 }
@@ -1664,15 +1944,29 @@ export function ResearchResults({
   const attractionsRetrying =
     retryingCategory === 'attractions' ||
     activeJobCategories.includes('attractions');
+  const sourceContext = useMemo(
+    () => buildSourceContext(result.sources),
+    [result.sources]
+  );
 
   return (
     <Card className="w-full max-w-3xl">
       <CardHeader className="gap-3">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0 flex-1">
-            <CardTitle className="flex items-center gap-2">
+            <CardTitle className="flex flex-wrap items-center gap-2">
               <Sparkles className="text-accent" />
-              Research for {result.destination}
+              <span>Research for {result.destination}</span>
+              {result.destinationHierarchy?.locationType && (
+                <Badge variant="outline" className="text-[11px] capitalize">
+                  {result.destinationHierarchy.locationType}
+                </Badge>
+              )}
+              {result.destinationScopeMode === 'country_wide' && (
+                <Badge variant="secondary" className="text-[11px]">
+                  Country-wide scope
+                </Badge>
+              )}
             </CardTitle>
             <CardDescription className="mt-1.5 leading-6">
               {result.overview}
@@ -1721,6 +2015,46 @@ export function ResearchResults({
           </div>
         )}
 
+        {(result.confirmedDestinations?.length ?? 0) > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <span className="text-muted-foreground font-medium">
+              Confirmed cities:
+            </span>
+            {result.confirmedDestinations!.map((city) => (
+              <Badge key={city} variant="default" className="text-[11px]">
+                {city}
+              </Badge>
+            ))}
+          </div>
+        )}
+
+        {result.requiresDestinationSpecificity &&
+          (result.suggestedDestinations?.length ?? 0) > 0 && (
+            <Alert className="w-full">
+              <MapPin className="size-4" />
+              <AlertTitle>
+                Suggested destinations (not auto-selected)
+              </AlertTitle>
+              <AlertDescription className="flex flex-col gap-2">
+                <span>
+                  {result.specificityMessage ||
+                    'These destinations appeared in country-level research. Confirm specific cities when generating your itinerary.'}
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {result.suggestedDestinations!.map((loc) => (
+                    <Badge
+                      key={loc.normalizedName}
+                      variant="outline"
+                      className="text-[11px]"
+                    >
+                      {loc.name}
+                    </Badge>
+                  ))}
+                </div>
+              </AlertDescription>
+            </Alert>
+          )}
+
         {result.insights.length > 0 && (
           <section className="flex flex-col gap-2">
             <SectionTitle>Destination insights</SectionTitle>
@@ -1751,22 +2085,27 @@ export function ResearchResults({
           }
           retryingAttractions={attractionsRetrying || isRefreshing}
           onExploreAttractions={onExploreAttractions}
+          sourceContext={sourceContext}
         />
         <LocalExperiences
           experiences={result.localExperiences}
           destination={result.destination}
+          sourceContext={sourceContext}
         />
         <DayTrips
           dayTrips={result.dayTrips ?? []}
           destination={result.destination}
+          sourceContext={sourceContext}
         />
         <Restaurants
           restaurants={result.restaurants ?? []}
           destination={result.destination}
+          sourceContext={sourceContext}
         />
         <Budget
           budget={result.budget}
           selectionNote={result.bookingSelectionNote}
+          sourceContext={sourceContext}
         />
 
         <Accordion defaultValue={['accommodation', 'transportation']}>
@@ -1787,6 +2126,7 @@ export function ResearchResults({
                     : undefined
                 }
                 selectingOptionId={selectingOptionId}
+                sourceContext={sourceContext}
               />
             </AccordionContent>
           </AccordionItem>
@@ -1806,6 +2146,7 @@ export function ResearchResults({
                     : undefined
                 }
                 selectingOptionId={selectingOptionId}
+                sourceContext={sourceContext}
               />
             </AccordionContent>
           </AccordionItem>
@@ -1817,7 +2158,11 @@ export function ResearchResults({
               </span>
             </AccordionTrigger>
             <AccordionContent>
-              <PracticalInfo info={result.practicalInfo} />
+              <PracticalInfo
+                info={result.practicalInfo}
+                evidenceRefs={result.evidenceRefs}
+                sourceContext={sourceContext}
+              />
             </AccordionContent>
           </AccordionItem>
         </Accordion>

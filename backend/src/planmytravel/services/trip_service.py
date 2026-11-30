@@ -27,11 +27,13 @@ from planmytravel.core.exceptions import (
 )
 from planmytravel.models.message import Message, MessageRole
 from planmytravel.models.trip import Trip, TripLifecycleStatus, TripStatus
+from planmytravel.planning.evidence import validate_evidence_refs
 from planmytravel.repositories.conversations import ConversationRepository
 from planmytravel.repositories.itinerary import ItineraryProposalRepository, ItineraryRepository
 from planmytravel.repositories.messages import MessageRepository
 from planmytravel.repositories.research import ResearchResultRepository
 from planmytravel.repositories.trips import TripRepository
+from planmytravel.schemas.evidence import EvidenceRef, EvidenceSource
 from planmytravel.schemas.itinerary import ItineraryEditProposalResponse
 from planmytravel.schemas.requirements import RequirementsPatch, TripRequirements
 from planmytravel.schemas.trip import (
@@ -91,6 +93,7 @@ class TripService:
         self.ai_notice: AINotice | None = None
         self._active_proposal: ItineraryEditProposalResponse | None = None
         self._suggested_replies: list[str] = []
+        self._last_evidence_metadata: dict[str, Any] | None = None
 
     async def create_trip(
         self,
@@ -293,6 +296,7 @@ class TripService:
         self.ai_notice = None
         self._active_proposal = None
         self._suggested_replies = []
+        self._last_evidence_metadata = None
         conversation = await self.conversations.get_by_trip_id(trip.id)
         if conversation is None:
             raise NotFoundError("Trip conversation not found")
@@ -333,6 +337,7 @@ class TripService:
             conversation_id=conversation.id,
             role=MessageRole.ASSISTANT,
             content=assistant_text,
+            evidence_metadata=self._last_evidence_metadata,
         )
         await self.session.commit()
         await self.session.refresh(trip)
@@ -353,6 +358,7 @@ class TripService:
         self.ai_notice = None
         self._active_proposal = None
         self._suggested_replies = []
+        self._last_evidence_metadata = None
         conversation = await self.conversations.get_by_trip_id(trip.id)
         if conversation is None:
             raise NotFoundError("Trip conversation not found")
@@ -378,11 +384,24 @@ class TripService:
                         "event": "message.delta",
                         "data": {"delta": assistant_content},
                     }
+                replay_msg = (
+                    self._message_response(last_assistant) if last_assistant else None
+                )
                 yield {
                     "event": "message.completed",
                     "data": {
                         "id": str(assistant_id),
                         "content": assistant_content,
+                        "sources": (
+                            [s.model_dump(mode="json") for s in replay_msg.sources]
+                            if replay_msg
+                            else []
+                        ),
+                        "evidence_refs": (
+                            [r.model_dump(mode="json") for r in replay_msg.evidence_refs]
+                            if replay_msg
+                            else []
+                        ),
                         "trip_state": state.model_dump(mode="json"),
                     },
                 }
@@ -432,17 +451,23 @@ class TripService:
                 conversation_id=conversation.id,
                 role=MessageRole.ASSISTANT,
                 content=assistant_text,
+                evidence_metadata=self._last_evidence_metadata,
             )
             await self.session.commit()
             committed = True
             await self.session.refresh(trip)
             messages = await self.messages.list_by_conversation(conversation.id)
             state_response = self._state_response(trip, messages, next_question=next_question)
+            completed_msg = self._message_response(assistant_msg)
             yield {
                 "event": "message.completed",
                 "data": {
                     "id": str(assistant_msg.id),
                     "content": assistant_text,
+                    "sources": [s.model_dump(mode="json") for s in completed_msg.sources],
+                    "evidence_refs": [
+                        r.model_dump(mode="json") for r in completed_msg.evidence_refs
+                    ],
                     "trip_state": state_response.model_dump(mode="json"),
                 },
             }
@@ -612,6 +637,13 @@ class TripService:
         self.ai_notice = notice
         self._active_proposal = result.active_proposal
         self._suggested_replies = result.suggested_replies
+        if result.sources or result.evidence_refs:
+            self._last_evidence_metadata = {
+                "sources": [s.model_dump(mode="json") for s in result.sources],
+                "evidence_refs": [r.model_dump(mode="json") for r in result.evidence_refs],
+            }
+        else:
+            self._last_evidence_metadata = None
         return result.assistant_text, result.next_question
 
     def _state_response(
@@ -691,10 +723,24 @@ class TripService:
         )
 
     def _message_response(self, message: Message) -> MessageResponse:
+        meta = getattr(message, "evidence_metadata", None)
+        sources: list[EvidenceSource] = []
+        refs: list[EvidenceRef] = []
+        if isinstance(meta, dict):
+            for raw_src in meta.get("sources") or []:
+                if isinstance(raw_src, dict):
+                    try:
+                        sources.append(EvidenceSource.model_validate(raw_src))
+                    except Exception:
+                        continue
+            smap = {s.id: s for s in sources}
+            refs = validate_evidence_refs(meta.get("evidence_refs") or [], source_map=smap)
         return MessageResponse(
             id=message.id,
             role=message.role.value,
             content=message.content,
+            sources=sources,
+            evidence_refs=refs,
             created_at=message.created_at,
         )
 

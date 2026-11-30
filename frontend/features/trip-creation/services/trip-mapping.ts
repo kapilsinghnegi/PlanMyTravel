@@ -1,3 +1,4 @@
+import { mapEvidenceRef, mapEvidenceSource } from './research-mapping';
 import type {
   ApiBudget,
   ApiMessage,
@@ -228,6 +229,8 @@ export function apiMessagesToChatMessages(messages: ApiMessage[]): ChatMessage[]
       role: message.role,
       content: message.content,
       createdAt: new Date(message.created_at),
+      sources: message.sources?.map(mapEvidenceSource),
+      evidenceRefs: message.evidence_refs?.map(mapEvidenceRef),
     });
   }
   return result;

@@ -16,10 +16,14 @@ from planmytravel.ai.research.brief import ResearchBrief
 from planmytravel.ai.research.sources import normalize_url
 from planmytravel.ai.research.visual import image_metadata_from_enriched
 from planmytravel.core.config import Settings
-from planmytravel.planning.booking import BookingLinkBuilder, sanitize_external_url
+from planmytravel.planning.booking import (
+    BookingLinkBuilder,
+    classify_external_link_url,
+    sanitize_external_url,
+)
 from planmytravel.planning.budget import resolve_stay_parameters
 from planmytravel.planning.images import ImageEnricher
-from planmytravel.planning.zones import normalize_place_identity
+from planmytravel.planning.zones import _default_destination_zone, normalize_place_identity
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import (
     AccommodationArea,
@@ -295,7 +299,13 @@ def rank_and_enrich_hotels(
         seen.add(norm)
 
         matched_sources = [source_map[sid] for sid in hotel.source_ids if sid in source_map]
-        listing_url = sanitize_external_url(hotel.listing_url)
+        raw_listing = sanitize_external_url(hotel.listing_url)
+        listing_url = (
+            raw_listing
+            if raw_listing
+            and classify_external_link_url(raw_listing) in ("direct_booking", "official_provider")
+            else None
+        )
         rating_source = hotel.rating_source
         if not listing_url:
             for src in matched_sources:
@@ -304,9 +314,28 @@ def rank_and_enrich_hotels(
                     SourceCategory.ACCOMMODATION,
                     SourceCategory.OFFICIAL,
                 ):
-                    listing_url = sanitize_external_url(src.url)
-                    rating_source = rating_source or src.domain
-                    break
+                    cand_url = sanitize_external_url(src.url)
+                    if cand_url and classify_external_link_url(cand_url) in (
+                        "direct_booking",
+                        "official_provider",
+                    ):
+                        listing_url = cand_url
+                        rating_source = rating_source or src.domain
+                        break
+        info_links = [
+            ExternalLinkSchema(
+                label=link.label,
+                url=link.url,
+                provider=link.provider,
+                link_type=link.link_type,
+                is_external=link.is_external,
+                is_search_link=link.is_search_link,
+                availability_note=link.availability_note,
+            )
+            for link in BookingLinkBuilder.informational_links_for_urls(
+                [*(s.url for s in matched_sources), *([raw_listing] if raw_listing else [])]
+            )
+        ]
         if not rating_source and hotel.rating is not None and matched_sources:
             rating_source = matched_sources[0].domain
 
@@ -363,6 +392,7 @@ def rank_and_enrich_hotels(
                 "rating_source": rating_source,
                 "listing_url": listing_url,
                 "booking_links": links,
+                "informational_links": info_links,
                 "image": img_meta,
                 "last_checked_at": hotel.last_checked_at or now,
                 "source_urls": [
@@ -477,7 +507,7 @@ def rank_and_enrich_hotels(
 
     # Fallback area search card when neither named hotels nor areas were discovered
     if not enriched and not out_areas:
-        area_name = criteria.preferred_area or f"Central {criteria.destination}"
+        area_name = criteria.preferred_area or _default_destination_zone(criteria.destination)
         area_links = _to_external_links(
             BookingLinkBuilder.hotel_search_links(
                 destination=criteria.destination,

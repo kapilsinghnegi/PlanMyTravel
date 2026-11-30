@@ -3,9 +3,13 @@ import {
   getAuthenticatedBearerToken,
 } from '@/lib/auth/client';
 import type {
+  ApiBookingReadiness,
+  ApiBookingSyncResponse,
   ApiClaimGuestTripsResponse,
+  ApiCreateBookingRequest,
   ApiCreateShareLinkResponse,
   ApiCreateTripResponse,
+  ApiDeleteBookingResponse,
   ApiDeleteProviderKeyResponse,
   ApiDeleteTripResponse,
   ApiGuestTripsPreviewResponse,
@@ -20,10 +24,13 @@ import type {
   ApiShareLink,
   ApiShareLinkListResponse,
   ApiSharedTripResponse,
+  ApiTripBooking,
+  ApiTripBookingsListResponse,
   ApiTripLifecycleStatus,
   ApiTripListResponse,
   ApiTripState,
   ApiTripSummary,
+  ApiUpdateBookingRequest,
   ApiUserProfile,
   ApiValidateProviderKeyRequest,
   RequirementsPatchPayload,
@@ -74,12 +81,19 @@ export interface GuestSessionStatus {
 export class TripApiError extends Error {
   readonly status: number;
   readonly code: string | null;
+  readonly details: Record<string, unknown> | null;
 
-  constructor(message: string, status: number, code: string | null = null) {
+  constructor(
+    message: string,
+    status: number,
+    code: string | null = null,
+    details: Record<string, unknown> | null = null
+  ) {
     super(message);
     this.name = 'TripApiError';
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -187,10 +201,19 @@ async function parseError(response: Response): Promise<TripApiError> {
     typeof payload === 'object' && payload !== null && 'code' in payload
       ? String((payload as { code?: unknown }).code)
       : null;
+  const details =
+    typeof payload === 'object' &&
+    payload !== null &&
+    'details' in payload &&
+    typeof (payload as { details?: unknown }).details === 'object' &&
+    (payload as { details?: unknown }).details !== null
+      ? ((payload as { details?: unknown }).details as Record<string, unknown>)
+      : null;
   return new TripApiError(
     errorMessageFromPayload(payload),
     response.status,
-    code
+    code,
+    details
   );
 }
 
@@ -1256,13 +1279,33 @@ export async function reviseItineraryProposal(
 
 export async function startItineraryGeneration(
   tripId: string,
-  guestSessionId?: string | null
+  guestSessionId?: string | null,
+  options?: {
+    confirmedDestinations?: string[];
+    destinationScopeMode?: 'auto' | 'multi_region' | 'country_wide';
+    allowBroadItinerary?: boolean;
+  }
 ): Promise<ItineraryJob> {
+  const hasOptions = Boolean(
+    options &&
+      (options.confirmedDestinations !== undefined ||
+        options.destinationScopeMode !== undefined ||
+        options.allowBroadItinerary)
+  );
   const response = await request<ApiItineraryJobResponse>(
     `/trips/${tripId}/itinerary-jobs`,
     {
       method: 'POST',
       guestSessionId,
+      ...(hasOptions
+        ? {
+            body: {
+              confirmed_destinations: options?.confirmedDestinations,
+              destination_scope_mode: options?.destinationScopeMode,
+              allow_broad_itinerary: options?.allowBroadItinerary ?? false,
+            },
+          }
+        : {}),
     }
   );
   return mapItineraryJobResponse(response);
@@ -1494,6 +1537,79 @@ export async function deleteProviderKey(
   );
 }
 
+export async function listTripBookings(
+  tripId: string,
+  guestSessionId: string | null,
+  signal?: AbortSignal
+): Promise<ApiTripBookingsListResponse> {
+  return request<ApiTripBookingsListResponse>(`/trips/${tripId}/bookings`, {
+    method: 'GET',
+    guestSessionId,
+    signal,
+  });
+}
+
+export async function syncTripBookings(
+  tripId: string,
+  guestSessionId: string | null
+): Promise<ApiBookingSyncResponse> {
+  return request<ApiBookingSyncResponse>(`/trips/${tripId}/bookings/sync`, {
+    method: 'POST',
+    guestSessionId,
+  });
+}
+
+export async function createTripBooking(
+  tripId: string,
+  guestSessionId: string | null,
+  payload: ApiCreateBookingRequest
+): Promise<ApiTripBooking> {
+  return request<ApiTripBooking>(`/trips/${tripId}/bookings`, {
+    method: 'POST',
+    guestSessionId,
+    body: payload,
+  });
+}
+
+export async function updateTripBooking(
+  tripId: string,
+  guestSessionId: string | null,
+  bookingId: string,
+  payload: ApiUpdateBookingRequest
+): Promise<ApiTripBooking> {
+  return request<ApiTripBooking>(`/trips/${tripId}/bookings/${bookingId}`, {
+    method: 'PATCH',
+    guestSessionId,
+    body: payload,
+  });
+}
+
+export async function deleteTripBooking(
+  tripId: string,
+  guestSessionId: string | null,
+  bookingId: string
+): Promise<ApiDeleteBookingResponse> {
+  return request<ApiDeleteBookingResponse>(
+    `/trips/${tripId}/bookings/${bookingId}`,
+    {
+      method: 'DELETE',
+      guestSessionId,
+    }
+  );
+}
+
+export async function getTripBookingReadiness(
+  tripId: string,
+  guestSessionId: string | null,
+  signal?: AbortSignal
+): Promise<ApiBookingReadiness> {
+  return request<ApiBookingReadiness>(`/trips/${tripId}/booking-readiness`, {
+    method: 'GET',
+    guestSessionId,
+    signal,
+  });
+}
+
 const SAFE_ERROR_MESSAGES: Record<string, string> = {
   ai_provider_not_configured:
     'The AI assistant is not configured yet. Add an AI provider API key in AI Provider Settings to enable it.',
@@ -1515,6 +1631,8 @@ const SAFE_ERROR_MESSAGES: Record<string, string> = {
     'The service is not fully configured yet. Please try again later.',
   credential_encryption_error:
     'Personal API key storage is not configured on this server yet.',
+  invalid_booking_url:
+    'Booking URL must be a valid public http:// or https:// website address.',
   database_error:
     'The service is temporarily unavailable. Please try again shortly.',
   invalid_provider_key:

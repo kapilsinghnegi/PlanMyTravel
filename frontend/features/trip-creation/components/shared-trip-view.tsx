@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import {
   AlertTriangle,
@@ -15,6 +15,7 @@ import {
   MapPin,
   ShieldAlert,
   Sparkles,
+  TicketCheck,
   Users,
   Wallet,
 } from 'lucide-react';
@@ -41,8 +42,15 @@ import {
   formatPricingBasisLabel,
   formatResearchDate,
   formatResearchMoney,
+  mapEvidenceRefs,
   priceStatusLabel,
 } from '@/features/trip-creation/services/research-mapping';
+import {
+  buildSourceContext,
+  EntityCitations,
+  sanitizeCitationUrl,
+  type SourceContext,
+} from './inline-citation';
 import {
   getSharedTrip,
   TripApiError,
@@ -50,10 +58,91 @@ import {
 import { formatBudget } from '@/features/trip-creation/services/trip-mapping';
 import type {
   ApiSharedBudgetBreakdownItem,
+  ApiSharedSource,
   ApiSharedTripResponse,
   ApiTravelDates,
 } from '@/features/trip-creation/types/api';
+import type { ResearchSource } from '@/features/trip-creation/types';
 import type { ActivityType } from '@/features/trip-creation/types/itinerary';
+
+function mapSharedSources(sources: ApiSharedSource[]): ResearchSource[] {
+  return sources.map((src, idx) => ({
+    id: src.id ?? `shared-${src.citation_number ?? idx + 1}`,
+    title: src.title,
+    url: src.url,
+    publisher: src.publisher ?? null,
+    domain: src.domain,
+    sourceType: src.source_type ?? 'unknown',
+    category: 'other',
+    trustLevel: src.trust_level ?? 'unverified',
+    confidence: 0.8,
+    verification:
+      (src.verification as ResearchSource['verification']) || 'unverified',
+    retrievedAt: src.retrieved_at ?? '',
+    publishedAt: src.published_at ?? null,
+    section: 'general',
+    citationNumber: src.citation_number ?? idx + 1,
+  }));
+}
+
+const SHARED_BOOKING_CATEGORY_LABELS: Record<string, string> = {
+  accommodation: 'Accommodation',
+  flights: 'Flights',
+  airport_transfers: 'Airport transfers',
+  rail_journeys: 'Rail journeys',
+  intercity_transport: 'Intercity transport',
+  local_transport: 'Local transport',
+  other_transport: 'Other transport',
+  attractions: 'Attractions & tickets',
+  experiences: 'Experiences & tours',
+};
+
+function sharedBookingCategoryLabel(category: string): string {
+  return SHARED_BOOKING_CATEGORY_LABELS[category] ?? category;
+}
+
+function sharedBookingStatusLabel(status: string): string {
+  switch (status) {
+    case 'booked':
+      return 'Booked';
+    case 'pending':
+      return 'Pending';
+    case 'skipped':
+      return 'Skipped';
+    case 'not_required':
+      return 'Not required';
+    default:
+      return status;
+  }
+}
+
+function sharedBookingStatusVariant(
+  status: string
+): 'default' | 'secondary' | 'outline' {
+  switch (status) {
+    case 'booked':
+      return 'default';
+    case 'pending':
+      return 'secondary';
+    default:
+      return 'outline';
+  }
+}
+
+function sharedBookingPriceLabel(status: string): string {
+  switch (status) {
+    case 'verified':
+      return 'Verified price';
+    case 'estimated':
+      return 'Estimated price';
+    case 'stale':
+      return 'Price needs re-check';
+    case 'unavailable':
+      return 'Check live price';
+    default:
+      return status;
+  }
+}
 
 function formatSharedDates(
   dates: ApiTravelDates | null,
@@ -101,10 +190,16 @@ function formatMoneyRange(
 function BreakdownList({
   items,
   defaultCurrency,
+  sourceContext,
 }: {
   items: ApiSharedBudgetBreakdownItem[];
   defaultCurrency: string;
+  sourceContext?: SourceContext;
 }) {
+  const ctx = useMemo(
+    () => sourceContext ?? buildSourceContext([]),
+    [sourceContext]
+  );
   if (items.length === 0) return null;
   return (
     <ItemGroup className="gap-2">
@@ -113,13 +208,25 @@ function BreakdownList({
           item.pricing_basis ?? item.scope
         );
         const source = formatPriceSourceLabel(item.price_source);
+        const targetCurr = item.currency ?? defaultCurrency;
+        const origStr =
+          item.original_amount != null && item.original_currency
+            ? formatResearchMoney(item.original_amount, item.original_currency)
+            : null;
+        const hasDistinctOrig =
+          Boolean(origStr) &&
+          Boolean(item.original_currency) &&
+          item.original_currency !== targetCurr;
+        const isFxUnavailable = item.conversion_status === 'unavailable';
         const amountText = item.is_missing
           ? 'Unverified'
-          : (formatMoneyRange(
-              item.amount_min ?? item.amount,
-              item.amount_max ?? item.amount,
-              item.currency ?? defaultCurrency
-            ) ?? '—');
+          : isFxUnavailable && origStr
+            ? `${origStr} (FX unavailable)`
+            : (formatMoneyRange(
+                item.amount_min ?? item.amount,
+                item.amount_max ?? item.amount,
+                targetCurr
+              ) ?? '—');
         return (
           <Item key={item.category} variant="outline" size="sm">
             <ItemContent>
@@ -138,6 +245,18 @@ function BreakdownList({
                     {source}
                   </Badge>
                 )}
+                {item.conversion_status === 'stale' && (
+                  <Badge variant="outline" className="text-[10px] font-normal">
+                    Stale FX
+                  </Badge>
+                )}
+                <EntityCitations
+                  evidenceRefs={mapEvidenceRefs(item.evidence_refs)}
+                  citationNumbers={item.citation_numbers}
+                  sourceMap={ctx.sourceMap}
+                  citationNumberById={ctx.citationNumberById}
+                  sourceByNumber={ctx.sourceByNumber}
+                />
               </div>
               {item.calculation_label && !item.is_missing && (
                 <ItemDescription>{item.calculation_label}</ItemDescription>
@@ -147,7 +266,19 @@ function BreakdownList({
               )}
               {item.note && <ItemDescription>{item.note}</ItemDescription>}
             </ItemContent>
-            <span className="text-sm font-medium">{amountText}</span>
+            <div className="text-right">
+              <span className="text-sm font-medium">
+                {hasDistinctOrig && !isFxUnavailable
+                  ? `~${amountText}`
+                  : amountText}
+              </span>
+              {hasDistinctOrig && !isFxUnavailable && (
+                <p className="text-muted-foreground text-[11px]">
+                  Orig: {origStr}
+                  {item.fx_rate_date ? ` · ${item.fx_rate_date}` : ''}
+                </p>
+              )}
+            </div>
           </Item>
         );
       })}
@@ -165,6 +296,10 @@ export function SharedTripView({
   const [data, setData] = useState<ApiSharedTripResponse | null>(initialData);
   const [loading, setLoading] = useState(initialData === null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const sharedSourceContext = useMemo(
+    () => buildSourceContext(mapSharedSources(data?.sources ?? [])),
+    [data?.sources]
+  );
 
   useEffect(() => {
     if (initialData !== null) {
@@ -268,8 +403,18 @@ export function SharedTripView({
               <CardHeader className="space-y-2">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
-                    <CardTitle className="text-2xl">
-                      {data.itinerary?.title || data.overview.display_name}
+                    <CardTitle className="flex flex-wrap items-center gap-2 text-2xl">
+                      <span>
+                        {data.itinerary?.title || data.overview.display_name}
+                      </span>
+                      {data.overview.destination_hierarchy?.location_type && (
+                        <Badge
+                          variant="outline"
+                          className="text-xs capitalize"
+                        >
+                          {data.overview.destination_hierarchy.location_type}
+                        </Badge>
+                      )}
                     </CardTitle>
                     <p className="text-muted-foreground mt-1 text-sm">
                       {data.overview.destination || data.overview.display_name}
@@ -277,6 +422,22 @@ export function SharedTripView({
                         ? ` · Departing from ${data.overview.departure_location}`
                         : ''}
                     </p>
+                    {(data.overview.confirmed_destinations?.length ?? 0) > 0 && (
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                        <span className="text-muted-foreground text-xs">
+                          Confirmed stops:
+                        </span>
+                        {data.overview.confirmed_destinations!.map((city) => (
+                          <Badge
+                            key={city}
+                            variant="secondary"
+                            className="text-[11px]"
+                          >
+                            {city}
+                          </Badge>
+                        ))}
+                      </div>
+                    )}
                   </div>
                   {data.itinerary && (
                     <Badge
@@ -415,13 +576,80 @@ export function SharedTripView({
                             Within budget
                           </Badge>
                         )}
+                        {data.itinerary.budget_analysis.is_within_budget !==
+                          true &&
+                          data.itinerary.budget_analysis.budget_fit_status ===
+                            'estimated_within_budget' && (
+                            <Badge variant="outline">
+                              Estimated within budget (partial/indicative)
+                            </Badge>
+                          )}
                         {data.itinerary.budget_analysis.is_within_budget ===
                           false && (
                           <Badge variant="destructive">
                             Exceeds target budget
                           </Badge>
                         )}
+                        {data.itinerary.budget_analysis.budget_fit_status ===
+                          'conversion_unavailable' && (
+                          <Badge variant="outline">
+                            Currency conversion unavailable
+                          </Badge>
+                        )}
+                        {data.itinerary.budget_analysis.budget_fit_status ===
+                          'stale_fx' && (
+                          <Badge variant="outline">Stale FX rate</Badge>
+                        )}
                       </div>
+                      {((data.itinerary.budget_analysis.verified_subtotal ??
+                        0) > 0 ||
+                        (data.itinerary.budget_analysis.estimated_subtotal ??
+                          0) > 0) && (
+                        <p className="text-muted-foreground text-xs">
+                          {(data.itinerary.budget_analysis.verified_subtotal ??
+                            0) > 0 &&
+                            `Verified: ${formatResearchMoney(
+                              data.itinerary.budget_analysis
+                                .verified_subtotal ?? null,
+                              data.itinerary.budget_analysis.currency
+                            )}`}
+                          {(data.itinerary.budget_analysis.verified_subtotal ??
+                            0) > 0 &&
+                            (data.itinerary.budget_analysis.estimated_subtotal ??
+                              0) > 0 &&
+                            ' · '}
+                          {(data.itinerary.budget_analysis.estimated_subtotal ??
+                            0) > 0 &&
+                            `Estimated: ${formatResearchMoney(
+                              data.itinerary.budget_analysis
+                                .estimated_subtotal ?? null,
+                              data.itinerary.budget_analysis.currency
+                            )}`}
+                        </p>
+                      )}
+                      {(data.itinerary.budget_analysis.unconverted_categories
+                        ?.length ?? 0) > 0 && (
+                        <Alert>
+                          <AlertTriangle className="size-4" />
+                          <AlertTitle>Unconverted currency categories</AlertTitle>
+                          <AlertDescription className="text-xs">
+                            FX rates unavailable for:{' '}
+                            {data.itinerary.budget_analysis.unconverted_categories?.join(
+                              ', '
+                            )}
+                            .
+                          </AlertDescription>
+                        </Alert>
+                      )}
+                      {data.itinerary.budget_analysis.has_stale_fx && (
+                        <Alert>
+                          <AlertTriangle className="size-4" />
+                          <AlertTitle>Stale exchange rate</AlertTitle>
+                          <AlertDescription className="text-xs">
+                            Some reference exchange rates are older than 5 days.
+                          </AlertDescription>
+                        </Alert>
+                      )}
                       {data.itinerary.budget_analysis.missing_categories
                         .length > 0 && (
                         <Alert>
@@ -446,7 +674,13 @@ export function SharedTripView({
                         defaultCurrency={
                           data.itinerary.budget_analysis.currency
                         }
+                        sourceContext={sharedSourceContext}
                       />
+                      {data.itinerary.budget_analysis.fx_disclaimer && (
+                        <p className="text-muted-foreground text-[11px]">
+                          {data.itinerary.budget_analysis.fx_disclaimer}
+                        </p>
+                      )}
                     </>
                   ) : data.budget ? (
                     <>
@@ -468,6 +702,44 @@ export function SharedTripView({
                           </span>
                         )}
                       </div>
+                      {((data.budget.verified_subtotal ?? 0) > 0 ||
+                        (data.budget.estimated_subtotal ?? 0) > 0) && (
+                        <p className="text-muted-foreground text-xs">
+                          {(data.budget.verified_subtotal ?? 0) > 0 &&
+                            `Verified: ${formatResearchMoney(
+                              data.budget.verified_subtotal ?? null,
+                              data.budget.currency ?? 'USD'
+                            )}`}
+                          {(data.budget.verified_subtotal ?? 0) > 0 &&
+                            (data.budget.estimated_subtotal ?? 0) > 0 &&
+                            ' · '}
+                          {(data.budget.estimated_subtotal ?? 0) > 0 &&
+                            `Estimated: ${formatResearchMoney(
+                              data.budget.estimated_subtotal ?? null,
+                              data.budget.currency ?? 'USD'
+                            )}`}
+                        </p>
+                      )}
+                      {(data.budget.unconverted_categories?.length ?? 0) >
+                        0 && (
+                        <Alert>
+                          <AlertTriangle className="size-4" />
+                          <AlertTitle>Unconverted currency categories</AlertTitle>
+                          <AlertDescription className="text-xs">
+                            FX rates unavailable for:{' '}
+                            {data.budget.unconverted_categories?.join(', ')}.
+                          </AlertDescription>
+                        </Alert>
+                      )}
+                      {data.budget.has_stale_fx && (
+                        <Alert>
+                          <AlertTriangle className="size-4" />
+                          <AlertTitle>Stale exchange rate</AlertTitle>
+                          <AlertDescription className="text-xs">
+                            Some reference exchange rates are older than 5 days.
+                          </AlertDescription>
+                        </Alert>
+                      )}
                       {data.budget.missing_categories.length > 0 && (
                         <Alert>
                           <AlertTriangle className="size-4" />
@@ -486,7 +758,13 @@ export function SharedTripView({
                       <BreakdownList
                         items={data.budget.breakdown}
                         defaultCurrency={data.budget.currency ?? 'USD'}
+                        sourceContext={sharedSourceContext}
                       />
+                      {data.budget.fx_disclaimer && (
+                        <p className="text-muted-foreground text-[11px]">
+                          {data.budget.fx_disclaimer}
+                        </p>
+                      )}
                     </>
                   ) : (
                     data.overview.stated_budget && (
@@ -576,6 +854,19 @@ export function SharedTripView({
                                 >
                                   {priceStatusLabel(hotel.price_status)}
                                 </Badge>
+                                <EntityCitations
+                                  evidenceRefs={mapEvidenceRefs(
+                                    hotel.evidence_refs
+                                  )}
+                                  citationNumbers={hotel.citation_numbers}
+                                  sourceMap={sharedSourceContext.sourceMap}
+                                  citationNumberById={
+                                    sharedSourceContext.citationNumberById
+                                  }
+                                  sourceByNumber={
+                                    sharedSourceContext.sourceByNumber
+                                  }
+                                />
                               </div>
                               {(hotel.area || hotel.address) && (
                                 <ItemDescription>
@@ -637,9 +928,17 @@ export function SharedTripView({
                             </span>
                           )}
                         </div>
-                        {(day.theme || day.geographic_zone) && (
+                        {(day.theme ||
+                          day.geographic_zone ||
+                          day.accommodation_anchor_name) && (
                           <p className="text-muted-foreground text-xs">
-                            {[day.theme, day.geographic_zone]
+                            {[
+                              day.theme,
+                              day.geographic_zone,
+                              day.accommodation_anchor_name
+                                ? `Stay: ${day.accommodation_anchor_name}`
+                                : null,
+                            ]
                               .filter(Boolean)
                               .join(' · ')}
                           </p>
@@ -688,6 +987,19 @@ export function SharedTripView({
                                         act.activity_type as ActivityType
                                       )}
                                     </Badge>
+                                    <EntityCitations
+                                      evidenceRefs={mapEvidenceRefs(
+                                        act.evidence_refs
+                                      )}
+                                      citationNumbers={act.citation_numbers}
+                                      sourceMap={sharedSourceContext.sourceMap}
+                                      citationNumberById={
+                                        sharedSourceContext.citationNumberById
+                                      }
+                                      sourceByNumber={
+                                        sharedSourceContext.sourceByNumber
+                                      }
+                                    />
                                   </div>
                                   {(timeStr || durStr) && (
                                     <p className="text-muted-foreground flex items-center gap-1 text-xs">
@@ -709,6 +1021,22 @@ export function SharedTripView({
                                         .join(' — ')}
                                     </p>
                                   )}
+                                  {act.order_index > 0 &&
+                                    (act.travel_from_prev_duration_minutes !=
+                                      null ||
+                                      act.travel_from_prev_distance_km !=
+                                        null) && (
+                                      <p className="text-muted-foreground text-[11px]">
+                                        Transit from previous: ~
+                                        {act.travel_from_prev_duration_minutes ??
+                                          0}{' '}
+                                        min
+                                        {act.travel_from_prev_distance_km !=
+                                        null
+                                          ? ` (${act.travel_from_prev_distance_km} km, ${act.travel_distance_basis === 'straight_line' ? 'straight-line' : 'approx. route'})`
+                                          : ' (distance unavailable)'}
+                                      </p>
+                                    )}
                                   {act.description && (
                                     <p className="text-muted-foreground text-xs leading-relaxed">
                                       {act.description}
@@ -736,6 +1064,177 @@ export function SharedTripView({
                 )}
               </CardContent>
             </Card>
+
+            {/* Booking Readiness & External Links */}
+            {(data.booking_readiness || (data.bookings?.length ?? 0) > 0) && (
+              <Card data-testid="shared-bookings-card">
+                <CardHeader>
+                  <CardTitle className="flex items-center gap-2">
+                    <TicketCheck className="text-accent size-4" />
+                    Booking Readiness &amp; External Links
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  {data.booking_readiness && (
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant="secondary">
+                          {data.booking_readiness.status_label}
+                        </Badge>
+                        <span className="text-muted-foreground text-xs">
+                          {data.booking_readiness.booked_count} of{' '}
+                          {data.booking_readiness.required_count} required
+                          bookings marked booked ·{' '}
+                          {data.booking_readiness.pending_count} pending
+                          {data.booking_readiness.skipped_count > 0
+                            ? ` · ${data.booking_readiness.skipped_count} skipped`
+                            : ''}
+                        </span>
+                      </div>
+                      <p className="text-muted-foreground text-sm">
+                        {data.booking_readiness.summary}
+                      </p>
+                    </div>
+                  )}
+
+                  {(data.bookings?.length ?? 0) > 0 && (
+                    <ItemGroup>
+                      {(data.bookings ?? []).map((booking, index) => {
+                        const rawMoney =
+                          booking.price_amount != null && booking.currency
+                            ? formatResearchMoney(
+                                booking.price_amount,
+                                booking.currency
+                              )
+                            : null;
+                        const convMoney =
+                          booking.converted_amount != null &&
+                          booking.display_currency &&
+                          booking.currency &&
+                          booking.currency !== booking.display_currency
+                            ? formatResearchMoney(
+                                booking.converted_amount,
+                                booking.display_currency
+                              )
+                            : null;
+                        const formattedPrice = rawMoney
+                          ? `${convMoney ? `~${convMoney} (${rawMoney})` : rawMoney}${booking.price_unit ? ` (${booking.price_unit})` : ''}`
+                          : null;
+                        return (
+                          <Item
+                            key={`${booking.category}-${booking.title}-${index}`}
+                            variant="outline"
+                            className="flex-col items-start gap-2 sm:flex-row sm:items-center sm:justify-between"
+                          >
+                            <ItemContent>
+                              <ItemTitle className="flex flex-wrap items-center gap-2">
+                                <span>{booking.title}</span>
+                                <Badge variant="outline">
+                                  {sharedBookingCategoryLabel(booking.category)}
+                                </Badge>
+                                <Badge
+                                  variant={sharedBookingStatusVariant(
+                                    booking.booking_status
+                                  )}
+                                >
+                                  {sharedBookingStatusLabel(
+                                    booking.booking_status
+                                  )}
+                                </Badge>
+                                <EntityCitations
+                                  evidenceRefs={mapEvidenceRefs(
+                                    booking.evidence_refs
+                                  )}
+                                  citationNumbers={booking.citation_numbers}
+                                  sourceMap={sharedSourceContext.sourceMap}
+                                  citationNumberById={
+                                    sharedSourceContext.citationNumberById
+                                  }
+                                  sourceByNumber={
+                                    sharedSourceContext.sourceByNumber
+                                  }
+                                />
+                              </ItemTitle>
+                              {(booking.description ||
+                                booking.travel_dates_label ||
+                                formattedPrice ||
+                                booking.price_status) && (
+                                <ItemDescription className="space-y-1">
+                                  {booking.description && (
+                                    <span className="block">
+                                      {booking.description}
+                                    </span>
+                                  )}
+                                  <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                                    {booking.travel_dates_label && (
+                                      <span>{booking.travel_dates_label}</span>
+                                    )}
+                                    {formattedPrice && (
+                                      <span>{formattedPrice}</span>
+                                    )}
+                                    <span>
+                                      {sharedBookingPriceLabel(
+                                        booking.price_status
+                                      )}
+                                    </span>
+                                    {booking.price_source_name && (
+                                      <span>
+                                        Source: {booking.price_source_name}
+                                      </span>
+                                    )}
+                                  </span>
+                                </ItemDescription>
+                              )}
+                            </ItemContent>
+                            {booking.external_booking_url ||
+                            booking.alternative_links.length > 0 ? (
+                              <div className="flex flex-wrap items-center gap-2">
+                                {booking.external_booking_url && (
+                                  <a
+                                    href={booking.external_booking_url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="text-primary inline-flex items-center gap-1 text-xs font-medium underline-offset-4 hover:underline"
+                                  >
+                                    {booking.external_provider_name ||
+                                      'Check provider'}
+                                    <ExternalLink className="size-3" />
+                                  </a>
+                                )}
+                                {booking.alternative_links
+                                  .slice(0, 2)
+                                  .map((alt) => (
+                                    <a
+                                      key={`${alt.provider}-${alt.url}`}
+                                      href={alt.url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 text-xs underline-offset-4 hover:underline"
+                                    >
+                                      {alt.label}
+                                      <ExternalLink className="size-3" />
+                                    </a>
+                                  ))}
+                              </div>
+                            ) : (
+                              <span className="text-muted-foreground text-xs italic">
+                                Booking link unavailable
+                              </span>
+                            )}
+                          </Item>
+                        );
+                      })}
+                    </ItemGroup>
+                  )}
+
+                  <p className="text-muted-foreground text-xs">
+                    External provider websites handle all bookings and live
+                    availability. PlanMyTravel does not process reservations or
+                    payments.
+                  </p>
+                </CardContent>
+              </Card>
+            )}
 
             {/* Practical Info & Disclaimers */}
             <Card>
@@ -792,21 +1291,32 @@ export function SharedTripView({
                       Sources
                     </p>
                     <ul className="space-y-1 text-xs">
-                      {data.sources.slice(0, 15).map((src) => (
-                        <li key={src.url} className="truncate">
-                          <a
-                            href={src.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-accent hover:underline"
-                          >
-                            {src.title}
-                          </a>{' '}
-                          <span className="text-muted-foreground">
-                            ({src.domain} · {src.verification})
-                          </span>
-                        </li>
-                      ))}
+                      {data.sources.slice(0, 25).map((src, idx) => {
+                        const safeUrl = sanitizeCitationUrl(src.url);
+                        const num = src.citation_number ?? idx + 1;
+                        return (
+                          <li key={src.id ?? `${num}-${src.url}`} className="truncate">
+                            <span className="text-muted-foreground mr-1.5 font-mono text-[11px]">
+                              [{num}]
+                            </span>
+                            {safeUrl ? (
+                              <a
+                                href={safeUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-accent hover:underline"
+                              >
+                                {src.title}
+                              </a>
+                            ) : (
+                              <span>{src.title}</span>
+                            )}{' '}
+                            <span className="text-muted-foreground">
+                              ({src.publisher ?? src.domain} · {src.verification})
+                            </span>
+                          </li>
+                        );
+                      })}
                     </ul>
                   </div>
                 )}

@@ -49,12 +49,23 @@ from planmytravel.planning.editor import (
     parse_trip_constraints,
     snapshot_from_itinerary,
 )
+from planmytravel.planning.evidence import (
+    deduplicate_canonical_sources,
+    validate_evidence_refs,
+)
+from planmytravel.planning.geo.hierarchy import resolve_destination_scope
 from planmytravel.repositories.itinerary import (
     ItineraryProposalRepository,
     ItineraryRepository,
 )
 from planmytravel.repositories.itinerary_job import ItineraryJobRepository
 from planmytravel.repositories.trips import TripRepository
+from planmytravel.schemas.evidence import (
+    EvidenceClaimType,
+    EvidenceCoverageStatus,
+    EvidenceRef,
+    EvidenceSource,
+)
 from planmytravel.schemas.itinerary import (
     ActivityCreateRequest,
     ActivityMoveRequest,
@@ -85,6 +96,7 @@ from planmytravel.schemas.itinerary import (
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.services import requirements as req_service
 from planmytravel.services.access import ensure_guest_session_active
+from planmytravel.services.fx_service import build_trip_fx_table
 from planmytravel.services.provider_resolver import ProviderCredentialResolver
 
 _EDITABLE_STATUSES = {ItineraryStatus.DRAFT, ItineraryStatus.REOPENED}
@@ -160,7 +172,58 @@ class ItineraryService:
                 "Reopen it before making changes."
             )
 
-    def _activity_to_response(self, activity: ItineraryActivity) -> ItineraryActivityResponse:
+    def _activity_to_response(
+        self,
+        activity: ItineraryActivity,
+        *,
+        source_map: dict[str, EvidenceSource] | None = None,
+    ) -> ItineraryActivityResponse:
+        smap = source_map or {}
+        meta = dict(activity.metadata_ or {})
+        raw_refs = list(meta.get("evidence_refs") or [])
+        if not raw_refs and activity.source_evidence_ids:
+            raw_refs = [
+                EvidenceRef(
+                    claim_type=EvidenceClaimType.ITINERARY_ITEM,
+                    claim_key="overview",
+                    claim_text=activity.title[:300],
+                    source_id=sid,
+                    status=(
+                        EvidenceCoverageStatus.VERIFIED
+                        if sid in smap
+                        else EvidenceCoverageStatus.UNVERIFIED
+                    ),
+                )
+                for sid in activity.source_evidence_ids
+            ]
+        elif not raw_refs and activity.is_custom:
+            raw_refs = [
+                EvidenceRef(
+                    claim_type=EvidenceClaimType.ITINERARY_ITEM,
+                    claim_key="overview",
+                    claim_text=activity.title[:300],
+                    source_id=None,
+                    status=EvidenceCoverageStatus.UNVERIFIED,
+                    note="Custom user-added activity — no external source attached.",
+                )
+            ]
+        validated_refs = validate_evidence_refs(raw_refs, source_map=smap)
+        if meta.get("evidence_stale_after_edit"):
+            validated_refs = [
+                r.model_copy(
+                    update={
+                        "status": (
+                            EvidenceCoverageStatus.ESTIMATED
+                            if r.status == EvidenceCoverageStatus.VERIFIED
+                            else r.status
+                        ),
+                        "note": r.note
+                        or "Activity details were manually edited; confirm updated information.",
+                    }
+                )
+                for r in validated_refs
+            ]
+
         return ItineraryActivityResponse(
             id=activity.id,
             day_id=activity.day_id,
@@ -178,17 +241,25 @@ class ItineraryService:
             cost_amount=activity.cost_amount,
             currency=activity.currency,
             source_evidence_ids=activity.source_evidence_ids or [],
-            is_custom=activity.is_custom,
-            is_manually_edited=activity.is_manually_edited,
+            evidence_refs=validated_refs,
+            is_custom=bool(activity.is_custom),
+            is_manually_edited=bool(activity.is_manually_edited),
             manually_edited_fields=list(activity.manually_edited_fields or []),
             is_must_visit=bool(activity.is_must_visit),
-            metadata=activity.metadata_ or {},
+            metadata=meta,
             created_at=activity.created_at,
             updated_at=activity.updated_at,
         )
 
-    def _day_to_response(self, day: ItineraryDay) -> ItineraryDayResponse:
-        activities = [self._activity_to_response(act) for act in day.activities]
+    def _day_to_response(
+        self,
+        day: ItineraryDay,
+        *,
+        source_map: dict[str, EvidenceSource] | None = None,
+    ) -> ItineraryDayResponse:
+        activities = [
+            self._activity_to_response(act, source_map=source_map) for act in day.activities
+        ]
         return ItineraryDayResponse(
             id=day.id,
             itinerary_id=day.itinerary_id,
@@ -204,8 +275,29 @@ class ItineraryService:
         )
 
     def _itinerary_to_response(self, itinerary: Itinerary) -> ItineraryResponse:
-        days = [self._day_to_response(day) for day in itinerary.days]
+        gen_meta = dict(itinerary.generation_metadata or {})
+        raw_ev_sources = gen_meta.get("evidence_sources") or []
+        canon_sources, aliases = deduplicate_canonical_sources(raw_ev_sources)
+        source_map: dict[str, EvidenceSource] = {s.id: s for s in canon_sources}
+        # Preserve original IDs when serialized metadata used custom or legacy IDs
+        for raw_src in raw_ev_sources:
+            if isinstance(raw_src, dict) and raw_src.get("id"):
+                orig_id = str(raw_src["id"])
+                mapped_id = aliases.get(orig_id)
+                if mapped_id and mapped_id in source_map:
+                    source_map.setdefault(orig_id, source_map[mapped_id])
+
+        days = [self._day_to_response(day, source_map=source_map) for day in itinerary.days]
         total_activities = sum(len(day.activities) for day in itinerary.days)
+        all_refs: list[EvidenceRef] = []
+        used_source_ids: list[str] = []
+        for day in days:
+            for act in day.activities:
+                for ref in act.evidence_refs:
+                    all_refs.append(ref)
+                    if ref.source_id and ref.source_id not in used_source_ids:
+                        used_source_ids.append(ref.source_id)
+        scoped_sources = [source_map[sid] for sid in used_source_ids if sid in source_map]
         return ItineraryResponse(
             id=itinerary.id,
             trip_id=itinerary.trip_id,
@@ -222,7 +314,7 @@ class ItineraryService:
             total_cost=itinerary.total_cost,
             currency=itinerary.currency,
             version_summary=itinerary.version_summary,
-            source_type=itinerary.source_type,
+            source_type=itinerary.source_type or CheckpointSourceType.INITIAL_GENERATION,
             source_version_id=itinerary.source_version_id,
             parent_version_number=itinerary.parent_version_number,
             change_stats=dict(itinerary.change_stats or {}),
@@ -232,7 +324,9 @@ class ItineraryService:
             days_count=len(days),
             activities_count=total_activities,
             days=days,
-            generation_metadata=itinerary.generation_metadata or {},
+            sources=scoped_sources or canon_sources,
+            evidence_refs=all_refs[:60],
+            generation_metadata=gen_meta,
             created_at=itinerary.created_at,
             updated_at=itinerary.updated_at,
         )
@@ -252,7 +346,7 @@ class ItineraryService:
             status=itinerary.status,
             title=itinerary.title,
             version_summary=itinerary.version_summary,
-            source_type=itinerary.source_type,
+            source_type=itinerary.source_type or CheckpointSourceType.INITIAL_GENERATION,
             source_version_id=itinerary.source_version_id,
             parent_version_number=itinerary.parent_version_number,
             change_stats=dict(itinerary.change_stats or {}),
@@ -304,6 +398,13 @@ class ItineraryService:
         research_data = await self._load_latest_research_data(trip.id)
         constraints = parse_trip_constraints(trip.requirements or {}, research_data=research_data)
         snap = snapshot_from_itinerary(itinerary)
+        fx_rates = await build_trip_fx_table(
+            self.session,
+            self.settings,
+            target_currency=constraints.budget_currency or snap.currency,
+            payloads=(research_data, snap),
+            destination=constraints.destination,
+        )
         outcome = apply_operations_to_snapshot(
             snap,
             operations,
@@ -311,6 +412,7 @@ class ItineraryService:
             constraints=constraints,
             research_data=research_data,
             strict_schedule=False,
+            fx_rates=fx_rates,
         )
         new_summary = f"{summary_prefix}: {outcome.summary_text}"[:500]
         updated = await self.itinerary_repo.sync_working_snapshot(
@@ -348,6 +450,13 @@ class ItineraryService:
             for day_req in payload.days
         ]
 
+        gen_meta = dict(payload.generation_metadata or {})
+        if "evidence_sources" not in gen_meta:
+            latest_research = await self._load_latest_research_data(trip_id)
+            if latest_research and latest_research.get("sources"):
+                canon_sources, _ = deduplicate_canonical_sources(latest_research["sources"])
+                gen_meta["evidence_sources"] = [s.model_dump(mode="json") for s in canon_sources]
+
         itinerary = await self.itinerary_repo.create_itinerary(
             trip_id=trip_id,
             title=payload.title,
@@ -356,7 +465,7 @@ class ItineraryService:
             currency=payload.currency,
             is_active=payload.is_active,
             version_summary="Initial AI-generated itinerary",
-            generation_metadata=payload.generation_metadata,
+            generation_metadata=gen_meta,
             days_data=days_data,
         )
         await self.proposal_repo.mark_stale_pending_expired(trip_id, itinerary.version_number)
@@ -533,6 +642,13 @@ class ItineraryService:
 
         research_data = await self._load_latest_research_data(trip.id)
         constraints = parse_trip_constraints(trip.requirements or {}, research_data=research_data)
+        fx_rates = await build_trip_fx_table(
+            self.session,
+            self.settings,
+            target_currency=constraints.budget_currency or snap.currency,
+            payloads=(research_data, snap),
+            destination=constraints.destination,
+        )
         outcome = apply_operations_to_snapshot(
             snap,
             payload.operations,
@@ -540,6 +656,7 @@ class ItineraryService:
             constraints=constraints,
             research_data=research_data,
             strict_schedule=False,
+            fx_rates=fx_rates,
         )
         if not has_meaningful_content_change(outcome.before, outcome.after):
             return SaveCheckpointResponse(
@@ -826,7 +943,7 @@ class ItineraryService:
             trip_id=itinerary.trip_id,
             itinerary_id=itinerary.id,
             version_number=itinerary.version_number,
-            source_type=itinerary.source_type,
+            source_type=itinerary.source_type or CheckpointSourceType.INITIAL_GENERATION,
             is_head=resp.is_head,
             is_currently_finalized=resp.is_currently_finalized,
             was_ever_finalized=resp.was_ever_finalized,
@@ -1244,6 +1361,13 @@ class ItineraryService:
             research_data = await self._load_latest_research_data(trip.id)
         constraints = parse_trip_constraints(trip.requirements or {}, research_data=research_data)
         snap = snapshot_from_itinerary(active)
+        fx_rates = await build_trip_fx_table(
+            self.session,
+            self.settings,
+            target_currency=constraints.budget_currency or snap.currency,
+            payloads=(research_data, snap),
+            destination=constraints.destination,
+        )
 
         outcome = apply_operations_to_snapshot(
             snap,
@@ -1252,6 +1376,7 @@ class ItineraryService:
             constraints=constraints,
             research_data=research_data,
             strict_schedule=False,
+            fx_rates=fx_rates,
         )
 
         # Mark older pending proposals superseded cleanly before creating the new preview
@@ -1385,14 +1510,23 @@ class ItineraryService:
         ops = [EditOperationSchema(**raw) for raw in (proposal.operations or [])]
         research_data = await self._load_latest_research_data(trip_id)
         constraints = parse_trip_constraints(trip.requirements or {}, research_data=research_data)
+        active_snap = snapshot_from_itinerary(active)
+        fx_rates = await build_trip_fx_table(
+            self.session,
+            self.settings,
+            target_currency=constraints.budget_currency or active_snap.currency,
+            payloads=(research_data, active_snap),
+            destination=constraints.destination,
+        )
         outcome = apply_operations_to_snapshot(
-            snapshot_from_itinerary(active),
+            active_snap,
             ops,
             respect_manual_edits=True,
             constraints=constraints,
             research_data=research_data,
             strict_schedule=False,
             conflict_resolutions=conflict_resolutions,
+            fx_rates=fx_rates,
         )
 
         # No-op check: approving an effective no-op does not create an unnecessary version.
@@ -1525,7 +1659,13 @@ class ItineraryService:
         )
 
     async def start_generation_job(
-        self, trip_id: uuid.UUID, guest_session_id: uuid.UUID | RequestIdentity
+        self,
+        trip_id: uuid.UUID,
+        guest_session_id: uuid.UUID | RequestIdentity,
+        *,
+        confirmed_destinations: list[str] | None = None,
+        destination_scope_mode: str | None = None,
+        allow_broad_itinerary: bool = False,
     ) -> ItineraryJobResponse:
         trip = await self._ensure_trip_access(trip_id, guest_session_id)
         active_job = await self.job_repo.get_active_for_trip(trip_id)
@@ -1555,6 +1695,43 @@ class ItineraryService:
             raise InvalidStateTransitionError(
                 "Destination research is incomplete and has no attractions yet. "
                 "Retry research before generating an itinerary."
+            )
+
+        effective_mode = destination_scope_mode or (
+            "country_wide" if allow_broad_itinerary else None
+        )
+        if confirmed_destinations is not None or effective_mode is not None:
+            patch_dict: dict[str, Any] = {}
+            if confirmed_destinations is not None:
+                patch_dict["confirmed_destinations"] = confirmed_destinations
+            if effective_mode is not None:
+                patch_dict["destination_scope_mode"] = effective_mode
+            requirements = req_service.merge_requirements(requirements, patch_dict)
+            trip.requirements = requirements.model_dump(mode="json")
+
+        scope = resolve_destination_scope(
+            requirements.destination or "",
+            confirmed_destinations=requirements.confirmed_destinations,
+            scope_mode=requirements.destination_scope_mode,
+            research_data=research_data,
+        )
+        if scope.requires_specificity:
+            raise InvalidStateTransitionError(
+                scope.specificity_message
+                or (
+                    "Please confirm one or more cities/regions, or choose a country-wide "
+                    "itinerary before generating."
+                ),
+                code="destination_specificity_required",
+                details={
+                    "destination": (
+                        scope.primary.model_dump(mode="json") if scope.primary else None
+                    ),
+                    "suggested_destinations": [
+                        item.model_dump(mode="json") for item in scope.suggested_locations
+                    ],
+                    "scope_mode": scope.scope_mode,
+                },
             )
 
         job = await self.job_repo.create(trip_id=trip_id)

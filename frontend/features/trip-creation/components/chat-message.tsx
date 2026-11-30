@@ -23,21 +23,22 @@ interface ChatMessageProps {
 
 function renderContentWithCitations(
   content: string,
-  sources?: ResearchSource[]
+  sources?: ResearchSource[],
+  evidenceRefs?: ChatMessageType['evidenceRefs']
 ) {
   if (!sources || sources.length === 0) {
     return content;
   }
 
-  const sourceMap = new Map<string, ResearchSource>();
+  const byId = new Map<string, ResearchSource>();
+  const byNumber = new Map<string, ResearchSource>();
   sources.forEach((s, idx) => {
-    sourceMap.set(s.id.toLowerCase(), s);
-    const num = s.id.replace(/\D/g, '');
-    if (num) sourceMap.set(num, s);
-    sourceMap.set(String(idx + 1), s);
+    byId.set(s.id.toLowerCase(), s);
+    const numKey = String(s.citationNumber ?? idx + 1);
+    byNumber.set(numKey, s);
   });
 
-  const citationRegex = /\[(?:s)?(\d+)\]/gi;
+  const citationRegex = /\[(\d{1,3}|s[0-9a-f]{6,12})\]/gi;
   const parts: React.ReactNode[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -46,14 +47,21 @@ function renderContentWithCitations(
     if (match.index > lastIndex) {
       parts.push(content.slice(lastIndex, match.index));
     }
-    const key = match[1];
-    const source = sourceMap.get(key) || sourceMap.get(`s${key}`);
+    const rawToken = match[1];
+    const source = byNumber.get(rawToken) || byId.get(rawToken.toLowerCase());
     if (source) {
+      const matchingRefs = (evidenceRefs ?? []).filter(
+        (r) => r.sourceId === source.id
+      );
+      const displayLabel =
+        source.citationNumber ??
+        (byNumber.get(rawToken) ? rawToken : undefined);
       parts.push(
         <InlineCitation
-          key={`cite-${match.index}-${key}`}
+          key={`cite-${match.index}-${rawToken}`}
           source={source}
-          label={key}
+          evidenceRefs={matchingRefs}
+          label={displayLabel}
         />
       );
     } else {
@@ -91,7 +99,11 @@ export function ChatMessage({ message }: ChatMessageProps) {
           variant={isUser ? 'muted' : 'outline'}
         >
           <BubbleContent className="text-sm leading-6 whitespace-pre-line">
-            {renderContentWithCitations(message.content, message.sources)}
+            {renderContentWithCitations(
+              message.content,
+              message.sources,
+              message.evidenceRefs
+            )}
           </BubbleContent>
         </Bubble>
         {hasSources && <MessageSources sources={message.sources} />}

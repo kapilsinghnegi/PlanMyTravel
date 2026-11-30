@@ -46,6 +46,7 @@ from planmytravel.schemas.research import (
 )
 from planmytravel.services import requirements as req_service
 from planmytravel.services.access import ensure_guest_session_active
+from planmytravel.services.fx_service import build_trip_fx_table
 from planmytravel.services.research_freshness import compute_outdated_categories
 
 logger = logging.getLogger(__name__)
@@ -343,11 +344,19 @@ class ResearchService:
             raise NotFoundError("Research results not found")
 
         requirements = TripRequirements.model_validate(trip.requirements or {})
+        fx_rates = await build_trip_fx_table(
+            self.session,
+            self.settings,
+            target_currency=(requirements.budget.currency if requirements.budget else None),
+            payloads=(content,),
+            destination=requirements.destination,
+        )
         updated_content = apply_booking_selection(
             content,
             requirements,
             hotel_id=selection.hotel_id,
             route_id=selection.route_id,
+            fx_rates=fx_rates,
         )
         serialized = updated_content.model_dump(mode="json", exclude={"sources"})
         await self.results.update_result(record, result=serialized)

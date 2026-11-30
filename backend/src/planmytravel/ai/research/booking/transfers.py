@@ -8,9 +8,10 @@ from datetime import datetime
 from planmytravel.ai.research.brief import ResearchBrief
 from planmytravel.ai.research.sources import normalize_url
 from planmytravel.core.config import Settings
-from planmytravel.planning.booking import BookingLinkBuilder
+from planmytravel.planning.booking import BookingLinkBuilder, classify_external_link_url
 from planmytravel.planning.geo.travel_time import TravelTimeEstimator
-from planmytravel.planning.zones import extract_mentioned_distance_km
+from planmytravel.planning.money import resolve_explicit_or_parsed_money
+from planmytravel.planning.zones import _default_destination_zone, extract_mentioned_distance_km
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import (
     BookingCategoryState,
@@ -92,7 +93,25 @@ def normalize_and_enrich_transfers(
         elif category == "railway_transfer":
             origin_hint = f"{destination} Railway Station"
 
-        listing_url = matched[0].url if matched else None
+        cand_url = matched[0].url if matched else None
+        listing_url = (
+            cand_url
+            if cand_url
+            and classify_external_link_url(cand_url) in ("direct_booking", "official_provider")
+            else None
+        )
+        info_links = [
+            ExternalLinkSchema(
+                label=link.label,
+                url=link.url,
+                provider=link.provider,
+                link_type=link.link_type,
+                is_external=link.is_external,
+                is_search_link=link.is_search_link,
+                availability_note=link.availability_note,
+            )
+            for link in BookingLinkBuilder.informational_links_for_urls([s.url for s in matched])
+        ]
         links = [
             ExternalLinkSchema(
                 label=link.label,
@@ -110,8 +129,20 @@ def normalize_and_enrich_transfers(
             )
         ][:6]
 
+        parsed_money = resolve_explicit_or_parsed_money(
+            explicit_amount=tr.price_amount,
+            explicit_currency=tr.price_currency,
+            note=tr.price_note,
+            context_text=f"{destination} {tr.route or ''} {tr.name}",
+            context_currency=None,
+            default_scope=(tr.price_scope.value if tr.price_scope else "one_time"),
+        )
+        eff_amount = (
+            float(parsed_money.amount) if parsed_money.amount is not None else tr.price_amount
+        )
+        eff_currency = parsed_money.currency or tr.price_currency
         price_status = BookingPriceStatus.UNAVAILABLE
-        if tr.price_amount is not None:
+        if eff_amount is not None:
             price_status = (
                 BookingPriceStatus.SOURCED_INDICATIVE if matched else BookingPriceStatus.ESTIMATED
             )
@@ -123,10 +154,13 @@ def normalize_and_enrich_transfers(
                     "transfer_category": category,
                     "route": tr.route
                     or (f"{origin_hint} to {destination}" if origin_hint else None),
+                    "price_amount": eff_amount,
+                    "price_currency": eff_currency,
                     "price_scope": tr.price_scope or PriceScope.ONE_TIME,
                     "price_status": price_status,
                     "is_approximate": True,
                     "booking_links": links,
+                    "informational_links": info_links,
                     "last_researched_at": tr.last_researched_at or now,
                     "source_urls": [u for u in (normalize_url(s.url) for s in matched) if u][:4],
                 }
@@ -210,7 +244,7 @@ def normalize_and_enrich_transfers(
                 )
                 for link in BookingLinkBuilder.transfer_links(
                     origin=origin,
-                    destination=f"Central {destination}",
+                    destination=_default_destination_zone(destination),
                     transfer_type=cat,
                 )
             ][:6]
@@ -219,7 +253,7 @@ def normalize_and_enrich_transfers(
                     id=_transfer_id(label.lower()),
                     transfer_category=cat,
                     name=label,
-                    route=f"{origin} -> Central {destination}",
+                    route=f"{origin} -> {_default_destination_zone(destination)}",
                     description=(
                         "Estimated local taxi, shuttle, or transit option; live fares unavailable."
                     ),

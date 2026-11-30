@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from typing import TYPE_CHECKING
+
 from planmytravel.core.exceptions import AppError
 from planmytravel.models.itinerary import ActivityType
 from planmytravel.planning.budget import SoftBudgetOptimizer
@@ -11,14 +14,13 @@ from planmytravel.planning.interfaces import (
     ItineraryPlan,
     PlanningConstraints,
 )
+from planmytravel.planning.money import FXRateTable
 from planmytravel.planning.scheduler import BalancedScheduleBuilder, compute_day_feasibility_score
 from planmytravel.planning.selector import HybridAttractionSelector
 from planmytravel.planning.validator import DefaultConstraintValidator
-from planmytravel.schemas.itinerary import (
-    ActivityCreateRequest,
-    DayCreateRequest,
-    ItineraryCreateRequest,
-)
+
+if TYPE_CHECKING:
+    from planmytravel.schemas.itinerary import ItineraryCreateRequest
 
 
 def _map_activity_type(raw_type: str) -> ActivityType:
@@ -55,24 +57,33 @@ class DefaultItineraryGenerator(ItineraryGenerator):
         self,
         candidates: list[AttractionCandidate],
         constraints: PlanningConstraints,
+        *,
+        fx_rates: FXRateTable | None = None,
     ) -> ItineraryPlan:
         """Produce a validated, geographically grouped, and financially reconciled plan."""
+        effective_constraints = (
+            replace(constraints, fx_rates=fx_rates)
+            if fx_rates is not None and constraints.fx_rates is None
+            else constraints
+        )
         # 1. Select, deduplicate, and prioritize attractions
-        selected_candidates = await self.selector.select_attractions(candidates, constraints)
+        selected_candidates = await self.selector.select_attractions(
+            candidates, effective_constraints
+        )
 
         # 2. Build multi-day schedule
-        base_plan = self.scheduler.build_full_plan(selected_candidates, constraints)
+        base_plan = self.scheduler.build_full_plan(selected_candidates, effective_constraints)
 
         # 3. Validate & auto-repair if infeasible (e.g. cap optional candidates if overloaded)
-        validation = self.validator.validate(base_plan, constraints)
+        validation = self.validator.validate(base_plan, effective_constraints)
         if not validation.is_valid and len(selected_candidates) > 1:
             # Trim excess optional candidates beyond daily capacity (keep must_visits)
-            max_capacity = max(1, constraints.days_count) * 3
+            max_capacity = max(1, effective_constraints.days_count) * 3
             must_visits = [c for c in selected_candidates if c.selection_state == "must_visit"]
             others = [c for c in selected_candidates if c.selection_state != "must_visit"]
             trimmed = [*must_visits, *others][:max_capacity]
-            base_plan = self.scheduler.build_full_plan(trimmed, constraints)
-            validation = self.validator.validate(base_plan, constraints)
+            base_plan = self.scheduler.build_full_plan(trimmed, effective_constraints)
+            validation = self.validator.validate(base_plan, effective_constraints)
 
         if not validation.is_valid:
             raise AppError(
@@ -85,6 +96,7 @@ class DefaultItineraryGenerator(ItineraryGenerator):
             base_plan,
             constraints,
             research_data=constraints.research_data,
+            fx_rates=fx_rates,
         )
 
         # Re-run validation with finalized total_cost for budget warning check
@@ -146,6 +158,12 @@ class DefaultItineraryGenerator(ItineraryGenerator):
     @staticmethod
     def plan_to_create_request(plan: ItineraryPlan) -> ItineraryCreateRequest:
         """Convert domain ItineraryPlan into API schema ItineraryCreateRequest."""
+        from planmytravel.schemas.itinerary import (
+            ActivityCreateRequest,
+            DayCreateRequest,
+            ItineraryCreateRequest,
+        )
+
         days_requests: list[DayCreateRequest] = []
 
         for day in plan.days:
@@ -169,6 +187,9 @@ class DefaultItineraryGenerator(ItineraryGenerator):
                         is_custom=False,
                         metadata={
                             **act.metadata,
+                            "evidence_refs": list(
+                                act.evidence_refs or act.metadata.get("evidence_refs") or []
+                            ),
                             "travel_from_prev_duration_minutes": (
                                 act.travel_from_prev_duration_minutes
                             ),
@@ -204,6 +225,7 @@ class DefaultItineraryGenerator(ItineraryGenerator):
                 "image_license": day.image_license,
                 "image_license_url": day.image_license_url,
                 "image_alt_text": day.image_alt_text,
+                "accommodation_anchor": day.accommodation_anchor,
             }
             for day in plan.days
         }

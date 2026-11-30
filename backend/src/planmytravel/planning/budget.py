@@ -10,9 +10,11 @@ from __future__ import annotations
 import datetime as dt
 import enum
 from dataclasses import dataclass, field
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from planmytravel.planning.interfaces import ItineraryPlan, PlanningConstraints
+from planmytravel.planning.money import FX_INDICATIVE_DISCLAIMER, FXRateTable
 
 
 class CanonicalBudgetCategory(enum.StrEnum):
@@ -66,14 +68,22 @@ _CURRENCY_SYMBOLS: dict[str, str] = {
     "EUR": "€",
     "GBP": "£",
     "JPY": "¥",
+    "KRW": "₩",
+    "VND": "₫",
+    "THB": "฿",
+    "CAD": "C$",
+    "AUD": "A$",
+    "SGD": "S$",
+    "CNY": "CN¥",
 }
 
 
-def format_currency_amount(amount: float, currency: str) -> str:
+def format_currency_amount(amount: float | Decimal, currency: str) -> str:
     """Format an integer/decimal amount with currency symbol for calculation labels."""
     curr = (currency or "USD").upper()
     symbol = _CURRENCY_SYMBOLS.get(curr)
-    rounded = round(float(amount), 2)
+    dec = Decimal(str(amount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    rounded = float(dec)
     num_str = f"{round(rounded):,}" if rounded.is_integer() else f"{rounded:,.2f}"
     if symbol:
         return f"{symbol}{num_str}"
@@ -225,14 +235,14 @@ def format_calculation_label(
 
 def normalize_line_item_amount(
     *,
-    amount: float | None,
+    amount: float | Decimal | None,
     scope: str,
     days: int,
     nights: int,
     travellers: int,
     rooms: int,
 ) -> float | None:
-    """Normalize a scoped cost estimate into a total trip amount.
+    """Normalize a scoped cost estimate into a total trip amount using Decimal precision.
 
     Unknown or unverified scopes return None and are excluded from totals.
     Per-room rates are NEVER multiplied by traveller count.
@@ -242,21 +252,24 @@ def normalize_line_item_amount(
     s = (scope or "one_time").lower().strip()
     if s in ("unknown", "unverified"):
         return None
+    amt_dec = Decimal(str(amount))
     if s == "per_person":
-        return round(amount * max(1, travellers), 2)
-    if s == "per_room_per_night":
-        return round(amount * max(1, rooms) * max(1, nights), 2)
-    if s == "per_room_per_booking":
-        return round(amount * max(1, rooms), 2)
-    if s == "per_person_per_night":
-        return round(amount * max(1, travellers) * max(1, nights), 2)
-    if s == "daily":
-        return round(amount * max(1, days), 2)
-    if s == "round_trip":
+        out = amt_dec * Decimal(max(1, travellers))
+    elif s == "per_room_per_night":
+        out = amt_dec * Decimal(max(1, rooms)) * Decimal(max(1, nights))
+    elif s == "per_room_per_booking":
+        out = amt_dec * Decimal(max(1, rooms))
+    elif s == "per_person_per_night":
+        out = amt_dec * Decimal(max(1, travellers)) * Decimal(max(1, nights))
+    elif s == "daily":
+        out = amt_dec * Decimal(max(1, days))
+    elif s == "round_trip":
         # Per-traveller round-trip fare unless explicitly scoped per_booking / per_group
-        return round(amount * max(1, travellers), 2)
-    # "one_time", "per_group", "per_booking", "fixed_total", "total" represent full-trip totals
-    return round(amount, 2)
+        out = amt_dec * Decimal(max(1, travellers))
+    else:
+        # "one_time", "per_group", "per_booking", "fixed_total", "total" represent full-trip totals
+        out = amt_dec
+    return float(out.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 @dataclass(frozen=True)
@@ -281,6 +294,14 @@ class BudgetLineItem:
     is_missing: bool = False
     is_estimated: bool = True
     note: str | None = None
+    original_amount: float | None = None
+    original_currency: str | None = None
+    fx_rate: float | None = None
+    fx_rate_date: str | None = None
+    fx_provider: str | None = None
+    conversion_status: str | None = None
+    source_ids: tuple[str, ...] = ()
+    source_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -300,6 +321,16 @@ class BudgetCategoryTotal:
     assumption_note: str | None = None
     is_missing: bool = False
     note: str | None = None
+    original_amount: float | None = None
+    original_currency: str | None = None
+    converted_amount: float | None = None
+    fx_rate: float | None = None
+    fx_rate_date: str | None = None
+    fx_provider: str | None = None
+    conversion_status: str | None = None
+    is_estimated: bool = True
+    source_ids: tuple[str, ...] = ()
+    source_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -324,6 +355,14 @@ class BudgetAnalysis:
     breakdown: list[BudgetCategoryTotal] = field(default_factory=list)
     suggestions: list[str] = field(default_factory=list)
     explanation: str = ""
+    verified_subtotal: float = 0.0
+    estimated_subtotal: float = 0.0
+    unpriced_categories: list[str] = field(default_factory=list)
+    unconverted_categories: list[str] = field(default_factory=list)
+    has_stale_fx: bool = False
+    budget_fit_status: str = "incomplete_estimate"
+    fx_disclaimer: str | None = None
+    fx_rates_used: list[dict[str, Any]] = field(default_factory=list)
 
     def to_metadata(self) -> dict[str, Any]:
         return {
@@ -334,6 +373,9 @@ class BudgetAnalysis:
             "budget_limit": self.budget_limit,
             "currency": self.currency,
             "is_within_budget": self.is_within_budget,
+            "budget_fit_status": self.budget_fit_status,
+            "verified_subtotal": round(self.verified_subtotal, 2),
+            "estimated_subtotal": round(self.estimated_subtotal, 2),
             "deviation_amount": round(self.deviation_amount, 2),
             "deviation_percentage": round(self.deviation_percentage, 1),
             "nights": self.nights,
@@ -342,6 +384,11 @@ class BudgetAnalysis:
             "assumptions": list(self.assumptions),
             "completeness_status": self.completeness_status,
             "missing_categories": self.missing_categories,
+            "unpriced_categories": self.unpriced_categories,
+            "unconverted_categories": self.unconverted_categories,
+            "has_stale_fx": self.has_stale_fx,
+            "fx_disclaimer": self.fx_disclaimer,
+            "fx_rates_used": list(self.fx_rates_used),
             "remaining_budget": (
                 round(self.remaining_budget, 2) if self.remaining_budget is not None else None
             ),
@@ -364,7 +411,15 @@ class BudgetAnalysis:
                     "calculation_label": b.calculation_label,
                     "assumption_note": b.assumption_note,
                     "is_missing": b.is_missing,
+                    "is_estimated": b.is_estimated,
                     "note": b.note,
+                    "original_amount": b.original_amount,
+                    "original_currency": b.original_currency,
+                    "converted_amount": b.converted_amount,
+                    "fx_rate": b.fx_rate,
+                    "fx_rate_date": b.fx_rate_date,
+                    "fx_provider": b.fx_provider,
+                    "conversion_status": b.conversion_status,
                 }
                 for b in self.breakdown
             ],
@@ -388,17 +443,26 @@ class BudgetAggregationService:
         travellers: int,
         require_accommodation: bool = True,
         require_arrival_transport: bool = False,
+        require_local_transport: bool = False,
+        require_activities: bool = False,
+        fx_rates: FXRateTable | None = None,
     ) -> BudgetAnalysis:
-        """Aggregate scoped line items without currency mixing or hiding missing expenses."""
+        """Aggregate scoped line items with Decimal FX conversion and strict completeness."""
         currency = (primary_currency or "USD").upper()
         travellers_count = max(1, travellers)
         days_count = max(1, days)
 
-        totals_by_cat: dict[CanonicalBudgetCategory, float] = {}
+        totals_by_cat: dict[CanonicalBudgetCategory, Decimal] = {}
+        verified_by_cat: dict[CanonicalBudgetCategory, Decimal] = {}
+        estimated_by_cat: dict[CanonicalBudgetCategory, Decimal] = {}
         notes_by_cat: dict[CanonicalBudgetCategory, list[str]] = {}
         missing_by_cat: set[CanonicalBudgetCategory] = set()
+        unconverted_cats: set[CanonicalBudgetCategory] = set()
         meta_by_cat: dict[CanonicalBudgetCategory, BudgetLineItem] = {}
-        unconverted: dict[str, float] = {}
+        cat_fx_info: dict[CanonicalBudgetCategory, dict[str, Any]] = {}
+        unconverted: dict[str, Decimal] = {}
+        fx_rates_used_map: dict[tuple[str, str], dict[str, Any]] = {}
+        has_stale_fx = False
 
         for item in line_items:
             item_curr = (item.currency or currency).upper()
@@ -409,14 +473,107 @@ class BudgetAggregationService:
                     notes_by_cat.setdefault(item.category, []).append(item.note)
                 continue
 
+            orig_dec = Decimal(str(item.original_amount or item.total_amount)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            orig_curr = (item.original_currency or item_curr).upper()
+            amt_dec = Decimal(str(item.total_amount)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+
             if item_curr != currency:
-                unconverted[item_curr] = unconverted.get(item_curr, 0.0) + item.total_amount
-                notes_by_cat.setdefault(item.category, []).append(
-                    f"Includes {item.total_amount:.0f} {item_curr} (not converted)."
+                conv = (
+                    fx_rates.convert(
+                        amt_dec,
+                        item_curr,
+                        currency,
+                        unit=item.pricing_basis,
+                        scope=item.scope,
+                        evidence_status=item.price_source,
+                    )
+                    if fx_rates is not None
+                    else None
                 )
+                if conv is None or conv.converted_amount is None:
+                    unconverted[item_curr] = unconverted.get(item_curr, Decimal("0")) + amt_dec
+                    unconverted_cats.add(item.category)
+                    meta_by_cat.setdefault(item.category, item)
+                    notes_by_cat.setdefault(item.category, []).append(
+                        f"Includes {format_currency_amount(amt_dec, item_curr)} "
+                        f"({item_curr} -> {currency} rate unavailable)."
+                    )
+                    cat_fx_info[item.category] = {
+                        "original_amount": float(orig_dec),
+                        "original_currency": orig_curr,
+                        "converted_amount": None,
+                        "fx_rate": None,
+                        "fx_rate_date": None,
+                        "fx_provider": None,
+                        "conversion_status": "unavailable",
+                    }
+                    continue
+
+                converted_dec = conv.converted_amount
+                is_stale_pair = conv.conversion_status == "stale"
+                if is_stale_pair:
+                    has_stale_fx = True
+                totals_by_cat[item.category] = (
+                    totals_by_cat.get(item.category, Decimal("0")) + converted_dec
+                )
+                # Converted research amounts are always indicative estimates, never verified.
+                estimated_by_cat[item.category] = (
+                    estimated_by_cat.get(item.category, Decimal("0")) + converted_dec
+                )
+                rate_date_str = conv.fx_rate_date.isoformat() if conv.fx_rate_date else None
+                fx_rates_used_map[(item_curr, currency)] = {
+                    "base_currency": item_curr,
+                    "quote_currency": currency,
+                    "rate": float(conv.fx_rate) if conv.fx_rate is not None else None,
+                    "rate_date": rate_date_str,
+                    "provider": conv.fx_provider,
+                    "is_stale": is_stale_pair,
+                }
+                notes_by_cat.setdefault(item.category, []).append(
+                    f"{format_currency_amount(amt_dec, item_curr)} converted to "
+                    f"{format_currency_amount(converted_dec, currency)} "
+                    f"(indicative rate{' [stale]' if is_stale_pair else ''}"
+                    f"{f' on {rate_date_str}' if rate_date_str else ''})."
+                )
+                prev_fx = cat_fx_info.get(item.category)
+                if prev_fx is None:
+                    cat_fx_info[item.category] = {
+                        "original_amount": float(orig_dec),
+                        "original_currency": orig_curr,
+                        "converted_amount": float(converted_dec),
+                        "fx_rate": float(conv.fx_rate) if conv.fx_rate is not None else None,
+                        "fx_rate_date": rate_date_str,
+                        "fx_provider": conv.fx_provider,
+                        "conversion_status": conv.conversion_status,
+                    }
+                elif prev_fx.get("original_currency") == orig_curr:
+                    prev_fx["original_amount"] = round(
+                        float(prev_fx["original_amount"] or 0) + float(orig_dec), 2
+                    )
+                    prev_fx["converted_amount"] = round(
+                        float(prev_fx["converted_amount"] or 0) + float(converted_dec), 2
+                    )
+                if item.category not in meta_by_cat:
+                    meta_by_cat[item.category] = item
+                if item.note:
+                    notes_by_cat.setdefault(item.category, []).append(item.note)
                 continue
 
-            totals_by_cat[item.category] = totals_by_cat.get(item.category, 0.0) + item.total_amount
+            totals_by_cat[item.category] = totals_by_cat.get(item.category, Decimal("0")) + amt_dec
+            if item.price_source in ("verified", "user_entered") and (
+                item.conversion_status in (None, "not_needed")
+            ):
+                verified_by_cat[item.category] = (
+                    verified_by_cat.get(item.category, Decimal("0")) + amt_dec
+                )
+            else:
+                estimated_by_cat[item.category] = (
+                    estimated_by_cat.get(item.category, Decimal("0")) + amt_dec
+                )
             if item.category not in meta_by_cat:
                 meta_by_cat[item.category] = item
             if item.note:
@@ -437,12 +594,38 @@ class BudgetAggregationService:
             if label not in missing_labels:
                 missing_labels.append(label)
 
+        if require_local_transport and CanonicalBudgetCategory.LOCAL_TRANSPORT not in totals_by_cat:
+            label = CATEGORY_DISPLAY_NAMES[CanonicalBudgetCategory.LOCAL_TRANSPORT]
+            if label not in missing_labels:
+                missing_labels.append(label)
+
+        if require_activities and CanonicalBudgetCategory.ACTIVITIES not in totals_by_cat:
+            label = CATEGORY_DISPLAY_NAMES[CanonicalBudgetCategory.ACTIVITIES]
+            if label not in missing_labels:
+                missing_labels.append(label)
+
         if CanonicalBudgetCategory.FOOD not in totals_by_cat:
             label = CATEGORY_DISPLAY_NAMES[CanonicalBudgetCategory.FOOD]
             if label not in missing_labels:
                 missing_labels.append(label)
 
-        grand_total = round(sum(totals_by_cat.values()), 2)
+        unconverted_labels = [
+            CATEGORY_DISPLAY_NAMES[c]
+            for c in sorted(unconverted_cats, key=lambda cat: cat.value)
+        ]
+
+        grand_total_dec = sum(totals_by_cat.values(), Decimal("0")).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        verified_sub_dec = sum(verified_by_cat.values(), Decimal("0")).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        estimated_sub_dec = sum(estimated_by_cat.values(), Decimal("0")).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        grand_total = float(grand_total_dec)
+        verified_subtotal = float(verified_sub_dec)
+        estimated_subtotal = float(estimated_sub_dec)
 
         # Determine completeness status
         major_missing = (
@@ -450,7 +633,7 @@ class BudgetAggregationService:
             or (require_arrival_transport and CanonicalBudgetCategory.FLIGHTS not in totals_by_cat)
             or (CanonicalBudgetCategory.FOOD not in totals_by_cat)
         )
-        if major_missing or unconverted:
+        if major_missing or unconverted or has_stale_fx:
             completeness = "incomplete"
         elif missing_labels:
             completeness = "partial"
@@ -464,22 +647,25 @@ class BudgetAggregationService:
         assumptions: list[str] = []
 
         for cat in CanonicalBudgetCategory:
-            amt = totals_by_cat.get(cat)
+            amt_dec = totals_by_cat.get(cat)
+            cat_unconverted = cat in unconverted_cats and amt_dec is None
             cat_missing = (
                 cat in missing_by_cat
+                or cat_unconverted
                 or (
                     cat == CanonicalBudgetCategory.ACCOMMODATION
                     and require_accommodation
-                    and amt is None
+                    and amt_dec is None
                 )
-                or (cat == CanonicalBudgetCategory.FOOD and amt is None)
+                or (cat == CanonicalBudgetCategory.FOOD and amt_dec is None)
             )
-            if amt is None and not cat_missing:
+            if amt_dec is None and not cat_missing:
                 continue
-            val = amt or 0.0
+            val = float(amt_dec) if amt_dec is not None else 0.0
             pct = (val / grand_total) * 100.0 if grand_total > 0 else 0.0
             cat_note = "; ".join(dict.fromkeys(notes_by_cat.get(cat, []))) or None
             rep = meta_by_cat.get(cat)
+            fx_meta = cat_fx_info.get(cat) or {}
             if rep is not None:
                 if rep.nights is not None and sample_nights is None:
                     sample_nights = rep.nights
@@ -487,6 +673,11 @@ class BudgetAggregationService:
                     sample_rooms = rep.rooms
                 if rep.assumption_note and rep.assumption_note not in assumptions:
                     assumptions.append(rep.assumption_note)
+            cat_is_est = (
+                estimated_by_cat.get(cat, Decimal("0")) > Decimal("0")
+                or bool(fx_meta)
+                or (rep.is_estimated if rep else True)
+            )
             breakdown.append(
                 BudgetCategoryTotal(
                     category=CATEGORY_DISPLAY_NAMES[cat],
@@ -509,11 +700,32 @@ class BudgetAggregationService:
                     ),
                     assumption_note=rep.assumption_note if rep else None,
                     is_missing=cat_missing,
+                    is_estimated=cat_is_est,
                     note=cat_note,
+                    original_amount=fx_meta.get(
+                        "original_amount", rep.original_amount if rep else None
+                    ),
+                    original_currency=fx_meta.get(
+                        "original_currency", rep.original_currency if rep else None
+                    ),
+                    converted_amount=fx_meta.get("converted_amount"),
+                    fx_rate=fx_meta.get("fx_rate", rep.fx_rate if rep else None),
+                    fx_rate_date=fx_meta.get("fx_rate_date", rep.fx_rate_date if rep else None),
+                    fx_provider=fx_meta.get("fx_provider", rep.fx_provider if rep else None),
+                    conversion_status=fx_meta.get(
+                        "conversion_status", rep.conversion_status if rep else "not_needed"
+                    ),
+                    source_ids=rep.source_ids if rep else (),
+                    source_url=rep.source_url if rep else None,
                 )
             )
 
         per_person_est = round(grand_total / travellers_count, 2) if grand_total > 0 else 0.0
+        fx_rates_used = list(fx_rates_used_map.values())
+        fx_disclaimer = (
+            FX_INDICATIVE_DISCLAIMER if (fx_rates_used or unconverted or has_stale_fx) else None
+        )
+        unconverted_floats = {k: float(v) for k, v in unconverted.items()}
 
         # Evaluate against stated budget
         effective_limit = budget_limit
@@ -521,17 +733,35 @@ class BudgetAggregationService:
             effective_limit = effective_limit * travellers_count
 
         if effective_limit is None or effective_limit <= 0:
-            if completeness == "incomplete":
+            if unconverted:
+                explanation = (
+                    f"Partial estimated spending is {grand_total:,.0f} {currency}; "
+                    f"unconverted foreign expenses remain ({', '.join(unconverted_labels)})."
+                )
+                fit_status = "conversion_unavailable"
+            elif has_stale_fx:
+                explanation = (
+                    f"Estimated total is {grand_total:,.0f} {currency} using stale exchange rates "
+                    "older than 5 days; verify live pricing."
+                )
+                fit_status = "stale_fx"
+            elif missing_labels:
                 missing_str = ", ".join(missing_labels)
                 explanation = (
                     f"Partial estimated spending is {grand_total:,.0f} {currency} across "
                     f"{days_count} day(s) for {travellers_count} traveler(s). "
                     f"Missing or unverified: {missing_str}."
                 )
+                fit_status = "incomplete_estimate"
             else:
                 explanation = (
                     f"Estimated total trip spending is {grand_total:,.0f} {currency} across "
                     f"{days_count} day(s) for {travellers_count} traveler(s)."
+                )
+                fit_status = (
+                    "within_budget"
+                    if verified_subtotal > 0 and estimated_subtotal == 0
+                    else "estimated_within_budget"
                 )
             return BudgetAnalysis(
                 total_cost=grand_total,
@@ -548,10 +778,18 @@ class BudgetAggregationService:
                 completeness_status=completeness,
                 missing_categories=missing_labels,
                 remaining_budget=None,
-                unconverted_currencies=unconverted,
+                unconverted_currencies=unconverted_floats,
                 breakdown=breakdown,
                 suggestions=[],
                 explanation=explanation,
+                verified_subtotal=verified_subtotal,
+                estimated_subtotal=estimated_subtotal,
+                unpriced_categories=missing_labels,
+                unconverted_categories=unconverted_labels,
+                has_stale_fx=has_stale_fx,
+                budget_fit_status=fit_status,
+                fx_disclaimer=fx_disclaimer,
+                fx_rates_used=fx_rates_used,
             )
 
         deviation = round(grand_total - effective_limit, 2)
@@ -561,30 +799,57 @@ class BudgetAggregationService:
         if deviation > 0:
             is_within: bool | None = False
             remaining: float | None = None
+            fit_status = "over_budget"
             explanation = (
-                f"Estimated cost ({grand_total:,.0f} {currency}) exceeds your target budget "
+                f"Known estimated cost ({grand_total:,.0f} {currency}) exceeds your target budget "
                 f"({effective_limit:,.0f} {currency}) by approximately {deviation:,.0f} {currency} "
                 f"(+{dev_pct:.1f}%)."
             )
             if missing_labels:
                 explanation += f" Note: {', '.join(missing_labels)} remain unpriced."
             suggestions = cls._build_savings_suggestions(
-                totals_by_cat=totals_by_cat, effective_limit=effective_limit
+                totals_by_cat={k: float(v) for k, v in totals_by_cat.items()},
+                effective_limit=effective_limit,
             )
-        elif completeness == "incomplete":
-            # Never claim "within budget" or show a misleading buffer when major items are missing!
+        elif unconverted:
             is_within = None
             remaining = None
+            fit_status = "conversion_unavailable"
+            explanation = (
+                f"Partial estimate ({grand_total:,.0f} {currency}) excludes unconverted foreign "
+                f"items ({', '.join(unconverted_labels)}). Budget fit cannot be confirmed."
+            )
+        elif has_stale_fx:
+            is_within = None
+            remaining = None
+            fit_status = "stale_fx"
+            explanation = (
+                f"Estimated cost ({grand_total:,.0f} {currency}) relies on exchange rates older "
+                "than 5 days. Verify live rates before confirming budget fit."
+            )
+        elif major_missing or missing_labels:
+            # Strict rule: never report "within budget" while material categories are unpriced!
+            is_within = None
+            remaining = None
+            fit_status = "incomplete_estimate"
             missing_str = ", ".join(missing_labels)
             explanation = (
                 f"Partial estimate ({grand_total:,.0f} {currency}) is incomplete — "
-                f"missing {missing_str}. Budget fit cannot be confirmed until all major expenses "
-                f"are estimated."
+                f"unpriced categories remain: {missing_str}. Budget fit cannot be confirmed yet."
             )
         else:
             is_within = True
             remaining = round(abs(deviation), 2)
-            qualifier = " (some minor entry fees unverified)" if missing_labels else ""
+            fit_status = (
+                "within_budget"
+                if (verified_subtotal > 0 and estimated_subtotal == 0)
+                else "estimated_within_budget"
+            )
+            qualifier = (
+                " (verified pricing)"
+                if fit_status == "within_budget"
+                else " (based on research estimates)"
+            )
             explanation = (
                 f"Estimated cost ({grand_total:,.0f} {currency}) is within your budget of "
                 f"{effective_limit:,.0f} {currency}{qualifier}, leaving approximately "
@@ -606,10 +871,18 @@ class BudgetAggregationService:
             completeness_status=completeness,
             missing_categories=missing_labels,
             remaining_budget=remaining,
-            unconverted_currencies=unconverted,
+            unconverted_currencies=unconverted_floats,
             breakdown=breakdown,
             suggestions=suggestions,
             explanation=explanation,
+            verified_subtotal=verified_subtotal,
+            estimated_subtotal=estimated_subtotal,
+            unpriced_categories=missing_labels,
+            unconverted_categories=unconverted_labels,
+            has_stale_fx=has_stale_fx,
+            budget_fit_status=fit_status,
+            fx_disclaimer=fx_disclaimer,
+            fx_rates_used=fx_rates_used,
         )
 
     @staticmethod
@@ -670,6 +943,7 @@ def resolve_hotel_line_item(
     hotels: list[dict[str, Any]],
     stay: StayParameters,
     primary_currency: str | None,
+    fx_rates: FXRateTable | None = None,
 ) -> tuple[BudgetLineItem | None, str | None]:
     """Select at most one hotel option and compute its stay total once using StayParameters."""
     priced_hotels = [
@@ -678,21 +952,29 @@ def resolve_hotel_line_item(
         if h.get("price_per_night") is not None
         and str(h.get("price_scope") or "per_room_per_night").lower()
         not in ("unknown", "unverified")
-        and (
-            not primary_currency
-            or not h.get("currency")
-            or str(h.get("currency")).upper() == primary_currency.upper()
-        )
     ]
     if not priced_hotels:
         return None, None
 
+    def _comparable_nightly(hotel: dict[str, Any]) -> float:
+        amt = float(hotel["price_per_night"])
+        curr = str(hotel.get("currency") or primary_currency or "").upper()
+        if not primary_currency or not curr or curr == primary_currency.upper():
+            return amt
+        if fx_rates is not None:
+            conv = fx_rates.convert(amt, curr, primary_currency)
+            if conv.converted_amount is not None:
+                return float(conv.converted_amount)
+        return float("inf")
+
     selected_hotel = next((h for h in priced_hotels if h.get("is_selected")), None)
     is_selected = selected_hotel is not None
     if selected_hotel is None:
-        budget_fit = [h for h in priced_hotels if h.get("matches_budget") is True]
-        pool = budget_fit or priced_hotels
-        selected_hotel = min(pool, key=lambda h: float(h["price_per_night"]))
+        convertible = [h for h in priced_hotels if _comparable_nightly(h) < float("inf")]
+        candidates = convertible or priced_hotels
+        budget_fit = [h for h in candidates if h.get("matches_budget") is True]
+        pool = budget_fit or candidates
+        selected_hotel = min(pool, key=_comparable_nightly)
 
     hotel_currency = (str(selected_hotel.get("currency") or primary_currency or "USD")).upper()
     nightly = float(selected_hotel["price_per_night"])
@@ -773,6 +1055,11 @@ def resolve_hotel_line_item(
             note=f"{selection_kind}: {selected_hotel.get('name')} ({calc_label or ''}).".replace(
                 " ()", ""
             ),
+            original_amount=hotel_total,
+            original_currency=hotel_currency,
+            source_ids=tuple(str(s) for s in (selected_hotel.get("source_ids") or ()) if s)[:4],
+            source_url=selected_hotel.get("listing_url")
+            or next((str(u) for u in (selected_hotel.get("source_urls") or ()) if u), None),
         ),
         selection_note,
     )
@@ -783,6 +1070,7 @@ def resolve_route_line_item(
     routes: list[dict[str, Any]],
     stay: StayParameters,
     primary_currency: str | None,
+    fx_rates: FXRateTable | None = None,
 ) -> tuple[BudgetLineItem | None, str | None]:
     """Select at most one intercity route option and normalize its fare once."""
     priced_routes = [
@@ -790,19 +1078,27 @@ def resolve_route_line_item(
         for r in routes
         if r.get("price_amount") is not None
         and str(r.get("price_scope") or "round_trip").lower() not in ("unknown", "unverified")
-        and (
-            not primary_currency
-            or not r.get("price_currency")
-            or str(r.get("price_currency")).upper() == primary_currency.upper()
-        )
     ]
     if not priced_routes:
         return None, None
 
+    def _comparable_fare(route: dict[str, Any]) -> float:
+        amt = float(route["price_amount"])
+        curr = str(route.get("price_currency") or primary_currency or "").upper()
+        if not primary_currency or not curr or curr == primary_currency.upper():
+            return amt
+        if fx_rates is not None:
+            conv = fx_rates.convert(amt, curr, primary_currency)
+            if conv.converted_amount is not None:
+                return float(conv.converted_amount)
+        return float("inf")
+
     selected_route = next((r for r in priced_routes if r.get("is_selected")), None)
     is_selected = selected_route is not None
     if selected_route is None:
-        selected_route = min(priced_routes, key=lambda r: float(r["price_amount"]))
+        convertible = [r for r in priced_routes if _comparable_fare(r) < float("inf")]
+        pool = convertible or priced_routes
+        selected_route = min(pool, key=_comparable_fare)
 
     route_curr = (str(selected_route.get("price_currency") or primary_currency or "USD")).upper()
     fare = float(selected_route["price_amount"])
@@ -856,6 +1152,11 @@ def resolve_route_line_item(
             is_missing=False,
             is_estimated=(src != "verified" and src != "user_entered"),
             note=f"{mode}: {dep_loc} -> {arr_loc}".strip(),
+            original_amount=route_total,
+            original_currency=route_curr,
+            source_ids=tuple(str(s) for s in (selected_route.get("source_ids") or ()) if s)[:4],
+            source_url=selected_route.get("listing_url")
+            or next((str(u) for u in (selected_route.get("source_urls") or ()) if u), None),
         ),
         selection_note,
     )
@@ -871,6 +1172,7 @@ def reconcile_macro_budget_items(
     skip_activities: bool = False,
     allow_routes_without_origin: bool = True,
     departure_location: str | None = None,
+    fx_rates: FXRateTable | None = None,
 ) -> tuple[list[BudgetLineItem], list[str], set[CanonicalBudgetCategory]]:
     """Shared Research & Itinerary resolver eliminating double-counting and double-multiplication.
 
@@ -886,6 +1188,7 @@ def reconcile_macro_budget_items(
         hotels=hotels,
         stay=stay,
         primary_currency=primary_currency,
+        fx_rates=fx_rates,
     )
     chosen_route: BudgetLineItem | None = None
     route_sel_note: str | None = None
@@ -894,6 +1197,7 @@ def reconcile_macro_budget_items(
             routes=routes,
             stay=stay,
             primary_currency=primary_currency,
+            fx_rates=fx_rates,
         )
 
     has_explicit_hotel = any(h.get("is_selected") for h in hotels)
@@ -1033,6 +1337,14 @@ def reconcile_macro_budget_items(
                 is_missing=is_missing,
                 is_estimated=src_val not in ("verified", "user_entered"),
                 note=raw.get("note"),
+                original_amount=(
+                    float(raw["original_amount"])
+                    if raw.get("original_amount") is not None
+                    else (None if is_missing else norm_total)
+                ),
+                original_currency=str(raw.get("original_currency") or item_curr).upper(),
+                source_ids=tuple(str(s) for s in (raw.get("source_ids") or ()) if s)[:4],
+                source_url=str(raw["source_url"]) if raw.get("source_url") else None,
             )
         )
 
@@ -1074,6 +1386,7 @@ class SoftBudgetOptimizer:
         constraints: PlanningConstraints,
         *,
         research_data: dict[str, Any] | None = None,
+        fx_rates: FXRateTable | None = None,
     ) -> tuple[float, BudgetAnalysis]:
         """Reconcile scheduled itinerary items with researched travel/stay/food costs."""
         currency = (constraints.budget_currency or plan.currency or "USD").upper()
@@ -1097,13 +1410,14 @@ class SoftBudgetOptimizer:
             routes = list((research_data.get("transportation") or {}).get("routes") or [])
             macro_items, _, priced_cats = reconcile_macro_budget_items(
                 stay=stay,
-                primary_currency=macro_currency,
+                primary_currency=currency or macro_currency,
                 raw_breakdown=list(budget_block.get("breakdown") or []),
                 hotels=hotels,
                 routes=routes,
                 skip_activities=True,
                 allow_routes_without_origin=False,
                 departure_location=constraints.departure_location,
+                fx_rates=fx_rates,
             )
             line_items.extend(macro_items)
 
@@ -1113,10 +1427,8 @@ class SoftBudgetOptimizer:
 
         # 2. Aggregate scheduled itinerary activities, meals, and transfers
         unknown_activity_costs: list[str] = []
-        scheduled_meals_sum = 0.0
-        scheduled_meals_has_price = False
-        scheduled_transit_sum = 0.0
-        scheduled_transit_has_price = False
+        scheduled_meals_by_curr: dict[str, Decimal] = {}
+        scheduled_transit_by_curr: dict[str, Decimal] = {}
 
         for day in plan.days:
             for act in day.activities:
@@ -1127,13 +1439,17 @@ class SoftBudgetOptimizer:
                 is_excursion = bool(act.metadata.get("is_excursion"))
 
                 if is_meal:
-                    if cost is not None and cost > 0 and act_curr == currency:
-                        scheduled_meals_sum += cost * stay.travellers
-                        scheduled_meals_has_price = True
+                    if cost is not None and cost > 0:
+                        scheduled_meals_by_curr[act_curr] = (
+                            scheduled_meals_by_curr.get(act_curr, Decimal("0"))
+                            + Decimal(str(cost)) * Decimal(stay.travellers)
+                        )
                 elif is_transport:
-                    if cost is not None and cost > 0 and act_curr == currency:
-                        scheduled_transit_sum += cost
-                        scheduled_transit_has_price = True
+                    if cost is not None and cost > 0:
+                        scheduled_transit_by_curr[act_curr] = (
+                            scheduled_transit_by_curr.get(act_curr, Decimal("0"))
+                            + Decimal(str(cost))
+                        )
                 elif act.activity_type in ("activity", "attraction", "relaxation", "custom"):
                     if cost is None:
                         if not act.metadata.get("is_free_assumption"):
@@ -1144,12 +1460,17 @@ class SoftBudgetOptimizer:
                             if is_excursion
                             else CanonicalBudgetCategory.ACTIVITIES
                         )
+                        total_act = float(
+                            (Decimal(str(cost)) * Decimal(stay.travellers)).quantize(
+                                Decimal("0.01"), rounding=ROUND_HALF_UP
+                            )
+                        )
                         line_items.append(
                             BudgetLineItem(
                                 category=cat,
                                 label=act.title,
                                 unit_amount=cost,
-                                total_amount=round(cost * stay.travellers, 2),
+                                total_amount=total_act,
                                 currency=act_curr,
                                 scope="fixed_total",
                                 pricing_basis="per_person",
@@ -1162,23 +1483,29 @@ class SoftBudgetOptimizer:
                                     stay=stay,
                                 ),
                                 is_missing=False,
+                                original_amount=total_act,
+                                original_currency=act_curr,
                             )
                         )
 
         # Ensure food and local transport aren't double-counted if Research already estimated them
         if not research_has_food:
-            if scheduled_meals_has_price:
-                line_items.append(
-                    BudgetLineItem(
-                        category=CanonicalBudgetCategory.FOOD,
-                        label="Food & Dining",
-                        unit_amount=scheduled_meals_sum,
-                        total_amount=round(scheduled_meals_sum, 2),
-                        currency=currency,
-                        scope="fixed_total",
-                        pricing_basis="fixed_total",
+            if scheduled_meals_by_curr:
+                for m_curr, m_sum in scheduled_meals_by_curr.items():
+                    amt = float(m_sum.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+                    line_items.append(
+                        BudgetLineItem(
+                            category=CanonicalBudgetCategory.FOOD,
+                            label="Food & Dining",
+                            unit_amount=amt,
+                            total_amount=amt,
+                            currency=m_curr,
+                            scope="fixed_total",
+                            pricing_basis="fixed_total",
+                            original_amount=amt,
+                            original_currency=m_curr,
+                        )
                     )
-                )
             elif self.daily_meal_estimate_usd is not None and currency == "USD":
                 meal_total = round(self.daily_meal_estimate_usd * stay.days * stay.travellers, 2)
                 line_items.append(
@@ -1208,18 +1535,22 @@ class SoftBudgetOptimizer:
                 )
 
         if not research_has_local_transport:
-            if scheduled_transit_has_price:
-                line_items.append(
-                    BudgetLineItem(
-                        category=CanonicalBudgetCategory.LOCAL_TRANSPORT,
-                        label="Local Transport",
-                        unit_amount=scheduled_transit_sum,
-                        total_amount=round(scheduled_transit_sum, 2),
-                        currency=currency,
-                        scope="fixed_total",
-                        pricing_basis="fixed_total",
+            if scheduled_transit_by_curr:
+                for t_curr, t_sum in scheduled_transit_by_curr.items():
+                    amt = float(t_sum.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+                    line_items.append(
+                        BudgetLineItem(
+                            category=CanonicalBudgetCategory.LOCAL_TRANSPORT,
+                            label="Local Transport",
+                            unit_amount=amt,
+                            total_amount=amt,
+                            currency=t_curr,
+                            scope="fixed_total",
+                            pricing_basis="fixed_total",
+                            original_amount=amt,
+                            original_currency=t_curr,
+                        )
                     )
-                )
             elif self.daily_transit_estimate_usd is not None and currency == "USD":
                 transit_total = round(
                     self.daily_transit_estimate_usd * stay.days * stay.travellers, 2
@@ -1254,6 +1585,11 @@ class SoftBudgetOptimizer:
                 )
             )
 
+        require_accommodation = (
+            stay.days > 1
+            or (constraints.duration_nights or 0) >= 1
+            or bool(constraints.preferred_area)
+        )
         require_flights = bool(constraints.departure_location and not research_has_flights)
         analysis = BudgetAggregationService.aggregate(
             line_items=line_items,
@@ -1262,9 +1598,10 @@ class SoftBudgetOptimizer:
             budget_basis=constraints.budget_basis,
             days=stay.days,
             travellers=stay.travellers,
-            require_accommodation=True,
+            require_accommodation=require_accommodation,
             require_arrival_transport=require_flights
             or bool(research_data and constraints.departure_location),
+            fx_rates=fx_rates,
         )
         return analysis.total_cost, analysis
 

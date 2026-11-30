@@ -596,6 +596,7 @@ def merge_requirements(
 ) -> TripRequirements:
     data = current.model_dump()
     normalized = update if isinstance(update, dict) else normalize_update(update)
+    old_dest = (current.destination or "").strip().casefold()
 
     for field, value in normalized.items():
         if value is None:
@@ -638,14 +639,24 @@ def merge_requirements(
             else:
                 existing_values = data.get(field) or []
                 data[field] = list(dict.fromkeys([*existing_values, *value]))
+        elif field == "confirmed_destinations":
+            data[field] = _clean_list(value) or []
         else:
             data[field] = value
+
+    new_dest = (data.get("destination") or "").strip().casefold()
+    if new_dest != old_dest:
+        if "confirmed_destinations" not in normalized:
+            data["confirmed_destinations"] = None
+        if "destination_scope_mode" not in normalized:
+            data["destination_scope_mode"] = None
 
     return TripRequirements.model_validate(data)
 
 
 def apply_patch(current: TripRequirements, patch: RequirementsPatch) -> TripRequirements:
     data = current.model_dump()
+    old_dest = (current.destination or "").strip().casefold()
     for field in patch.model_fields_set:
         value = getattr(patch, field)
         if field == "duration_days":
@@ -662,7 +673,7 @@ def apply_patch(current: TripRequirements, patch: RequirementsPatch) -> TripRequ
         elif field == "travel_dates":
             normalized = _normalize_travel_dates(value) if value is not None else None
             data[field] = normalized.model_dump() if normalized else None
-        elif field in {"interests", "special_requirements"}:
+        elif field in {"interests", "special_requirements", "confirmed_destinations"}:
             data[field] = _clean_list(value) if value is not None else None
         elif field in {
             "destination",
@@ -674,6 +685,12 @@ def apply_patch(current: TripRequirements, patch: RequirementsPatch) -> TripRequ
             data[field] = _clean_text(value, max_length=max_length)
         else:
             data[field] = value
+    new_dest = (data.get("destination") or "").strip().casefold()
+    if new_dest != old_dest:
+        if "confirmed_destinations" not in patch.model_fields_set:
+            data["confirmed_destinations"] = None
+        if "destination_scope_mode" not in patch.model_fields_set:
+            data["destination_scope_mode"] = None
     return TripRequirements.model_validate(data)
 
 
