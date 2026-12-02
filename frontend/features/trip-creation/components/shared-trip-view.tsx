@@ -204,9 +204,7 @@ function BreakdownList({
   return (
     <ItemGroup className="gap-2">
       {items.map((item) => {
-        const basis = formatPricingBasisLabel(
-          item.pricing_basis ?? item.scope
-        );
+        const basis = formatPricingBasisLabel(item.pricing_basis ?? item.scope);
         const source = formatPriceSourceLabel(item.price_source);
         const targetCurr = item.currency ?? defaultCurrency;
         const origStr =
@@ -337,7 +335,7 @@ export function SharedTripView({
       <header className="border-border bg-background/90 sticky top-0 z-20 border-b backdrop-blur-md">
         <div className="mx-auto flex max-w-4xl items-center justify-between gap-3 px-4 py-3">
           <div className="flex items-center gap-2.5">
-            <div className="bg-accent flex size-8 items-center justify-center rounded-xl text-white">
+            <div className="bg-accent flex size-8 items-center justify-center rounded-full text-white">
               <Compass size={17} />
             </div>
             <div>
@@ -408,10 +406,7 @@ export function SharedTripView({
                         {data.itinerary?.title || data.overview.display_name}
                       </span>
                       {data.overview.destination_hierarchy?.location_type && (
-                        <Badge
-                          variant="outline"
-                          className="text-xs capitalize"
-                        >
+                        <Badge variant="outline" className="text-xs capitalize">
                           {data.overview.destination_hierarchy.location_type}
                         </Badge>
                       )}
@@ -422,7 +417,8 @@ export function SharedTripView({
                         ? ` · Departing from ${data.overview.departure_location}`
                         : ''}
                     </p>
-                    {(data.overview.confirmed_destinations?.length ?? 0) > 0 && (
+                    {(data.overview.confirmed_destinations?.length ?? 0) >
+                      0 && (
                       <div className="mt-2 flex flex-wrap items-center gap-1.5">
                         <span className="text-muted-foreground text-xs">
                           Confirmed stops:
@@ -615,8 +611,8 @@ export function SharedTripView({
                             )}`}
                           {(data.itinerary.budget_analysis.verified_subtotal ??
                             0) > 0 &&
-                            (data.itinerary.budget_analysis.estimated_subtotal ??
-                              0) > 0 &&
+                            (data.itinerary.budget_analysis
+                              .estimated_subtotal ?? 0) > 0 &&
                             ' · '}
                           {(data.itinerary.budget_analysis.estimated_subtotal ??
                             0) > 0 &&
@@ -631,7 +627,9 @@ export function SharedTripView({
                         ?.length ?? 0) > 0 && (
                         <Alert>
                           <AlertTriangle className="size-4" />
-                          <AlertTitle>Unconverted currency categories</AlertTitle>
+                          <AlertTitle>
+                            Unconverted currency categories
+                          </AlertTitle>
                           <AlertDescription className="text-xs">
                             FX rates unavailable for:{' '}
                             {data.itinerary.budget_analysis.unconverted_categories?.join(
@@ -724,7 +722,9 @@ export function SharedTripView({
                         0 && (
                         <Alert>
                           <AlertTriangle className="size-4" />
-                          <AlertTitle>Unconverted currency categories</AlertTitle>
+                          <AlertTitle>
+                            Unconverted currency categories
+                          </AlertTitle>
                           <AlertDescription className="text-xs">
                             FX rates unavailable for:{' '}
                             {data.budget.unconverted_categories?.join(', ')}.
@@ -1013,10 +1013,7 @@ export function SharedTripView({
                                     act.location_address) && (
                                     <p className="text-muted-foreground flex items-center gap-1 text-xs">
                                       <MapPin className="size-3" />
-                                      {[
-                                        act.location_name,
-                                        act.location_address,
-                                      ]
+                                      {[act.location_name, act.location_address]
                                         .filter(Boolean)
                                         .join(' — ')}
                                     </p>
@@ -1295,7 +1292,10 @@ export function SharedTripView({
                         const safeUrl = sanitizeCitationUrl(src.url);
                         const num = src.citation_number ?? idx + 1;
                         return (
-                          <li key={src.id ?? `${num}-${src.url}`} className="truncate">
+                          <li
+                            key={src.id ?? `${num}-${src.url}`}
+                            className="truncate"
+                          >
                             <span className="text-muted-foreground mr-1.5 font-mono text-[11px]">
                               [{num}]
                             </span>
@@ -1312,7 +1312,8 @@ export function SharedTripView({
                               <span>{src.title}</span>
                             )}{' '}
                             <span className="text-muted-foreground">
-                              ({src.publisher ?? src.domain} · {src.verification})
+                              ({src.publisher ?? src.domain} ·{' '}
+                              {src.verification})
                             </span>
                           </li>
                         );

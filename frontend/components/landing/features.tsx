@@ -1,29 +1,48 @@
-import { Wallet, MapPin, CalendarDays, SlidersHorizontal } from 'lucide-react';
+import {
+  CalendarDays,
+  KeyRound,
+  MapPin,
+  Share2,
+  TicketCheck,
+  Wallet,
+} from 'lucide-react';
 
 const features = [
   {
     icon: MapPin,
-    title: 'Discover places that fit you',
+    title: 'Curated places & dining',
     description:
-      'Explore destinations and attractions based on your interests, travel style, and budget.',
+      'Mark must-visit attractions, skip what does not fit, and browse restaurants tagged by meal suitability, area, and budget tier.',
   },
   {
     icon: CalendarDays,
-    title: 'Build a thoughtful itinerary',
+    title: 'Geography-aware itineraries',
     description:
-      'Organize experiences into practical day-wise plans, with time to explore.',
+      'Distinguishes country vs. city scope, anchors daily routes to your selected hotel, and supports checkpoints and diffed AI edit proposals.',
   },
   {
     icon: Wallet,
-    title: 'Understand your travel budget',
+    title: 'Multi-currency FX budgets',
     description:
-      'See estimated expenses by category and understand where your money may go.',
+      'Converts local prices into your target currency with cached Frankfurter rates while separating verified quotes from indicative estimates.',
   },
   {
-    icon: SlidersHorizontal,
-    title: 'Stay in control',
+    icon: TicketCheck,
+    title: 'Booking readiness hygiene',
     description:
-      "Choose must-visit places, exclude what doesn't interest you, and refine plans through conversation.",
+      'Tracks stays, flights, rail, airport transfers, and tickets cleanly while keeping informational articles out of booking buttons.',
+  },
+  {
+    icon: Share2,
+    title: 'Read-only shares & PDF briefs',
+    description:
+      'Create revocable public share links and export 7-section printable PDFs carrying inline [n] citations without private booking notes.',
+  },
+  {
+    icon: KeyRound,
+    title: 'Guest access & BYOK keys',
+    description:
+      'Start planning as a guest, create an account to manage your trips, and optionally connect your own AI provider keys for greater control.',
   },
 ];
 
@@ -32,17 +51,17 @@ export function FeatureSection() {
     <section id="features" className="section-spacing">
       <div className="container-shell">
         <div className="max-w-2xl">
-          <p className="eyebrow">MADE FOR YOUR KIND OF TRAVEL</p>
+          <p className="eyebrow">BUILT FOR REAL PLANNING</p>
           <h2 className="section-title mt-3">
-            Thoughtful planning. Without the overwhelm.
+            Thoughtful planning. Without the chaos.
           </h2>
           <p className="section-description">
-            Everything you need to shape a better trip, brought together in one
-            planning experience.
+            Everything you need to research destinations, weigh trade-offs, and
+            prepare bookings—all synchronized in one workspace.
           </p>
         </div>
 
-        <div className="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="mt-10 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
           {features.map((feature) => {
             const Icon = feature.icon;
 

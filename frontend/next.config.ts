@@ -19,6 +19,11 @@ const nextConfig: NextConfig = {
         hostname: 'commons.wikimedia.org',
         pathname: '/**',
       },
+      {
+        protocol: 'https',
+        hostname: 'images.unsplash.com',
+        pathname: '/**',
+      },
     ],
   },
   experimental: {

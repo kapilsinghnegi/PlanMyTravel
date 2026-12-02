@@ -567,7 +567,7 @@ export function MyTripsDashboard({
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
           <div className="flex items-center gap-3">
             <Link href="/" className="flex items-center gap-2.5">
-              <span className="bg-accent flex size-9 items-center justify-center rounded-xl text-white">
+              <span className="bg-accent flex size-9 items-center justify-center rounded-full text-white">
                 <Compass size={20} />
               </span>
               <span className="text-lg font-bold tracking-tight">
@@ -876,7 +876,7 @@ export function MyTripsDashboard({
                                 }
                               />
                             ) : (
-                              <div className="from-accent/15 via-accent/5 to-background flex h-full w-full items-center justify-center bg-gradient-to-br">
+                              <div className="from-accent/15 via-accent/5 to-background flex h-full w-full items-center justify-center bg-linear-to-br">
                                 <Compass size={34} className="text-accent/50" />
                               </div>
                             )}
@@ -908,7 +908,10 @@ export function MyTripsDashboard({
                                 >
                                   <MoreVertical size={15} />
                                 </DropdownMenuTrigger>
-                                <DropdownMenuContent align="end">
+                                <DropdownMenuContent
+                                  className="w-full"
+                                  align="end"
+                                >
                                   <DropdownMenuItem
                                     onClick={() => openEditDialog(trip)}
                                   >

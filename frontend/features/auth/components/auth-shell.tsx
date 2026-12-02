@@ -19,7 +19,7 @@ export function AuthShell({
       <div className={`w-full ${maxWidthClass} space-y-6`}>
         <div className="flex flex-col items-center text-center">
           <Link href="/" className="flex items-center gap-2.5">
-            <span className="bg-accent flex size-10 items-center justify-center rounded-xl text-white shadow-xs">
+            <span className="bg-accent flex size-10 items-center justify-center rounded-full text-white shadow-xs">
               <Compass size={22} />
             </span>
             <span className="text-xl font-bold tracking-tight">

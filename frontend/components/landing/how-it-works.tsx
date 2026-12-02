@@ -3,23 +3,23 @@ import { Compass, Map, Sparkles } from 'lucide-react';
 const steps = [
   {
     number: '01',
-    title: 'Tell us what you have in mind',
+    title: 'Shape your trip through conversation',
     description:
-      "Share your destination, budget, travel dates, interests, or simply describe the kind of experience you're looking for.",
+      'Share destination, duration, exact or flexible dates, departure city, travellers, and budget naturally—then adjust any field directly in Trip Details before confirming.',
     icon: Compass,
   },
   {
     number: '02',
-    title: 'Research and personalize',
+    title: 'Run durable, source-backed research',
     description:
-      'Explore destination insights, attractions, travel options, and estimated costs. Choose what matters most to you.',
+      'Background research gathers live web evidence for attractions, restaurants, hotel tiers, transport routes, and local costs with clickable [n] citations and per-category retries.',
     icon: Sparkles,
   },
   {
     number: '03',
-    title: 'Make the journey yours',
+    title: 'Build itineraries, budgets & checklists',
     description:
-      'Get a day-wise itinerary, useful travel links, and a budget breakdown you can save and take with you.',
+      'Generate balanced day-wise plans anchored to your selected stay, review FX-aware budget totals, track external bookings, share read-only links, or export a PDF.',
     icon: Map,
   },
 ];
@@ -31,11 +31,11 @@ export function HowItWorks() {
         <div className="mx-auto max-w-2xl text-center">
           <p className="eyebrow justify-center">SIMPLE BY DESIGN</p>
           <h2 className="section-title mt-3">
-            From first thought to final plan.
+            From first thought to structured plan.
           </h2>
           <p className="section-description">
-            A better way to plan a journey, with useful research and your
-            preferences at the center.
+            An organized planning flow with real web research, explicit user
+            confirmation, and zero booking guesswork.
           </p>
         </div>
 

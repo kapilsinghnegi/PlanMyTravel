@@ -88,7 +88,7 @@ export function AttractionReviewCard({
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
                 <Compass className="text-primary size-5 shrink-0" />
-                <CardTitle className="min-w-0 text-xl break-words">
+                <CardTitle className="min-w-0 text-xl wrap-break-word">
                   Curated Highlights for {destination}
                 </CardTitle>
               </div>

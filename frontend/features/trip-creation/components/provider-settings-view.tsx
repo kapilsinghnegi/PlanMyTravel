@@ -331,7 +331,7 @@ export function ProviderSettingsView() {
               <ArrowLeft className="size-5" />
             </button>
             <Link href="/my-trips" className="flex items-center gap-2">
-              <span className="bg-accent flex size-7 items-center justify-center rounded-lg text-white">
+              <span className="bg-accent flex size-7 items-center justify-center rounded-full text-white">
                 <Compass size={16} />
               </span>
               <span className="text-sm font-bold tracking-tight">

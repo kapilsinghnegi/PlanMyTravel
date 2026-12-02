@@ -149,7 +149,7 @@ export function TripSidebar({
             href="/my-trips"
             aria-label="PlanMyTravel My Trips"
             className={cn(
-              'bg-accent flex size-9 shrink-0 items-center justify-center rounded-xl text-white',
+              'bg-accent flex size-9 shrink-0 items-center justify-center rounded-full text-white',
               collapsed && 'lg:group-hover:hidden'
             )}
           >

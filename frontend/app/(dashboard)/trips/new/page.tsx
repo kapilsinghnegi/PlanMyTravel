@@ -100,7 +100,7 @@ export default function TripNewPage() {
   return (
     <div className="bg-background flex min-h-dvh flex-col items-center justify-center p-6">
       <div className="border-border bg-card w-full max-w-md space-y-5 rounded-2xl border p-6 text-center shadow-sm">
-        <div className="bg-accent mx-auto flex size-11 items-center justify-center rounded-xl text-white">
+        <div className="bg-accent mx-auto flex size-11 items-center justify-center rounded-full text-white">
           <Compass size={22} />
         </div>
         {error ? (
