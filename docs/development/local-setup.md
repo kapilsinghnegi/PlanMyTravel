@@ -65,7 +65,7 @@ npm install
 ```
 
 Edit `frontend/.env.local`:
-- `NEXT_PUBLIC_API_BASE_URL=http://localhost:8000/api/v1`
+- `NEXT_PUBLIC_API_BASE_URL=/api/v1` (same-origin proxy path) and `API_SERVER_URL=http://localhost:8000/api/v1` (server-only upstream; `next.config.ts` fails fast at startup without it). Alternatively set `NEXT_PUBLIC_API_BASE_URL=http://localhost:8000/api/v1` to call the backend directly in local development.
 - `NEON_AUTH_BASE_URL` — Your Neon Console Managed Auth URL (for `/login`, `/register`, and `/api/auth/*`)
 - `NEON_AUTH_COOKIE_SECRET` — Random cookie secret (32+ characters)
 
@@ -87,4 +87,4 @@ Open [http://localhost:3000](http://localhost:3000).
 - **CORS errors on API requests**: Confirm `CORS_ORIGINS` and `FRONTEND_URL` in `backend/.env` match `http://localhost:3000` (no trailing slash).
 - **Windows sandbox file locks during `next build`**: If Next.js reports transient `EPERM: mkdir` on `.next/`, rerun `npm run build -- --webpack`.
 
-_Last reviewed: 2026-12-08_
+_Last reviewed: 2026-12-11_

@@ -50,6 +50,8 @@ Useful worker flags:
 - `uv run python -m planmytravel.worker.main --check` — Validates DB, admin AI/search configuration, and BYOK encryption readiness without polling.
 - `uv run python -m planmytravel.worker.main --run-once` — Processes at most one pending research job and one pending itinerary job, runs checkpoint retention pruning, and exits.
 
+For production, the worker also runs as a Vercel Daemon (`planmytravel-worker` project, Root Directory `backend`, daemon declared in `vercel.toml` with root `.`, entrypoint `Dockerfile`, command `python -m planmytravel.worker.main`, one instance in one region). See [../docs/deployment/vercel-worker-daemon.md](../docs/deployment/vercel-worker-daemon.md) for exact project configuration, environment variables, lifecycle, and verification steps.
+
 Health endpoints:
 - `GET /health`
 - `GET /api/v1/health`

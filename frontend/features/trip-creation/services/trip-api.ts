@@ -1,3 +1,4 @@
+import { resolveApiBaseUrl } from '@/lib/api-base-url';
 import {
   clearAuthTokenCache,
   getAuthenticatedBearerToken,
@@ -57,9 +58,10 @@ import type {
 } from '../types/itinerary';
 import { mapItineraryJobResponse } from './itinerary-mapping';
 
-const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, '') ??
-  'http://localhost:8000/api/v1';
+// Production: same-origin '/api/v1' (proxied server-side by next.config.ts
+// rewrites to API_SERVER_URL) so guest cookies are first-party. An explicit
+// NEXT_PUBLIC_API_BASE_URL still wins when set.
+const API_BASE_URL = resolveApiBaseUrl(process.env.NEXT_PUBLIC_API_BASE_URL);
 
 const LEGACY_GUEST_SESSION_STORAGE_KEY = 'planmytravel:guest-session-id';
 const TRIP_STORAGE_KEY = 'planmytravel:trip-id';

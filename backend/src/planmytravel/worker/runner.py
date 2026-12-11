@@ -142,6 +142,40 @@ class LeaseLostError(Exception):
     """Raised when another worker or the reaper took ownership of a job."""
 
 
+def install_stop_signal_handlers(
+    stop: asyncio.Event,
+    *,
+    loop: asyncio.AbstractEventLoop | None = None,
+) -> None:
+    """Request a graceful stop on SIGINT/SIGTERM.
+
+    Handlers only set ``stop``: worker loops observe it, stop claiming new
+    jobs, drain in-flight work, and then let the caller close resources such
+    as the database engine. Falls back to :mod:`signal` on platforms without
+    event-loop signal support (e.g. Windows).
+    """
+    running_loop = loop if loop is not None else asyncio.get_running_loop()
+
+    def _request_stop() -> None:
+        if stop.is_set():
+            logger.warning("Shutdown already requested; waiting for in-flight jobs to drain")
+            return
+        stop.set()
+
+    def _on_signal(*_args: object) -> None:
+        with suppress(RuntimeError):
+            running_loop.call_soon_threadsafe(_request_stop)
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            running_loop.add_signal_handler(sig, _request_stop)
+        except (NotImplementedError, RuntimeError, ValueError):
+            try:
+                signal.signal(sig, _on_signal)
+            except (ValueError, OSError):
+                logger.debug("Could not install handler for signal %s", sig)
+
+
 class ResearchWorker:
     """Polls the durable queue and executes research outside request handlers."""
 
@@ -277,7 +311,7 @@ class ResearchWorker:
                 else:
                     await self._handle_failure(job.id, error)
             else:
-                # The lease was lost, the job was reaped, or shutdown was requested.
+                # The lease was lost or the job was reaped.
                 work.cancel()
                 await asyncio.gather(work, return_exceptions=True)
                 await self._release(job.id)
@@ -426,8 +460,10 @@ class ResearchWorker:
         interval = max(self.settings.research_lease_seconds / 3, 1.0)
         while True:
             await asyncio.sleep(interval)
-            if self._stop.is_set():
-                return
+            # Keep renewing while a stop drains this job so in-flight work can
+            # finish and persist its result. _process cancels this loop when
+            # the work completes; returning here only on a lost lease (below)
+            # is what makes _process cancel and release the job.
             async with self.session_factory() as session:
                 jobs = ResearchJobRepository(session)
                 renewed = await jobs.renew_lease(
@@ -721,15 +757,7 @@ class ResearchWorker:
         return f"{type(error).__name__}: {message}"[:MAX_ERROR_LENGTH]
 
     def _install_signal_handlers(self) -> None:
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            try:
-                loop.add_signal_handler(sig, self._stop.set)
-            except (NotImplementedError, RuntimeError, ValueError):
-                try:
-                    signal.signal(sig, lambda *_: loop.call_soon_threadsafe(self._stop.set))
-                except (ValueError, OSError):
-                    logger.debug("Could not install handler for signal %s", sig)
+        install_stop_signal_handlers(self._stop)
 
 
 class ResearchJobTimeoutError(Exception):
@@ -756,6 +784,8 @@ class ItineraryWorker:
     async def run(self, *, stop: asyncio.Event | None = None) -> None:
         if stop is not None:
             self._stop = stop
+        else:
+            self._install_signal_handlers()
 
         logger.info("Itinerary worker %s started", self.worker_id)
         stop_task = asyncio.create_task(self._stop.wait())
@@ -867,8 +897,10 @@ class ItineraryWorker:
         interval = max(self.settings.research_lease_seconds / 3, 1.0)
         while True:
             await asyncio.sleep(interval)
-            if self._stop.is_set():
-                return
+            # Keep renewing while a stop drains this job so in-flight work can
+            # finish. _process cancels this loop when the work completes;
+            # returning here only on a lost lease (below) is what makes
+            # _process cancel and release the job.
             async with self.session_factory() as session:
                 jobs = ItineraryJobRepository(session)
                 renewed = await jobs.renew_lease(
@@ -882,6 +914,9 @@ class ItineraryWorker:
                     "Itinerary worker %s lost its lease on job %s", self.worker_id, job_id
                 )
                 return
+
+    def _install_signal_handlers(self) -> None:
+        install_stop_signal_handlers(self._stop)
 
 
 def _preserve_selected_hotels_across_refresh(
@@ -932,4 +967,5 @@ __all__ = [
     "LeaseLostError",
     "ResearchJobTimeoutError",
     "ResearchWorker",
+    "install_stop_signal_handlers",
 ]

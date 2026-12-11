@@ -1,5 +1,13 @@
 import type { NextConfig } from 'next';
 
+import { normalizeApiServerUrl } from './lib/api-base-url';
+
+// Server-only upstream for the /api/v1 proxy rewrite below. Throws a clear
+// configuration error at startup when missing or malformed. Never expose
+// this value to the browser (no NEXT_PUBLIC_ prefix): browsers call the
+// same-origin /api/v1 path so guest cookies stay first-party.
+const apiServerUrl = normalizeApiServerUrl(process.env.API_SERVER_URL);
+
 const nextConfig: NextConfig = {
   /* config options here */
   images: {
@@ -39,16 +47,23 @@ const nextConfig: NextConfig = {
       },
     },
   },
+  async rewrites() {
+    // Proxy same-origin /api/v1/* browser requests to the backend server-side
+    // so Set-Cookie responses land under the frontend origin (first-party)
+    // instead of being rejected as third-party cookies on the Render domain.
+    return [
+      {
+        source: '/api/v1/:path*',
+        destination: `${apiServerUrl}/:path*`,
+      },
+    ];
+  },
   async headers() {
     const isProd = process.env.NODE_ENV === 'production';
-    const apiBase =
-      process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:8000/api/v1';
-    let apiOrigin = 'http://localhost:8000';
-    try {
-      apiOrigin = new URL(apiBase).origin;
-    } catch {
-      // keep default
-    }
+    // The browser API origin is now 'self' via the rewrite above; keep the
+    // upstream origin in connect-src as well to preserve prior CSP behavior
+    // for any direct server-side or future cross-origin fetches.
+    const apiOrigin = new URL(apiServerUrl).origin;
     const scriptSrc = isProd
       ? "script-src 'self' 'unsafe-inline'"
       : "script-src 'self' 'unsafe-inline' 'unsafe-eval'";

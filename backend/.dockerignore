@@ -1,0 +1,22 @@
+# Secrets and local environment files must never enter the build context.
+.env
+.env.*
+!.env.example
+
+# Local virtual environment and caches.
+.venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Not needed in the production worker image (the Dockerfile copies only
+# pyproject.toml, uv.lock, .python-version, README.md, and src/).
+tests/
+dist/
+build/
+*.egg-info/
+.git/
+.gitignore

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+from collections.abc import Sequence
 from contextlib import suppress
 
 from planmytravel.ai.graph.checkpointer import prune_checkpoints
@@ -12,8 +13,11 @@ from planmytravel.core.config import get_settings
 from planmytravel.core.logging import configure_logging
 from planmytravel.db.session import create_engine, create_session_factory
 from planmytravel.services.itinerary_execution import ItineraryExecutor
-from planmytravel.services.research_execution import ResearchExecutor
-from planmytravel.worker.runner import ItineraryWorker, ResearchWorker
+from planmytravel.worker.runner import (
+    ItineraryWorker,
+    ResearchWorker,
+    install_stop_signal_handlers,
+)
 
 
 async def run_worker(*, check_only: bool = False, run_once: bool = False) -> None:
@@ -27,7 +31,6 @@ async def run_worker(*, check_only: bool = False, run_once: bool = False) -> Non
         ttl_seconds=settings.tavily_cache_ttl_seconds,
         max_entries=settings.tavily_cache_max_entries,
     )
-    executor: ResearchExecutor | None = None
 
     try:
         if check_only:
@@ -94,19 +97,33 @@ async def run_worker(*, check_only: bool = False, run_once: bool = False) -> Non
                 print("No pending research or itinerary jobs found to process.")
         else:
             stop_event = asyncio.Event()
-            await asyncio.gather(
-                worker.run(stop=stop_event),
-                itinerary_worker.run(stop=stop_event),
-                _run_checkpoint_maintenance(
-                    session_factory=session_factory,
-                    settings=settings,
-                    stop=stop_event,
-                ),
+            install_stop_signal_handlers(stop_event)
+            await _await_workers(
+                [
+                    asyncio.create_task(worker.run(stop=stop_event)),
+                    asyncio.create_task(itinerary_worker.run(stop=stop_event)),
+                    asyncio.create_task(
+                        _run_checkpoint_maintenance(
+                            session_factory=session_factory,
+                            settings=settings,
+                            stop=stop_event,
+                        )
+                    ),
+                ],
+                stop_event,
             )
     finally:
-        if executor is not None:
-            await executor.aclose()
         await engine.dispose()
+
+
+async def _await_workers(tasks: Sequence[asyncio.Task[None]], stop_event: asyncio.Event) -> None:
+    """Wait for all worker loops, draining peers if one of them fails."""
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        stop_event.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 async def _run_checkpoint_maintenance(

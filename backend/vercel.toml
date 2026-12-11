@@ -1,0 +1,17 @@
+#:schema https://openapi.vercel.sh/vercel.json
+
+# PlanMyTravel worker daemon (separate Vercel project: planmytravel-worker,
+# Root Directory: backend). Daemon config reference:
+# https://vercel.com/docs/daemons/config-reference
+# root "." = this directory (backend/), which is the Dockerfile build context
+# (backend/.dockerignore applies). command replaces the image ENTRYPOINT/CMD
+# and is not run through a shell, hence the array form.
+[daemons.worker]
+root = "."
+entrypoint = "Dockerfile"
+command = ["python", "-m", "planmytravel.worker.main"]
+instances = { iad1 = 1 }
+# SIGTERM drain window before Vercel terminates the instance (default 30s).
+# Covers the default RESEARCH_JOB_TIMEOUT_SECONDS=300 drain; raise both
+# together if the job timeout env var is ever increased.
+terminationGracePeriodSeconds = 300

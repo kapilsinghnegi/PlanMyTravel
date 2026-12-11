@@ -35,6 +35,7 @@ Welcome to the PlanMyTravel technical and user documentation. Every guide reflec
 ## Deployment & Security
 
 - [Production Deployment](deployment/production-deployment.md) — Runtime validation, Neon configuration, CORS, CSP headers, and process topology
+- [Vercel Worker Daemon](deployment/vercel-worker-daemon.md) — `planmytravel-worker` Vercel Daemon project, Dockerfile, environment, lifecycle, and verification for the background worker
 - [Authentication & Data Protection](security/authentication-and-data-protection.md) — Neon Better Auth, guest sessions, CSRF, AES-256-GCM BYOK encryption, and share isolation
 
 ## User Guides

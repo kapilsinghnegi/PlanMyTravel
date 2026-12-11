@@ -8,7 +8,8 @@ All configuration values below are verified directly against `backend/src/planmy
 
 | Variable | Scope | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `NEXT_PUBLIC_API_BASE_URL` | **Public (browser)** | Yes | `http://localhost:8000/api/v1` | FastAPI base URL including `/api/v1`. Safe to expose to browser; used for API fetches & CSP `connect-src`. |
+| `NEXT_PUBLIC_API_BASE_URL` | **Public (browser)** | Yes (production) | `/api/v1` in production; `http://localhost:8000/api/v1` fallback in development when unset | Same-origin proxy path in production: browser requests go to `<frontend-origin>/api/v1/...` and `frontend/next.config.ts` rewrites them server-side to `API_SERVER_URL`, so guest-session cookies are first-party under the frontend origin. Safe to expose (it is just a path). An explicit absolute value still wins when set (e.g. local direct-backend development). |
+| `API_SERVER_URL` | **Server-only** | **Yes** | `""` (startup fails fast when missing) | Upstream FastAPI base URL including `/api/v1`, e.g. `https://<your-render-service>.onrender.com/api/v1` in production or `http://localhost:8000/api/v1` locally. Used only by the `next.config.ts` rewrite (`/api/v1/:path*` → `${API_SERVER_URL}/:path*`). **Never** prefix with `NEXT_PUBLIC_`. |
 | `NEON_AUTH_BASE_URL` | **Server-only** | Required for sign-in | `""` | Neon Managed Better Auth endpoint URL used by server `/api/auth/*` proxy (`lib/auth/server.ts`). Fallback alias: `BETTER_AUTH_URL`. |
 | `NEON_AUTH_COOKIE_SECRET` | **Server-only** | Required for sign-in | `""` | Cookie signing secret (minimum 32 chars) for Neon Better Auth session cookies. Fallback alias: `BETTER_AUTH_SECRET`. |
 
@@ -85,4 +86,4 @@ All configuration values below are verified directly against `backend/src/planmy
 | `RATE_LIMIT_ENABLED` / `RATE_LIMIT_BACKEND` / `REDIS_URL` | No | `true` / `postgres` / `""` | Distributed rate limiter configuration (`postgres` or `redis`) |
 | `RATE_LIMIT_CHAT_*`, `RATE_LIMIT_RESEARCH_*`, `RATE_LIMIT_ITINERARY_*`, `RATE_LIMIT_AUTH_*`, `RATE_LIMIT_EXPORT_*`, `RATE_LIMIT_SHARED_TRIP_*`, `RATE_LIMIT_PROVIDER_SETTINGS_*`, `RATE_LIMIT_BOOKING_SYNC_*` | No | See `config.py` | Per-scope `(limit, window_seconds)` throttles |
 
-_Last reviewed: 2026-12-08_
+_Last reviewed: 2026-12-11_
