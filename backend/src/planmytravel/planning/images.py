@@ -192,6 +192,11 @@ class WikimediaImageDiscovery:
         if cached is not None:
             return cached
 
+        primary_place = (
+            clean_name.split(",", 1)[0].strip()
+            if entity_type == "destination" and "," in clean_name
+            else clean_name
+        )
         primary_query = (
             f"{clean_name} {dest_clean}".strip()
             if dest_clean and dest_clean.lower() not in clean_name.lower()
@@ -201,6 +206,8 @@ class WikimediaImageDiscovery:
         if not strict_entity_match:
             if primary_query != clean_name:
                 candidate_queries.append(clean_name)
+            if primary_place and primary_place not in candidate_queries:
+                candidate_queries.append(primary_place)
             if " to " in clean_name.lower() and entity_type in {"day_trip", "excursion"}:
                 route_dest = clean_name.rsplit(" to ", 1)[-1].replace("Road Trip", "").strip()
                 if route_dest and route_dest not in candidate_queries:
@@ -216,7 +223,7 @@ class WikimediaImageDiscovery:
 
         try:
             pages: dict[str, Any] = {}
-            matched_query_name = clean_name
+            matched_query_name = primary_place if entity_type == "destination" else clean_name
             for q in candidate_queries:
                 params = {
                     "action": "query",
@@ -233,7 +240,6 @@ class WikimediaImageDiscovery:
                     _COMMONS_API_URL, params=params, headers=headers, timeout=timeout_seconds
                 )
                 if resp.status_code != 200:
-                    _DISCOVERY_CACHE.set(cache_key, [])
                     return []
                 data = resp.json()
                 pages = (data.get("query") or {}).get("pages") or {}

@@ -1,19 +1,23 @@
-"""Flight research queries, evidence grounding, and external search URLs."""
+"""Flight research queries, feasibility validation, evidence grounding, and search links."""
 
 from __future__ import annotations
 
 import hashlib
-from datetime import UTC, date, datetime
+from collections.abc import Sequence
+from datetime import date, datetime
+from typing import Any
 
 from planmytravel.ai.research.brief import ResearchBrief
-from planmytravel.ai.research.sources import normalize_url
-from planmytravel.core.config import Settings
-from planmytravel.planning.booking import (
-    BookingLinkBuilder,
-    classify_external_link_url,
-    sanitize_external_url,
+from planmytravel.ai.research.providers.ourairports import OurAirportsReferenceService
+from planmytravel.ai.research.transport_feasibility import (
+    CanonicalTransportMode,
+    assess_corridor_feasibility,
+    classify_transport_mode,
+    is_indian_rail_corridor,
+    validate_and_normalize_route,
 )
-from planmytravel.planning.money import resolve_explicit_or_parsed_money
+from planmytravel.core.config import Settings
+from planmytravel.planning.booking import BookingLinkBuilder
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import (
     BookingCategoryState,
@@ -21,11 +25,12 @@ from planmytravel.schemas.research import (
     CategoryResearchStatus,
     DataConfidence,
     ExternalLinkSchema,
+    FeasibilityStatus,
     PriceScope,
     ResearchSource,
-    SourceCategory,
+    RouteSupportStatus,
+    ScheduleStatus,
     TransportRouteOption,
-    VerificationStatus,
 )
 
 
@@ -67,14 +72,51 @@ def build_flight_search_queries(
     ]
 
 
+def _validate_airport_code_with_reference(
+    code: str | None,
+    location: str | None,
+    *,
+    route_supported: bool,
+    airport_reference: OurAirportsReferenceService | None,
+) -> str | None:
+    """Validate an existing airport code conservatively or resolve missing IATA on supported routes.
+
+    - Preserves existing codes when the reference dataset is unavailable, the code is
+      unknown/unrecognized, the code is ambiguous, or the airport is a small airport.
+    - Rejects an existing code ONLY when OurAirports positively confirms it is closed or
+      an explicitly excluded non-passenger facility (e.g., heliport, seaplane_base).
+    """
+    if airport_reference is None or not airport_reference.is_available():
+        return code
+    if code:
+        res = airport_reference.resolve_code(code, include_small=True)
+        if res.status == "unavailable":
+            return code
+        if res.status == "resolved" and res.selected is not None:
+            return res.selected.iata_code or res.selected.icao_code or code
+        if res.status == "ambiguous":
+            return code
+        # Only reject when dataset provides positive evidence of a closed/excluded facility.
+        if res.status == "unresolved" and res.excluded_matches:
+            return None
+        return code
+    if route_supported and location:
+        dest_res = airport_reference.resolve_destination(location)
+        if dest_res.status == "resolved" and dest_res.selected is not None:
+            return dest_res.selected.iata_code
+    return None
+
+
 def normalize_and_enrich_flights(
     routes: list[TransportRouteOption],
     *,
     requirements: TripRequirements,
     source_map: dict[str, ResearchSource],
     now: datetime,
+    evidence: Sequence[dict[str, Any]] | None = None,
+    airport_reference: OurAirportsReferenceService | None = None,
 ) -> tuple[list[TransportRouteOption], CategoryResearchStatus]:
-    """Normalize researched flights and ensure safe external flight search links."""
+    """Normalize researched flights with strict evidence grounding and search links."""
     origin = (requirements.departure_location or "").strip() or None
     destination = (requirements.destination or "Destination").strip()
     travel_date = requirements.travel_dates.start_date if requirements.travel_dates else None
@@ -88,41 +130,53 @@ def normalize_and_enrich_flights(
             last_researched_at=now,
         )
 
-    flight_routes = [r for r in routes if "flight" in r.mode.lower() or "air" in r.mode.lower()]
+    air_feas = assess_corridor_feasibility(origin, destination, mode="flight")
+    if air_feas.status == FeasibilityStatus.INFEASIBLE:
+        return [], CategoryResearchStatus(
+            category="flights",
+            status=BookingCategoryState.SKIPPED,
+            message=air_feas.reason or "Flights are not applicable for this route.",
+            option_count=0,
+            last_researched_at=now,
+        )
+
+    flight_routes = [
+        r for r in routes if classify_transport_mode(r.mode) == CanonicalTransportMode.AIR
+    ]
     seen: set[str] = set()
     enriched: list[TransportRouteOption] = []
 
     for idx, route in enumerate(flight_routes):
-        dep = (route.departure_location or origin).strip()
-        arr = (route.arrival_location or destination).strip()
-        op_low = (route.operator or "").lower()
-        dedupe_key = f"{dep.lower()}:{arr.lower()}:{op_low}:{route.departure_time or idx}"
+        validated, _drop_reason = validate_and_normalize_route(
+            route,
+            default_origin=origin,
+            default_destination=destination,
+            source_map=source_map,
+            now=now,
+            evidence=evidence,
+        )
+        if validated is None:
+            continue
+        dep = (validated.departure_location or origin).strip()
+        arr = (validated.arrival_location or destination).strip()
+        is_supported = validated.route_support_status == RouteSupportStatus.SUPPORTED
+        eff_origin_code = _validate_airport_code_with_reference(
+            validated.origin_code,
+            dep,
+            route_supported=is_supported,
+            airport_reference=airport_reference,
+        )
+        eff_dest_code = _validate_airport_code_with_reference(
+            validated.destination_code,
+            arr,
+            route_supported=is_supported,
+            airport_reference=airport_reference,
+        )
+        op_low = (validated.operator or "").lower()
+        dedupe_key = f"{dep.lower()}:{arr.lower()}:{op_low}:{validated.departure_time or idx}"
         if dedupe_key in seen:
             continue
         seen.add(dedupe_key)
-
-        matched = [source_map[sid] for sid in route.source_ids if sid in source_map]
-        raw_listing = sanitize_external_url(route.listing_url)
-        listing_url = (
-            raw_listing
-            if raw_listing
-            and classify_external_link_url(raw_listing) in ("direct_booking", "official_provider")
-            else None
-        )
-        if not listing_url:
-            for src in matched:
-                if src.category in (
-                    SourceCategory.BOOKING,
-                    SourceCategory.TRANSPORT,
-                    SourceCategory.OFFICIAL,
-                ):
-                    cand_url = sanitize_external_url(src.url)
-                    if cand_url and classify_external_link_url(cand_url) in (
-                        "direct_booking",
-                        "official_provider",
-                    ):
-                        listing_url = cand_url
-                        break
 
         info_links = [
             ExternalLinkSchema(
@@ -135,7 +189,10 @@ def normalize_and_enrich_flights(
                 availability_note=link.availability_note,
             )
             for link in BookingLinkBuilder.informational_links_for_urls(
-                [*(s.url for s in matched), *([raw_listing] if raw_listing else [])]
+                [
+                    *(validated.source_urls or []),
+                    *([route.listing_url] if route.listing_url else []),
+                ]
             )
         ]
 
@@ -146,85 +203,29 @@ def normalize_and_enrich_flights(
                 provider=link.provider,
                 link_type=link.link_type,
                 is_external=True,
+                is_search_link=link.is_search_link,
+                availability_note=link.availability_note,
             )
             for link in BookingLinkBuilder.transport_route_links(
                 origin=dep,
                 destination=arr,
                 mode="flight",
                 travel_date=travel_date,
-                listing_url=listing_url,
-                provider_name=route.operator,
+                listing_url=validated.listing_url,
+                provider_name=validated.operator,
+                include_indian_providers=is_indian_rail_corridor(dep, arr),
             )
         ][:6]
 
-        parsed_money = resolve_explicit_or_parsed_money(
-            explicit_amount=route.price_amount,
-            explicit_currency=route.price_currency,
-            note=route.price_note,
-            context_text=f"{dep} {arr}",
-            context_currency=None,
-            default_scope=(route.price_scope.value if route.price_scope else "round_trip"),
-        )
-        eff_amount = (
-            float(parsed_money.amount) if parsed_money.amount is not None else route.price_amount
-        )
-        eff_currency = parsed_money.currency or route.price_currency
-        price_status = BookingPriceStatus.UNAVAILABLE
-        if eff_amount is not None:
-            if listing_url and any(s.verification == VerificationStatus.VERIFIED for s in matched):
-                price_status = BookingPriceStatus.SOURCED_INDICATIVE
-            elif matched:
-                price_status = BookingPriceStatus.SOURCED_INDICATIVE
-            else:
-                price_status = BookingPriceStatus.ESTIMATED
-
-        confidence = DataConfidence.UNKNOWN
-        if matched:
-            oldest = max(
-                (
-                    now
-                    - (
-                        s.retrieved_at.replace(tzinfo=UTC)
-                        if s.retrieved_at.tzinfo is None
-                        else s.retrieved_at
-                    )
-                ).days
-                for s in matched
-            )
-            if oldest > 90:
-                confidence = DataConfidence.OUTDATED_POSSIBLE
-            elif any(s.verification == VerificationStatus.VERIFIED for s in matched):
-                confidence = DataConfidence.VERIFIED
-            else:
-                confidence = DataConfidence.ESTIMATED
-
         enriched.append(
-            route.model_copy(
+            validated.model_copy(
                 update={
-                    "id": route.id or _route_id(dedupe_key),
+                    "id": validated.id or _route_id(dedupe_key),
                     "mode": "Flight",
-                    "departure_location": dep,
-                    "arrival_location": arr,
-                    "listing_url": listing_url,
-                    "price_amount": eff_amount,
-                    "price_currency": eff_currency,
-                    "price_min": (
-                        float(parsed_money.amount_min)
-                        if parsed_money.amount_min is not None
-                        else route.price_min
-                    ),
-                    "price_max": (
-                        float(parsed_money.amount_max)
-                        if parsed_money.amount_max is not None
-                        else route.price_max
-                    ),
-                    "price_status": price_status,
-                    "price_scope": route.price_scope or PriceScope.ROUND_TRIP,
+                    "origin_code": eff_origin_code,
+                    "destination_code": eff_dest_code,
                     "booking_links": links,
                     "informational_links": info_links,
-                    "last_researched_at": route.last_researched_at or now,
-                    "confidence_status": confidence,
-                    "source_urls": [u for u in (normalize_url(s.url) for s in matched) if u][:4],
                 }
             )
         )
@@ -238,12 +239,15 @@ def normalize_and_enrich_flights(
                 provider=link.provider,
                 link_type=link.link_type,
                 is_external=True,
+                is_search_link=link.is_search_link,
+                availability_note=link.availability_note,
             )
             for link in BookingLinkBuilder.transport_route_links(
                 origin=origin,
                 destination=destination,
                 mode="flight",
                 travel_date=travel_date,
+                include_indian_providers=is_indian_rail_corridor(origin, destination),
             )
         ][:6]
         enriched.append(
@@ -257,6 +261,10 @@ def normalize_and_enrich_flights(
                 ),
                 price_status=BookingPriceStatus.UNAVAILABLE,
                 price_scope=PriceScope.PER_PERSON,
+                feasibility_status=air_feas.status,
+                feasibility_note=air_feas.reason,
+                route_support_status=RouteSupportStatus.UNAVAILABLE,
+                schedule_status=ScheduleStatus.UNAVAILABLE,
                 booking_links=fallback_links,
                 last_researched_at=now,
                 confidence_status=DataConfidence.UNKNOWN,
@@ -270,10 +278,15 @@ def normalize_and_enrich_flights(
             last_researched_at=now,
         )
 
+    has_supported = any(r.route_support_status == RouteSupportStatus.SUPPORTED for r in enriched)
     return enriched, CategoryResearchStatus(
         category="flights",
-        status=BookingCategoryState.COMPLETED,
-        message=f"Found {len(enriched)} flight option(s) with comparison links.",
+        status=(BookingCategoryState.COMPLETED if has_supported else BookingCategoryState.PARTIAL),
+        message=(
+            f"Found {len(enriched)} flight option(s) with comparison links."
+            if has_supported
+            else "Flight schedules and fares could not be verified from retrieved sources."
+        ),
         option_count=len(enriched),
         last_researched_at=now,
     )

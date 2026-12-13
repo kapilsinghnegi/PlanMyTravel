@@ -127,6 +127,11 @@ _COMPUTED_ONLY_SCHEMA_FIELDS = frozenset(
         "source_url",
         "is_search_link",
         "availability_note",
+        "feasibility_status",
+        "feasibility_note",
+        "route_support_status",
+        "schedule_status",
+        "segments",
     }
 )
 

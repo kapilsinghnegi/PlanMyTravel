@@ -506,6 +506,44 @@ class DayTripOption(BaseModel):
         return self
 
 
+class FeasibilityStatus(enum.StrEnum):
+    FEASIBLE = "feasible"
+    MULTIMODAL_REQUIRED = "multimodal_required"
+    SEASONAL_OR_CONDITIONAL = "seasonal_or_conditional"
+    INFEASIBLE = "infeasible"
+    UNKNOWN = "unknown"
+
+
+class RouteSupportStatus(enum.StrEnum):
+    SUPPORTED = "supported"
+    UNVERIFIED = "unverified"
+    UNAVAILABLE = "unavailable"
+
+
+class ScheduleStatus(enum.StrEnum):
+    VERIFIED = "verified"
+    UNAVAILABLE = "unavailable"
+
+
+class TransportSegment(BaseModel):
+    """Single leg within a single-mode or multimodal transportation option."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    origin: str | None = Field(default=None, max_length=160)
+    destination: str | None = Field(default=None, max_length=160)
+    mode: str = Field(min_length=1, max_length=60)
+    operator: str | None = Field(default=None, max_length=160)
+    duration_note: str | None = Field(default=None, max_length=120)
+    transfer_details: str | None = Field(default=None, max_length=240)
+    schedule_status: ScheduleStatus = ScheduleStatus.UNAVAILABLE
+    price_amount: float | None = Field(default=None, ge=0)
+    price_currency: str | None = Field(default=None, max_length=8)
+    price_status: BookingPriceStatus = BookingPriceStatus.UNAVAILABLE
+    source_ids: list[str] = Field(default_factory=list, max_length=4)
+    source_urls: list[str] = Field(default_factory=list, max_length=4)
+
+
 class TransportOption(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -513,6 +551,8 @@ class TransportOption(BaseModel):
     description: str = Field(min_length=1, max_length=1000)
     cost_estimate: str | None = Field(default=None, max_length=200)
     tips: str | None = Field(default=None, max_length=400)
+    feasibility_status: FeasibilityStatus = FeasibilityStatus.UNKNOWN
+    feasibility_note: str | None = Field(default=None, max_length=300)
     source_ids: list[str] = Field(default_factory=list, max_length=4)
     evidence_refs: list[EvidenceRef] = Field(default_factory=list)
 
@@ -544,6 +584,11 @@ class TransportRouteOption(BaseModel):
     price_scope: PriceScope = PriceScope.ROUND_TRIP
     canonical_money: CanonicalMoney | None = None
     price_status: BookingPriceStatus = BookingPriceStatus.ESTIMATED
+    feasibility_status: FeasibilityStatus = FeasibilityStatus.UNKNOWN
+    feasibility_note: str | None = Field(default=None, max_length=300)
+    route_support_status: RouteSupportStatus = RouteSupportStatus.UNVERIFIED
+    schedule_status: ScheduleStatus = ScheduleStatus.UNAVAILABLE
+    segments: list[TransportSegment] = Field(default_factory=list, max_length=6)
     is_selected: bool = False
     listing_url: str | None = Field(default=None, max_length=2000)
     source_ids: list[str] = Field(default_factory=list, max_length=4)

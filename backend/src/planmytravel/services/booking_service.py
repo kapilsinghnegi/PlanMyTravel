@@ -69,10 +69,12 @@ from planmytravel.schemas.research import (
     DataConfidence,
     DayTripOption,
     ExternalLinkSchema,
+    FeasibilityStatus,
     HotelOption,
     LocalExperience,
     ResearchContent,
     ResearchSource,
+    RouteSupportStatus,
     TransportRouteOption,
 )
 from planmytravel.services.access import ensure_guest_session_active
@@ -1018,7 +1020,11 @@ class BookingService:
                 )
 
         # 2. Flights, Intercity / Rail, Airport Transfers & Local Transport
-        routes = content.transportation.routes if content else []
+        routes = [
+            r
+            for r in (content.transportation.routes if content else [])
+            if r.feasibility_status != FeasibilityStatus.INFEASIBLE
+        ]
         flight_routes = [
             r
             for r in routes
@@ -1027,7 +1033,16 @@ class BookingService:
                 f"{r.mode} {r.departure_location or ''} {r.arrival_location or ''}"
             )
         ]
-        surface_routes = [r for r in routes if r not in flight_routes]
+        surface_routes = [
+            r
+            for r in routes
+            if r not in flight_routes
+            and not (
+                r.route_support_status == RouteSupportStatus.UNAVAILABLE
+                and not r.is_selected
+                and r.price_amount is None
+            )
+        ]
 
         activities_all: list[tuple[int, ItineraryActivity]] = []
         if itinerary is not None:

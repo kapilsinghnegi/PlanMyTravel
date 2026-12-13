@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -14,8 +15,24 @@ from planmytravel.ai.research.normalization import (
     normalize_experiences,
     normalize_restaurants,
 )
+from planmytravel.ai.research.providers.contracts import (
+    ProviderCategory,
+    ProviderItem,
+    ProviderResult,
+)
+from planmytravel.ai.research.providers.matching import (
+    DEFAULT_MAX_MATCH_DISTANCE_METERS,
+    MatchedPlaceRecord,
+    match_wikivoyage_and_osm,
+)
+from planmytravel.ai.research.sources import normalize_url, source_id_for_url
+from planmytravel.ai.research.transport_feasibility import validate_transport_options
 from planmytravel.ai.research.visual import image_metadata_from_enriched
-from planmytravel.planning.booking import BookingLinkBuilder
+from planmytravel.planning.booking import (
+    BookingLinkBuilder,
+    classify_external_link_url,
+    sanitize_external_url,
+)
 from planmytravel.planning.budget import (
     BudgetAggregationService,
     CanonicalBudgetCategory,
@@ -32,7 +49,11 @@ from planmytravel.planning.evidence import (
     resolve_valid_source_ids,
     validate_evidence_refs,
 )
-from planmytravel.planning.geo.hierarchy import resolve_destination_scope
+from planmytravel.planning.geo.distance import DistanceCalculator
+from planmytravel.planning.geo.hierarchy import (
+    resolve_destination_scope,
+    sanitize_coordinates,
+)
 from planmytravel.planning.image_validation import validate_remote_image_url
 from planmytravel.planning.images import ImageEnricher
 from planmytravel.planning.money import FXRateTable
@@ -47,6 +68,7 @@ from planmytravel.schemas.evidence import (
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import (
     Accommodation,
+    Attraction,
     BookingCategoryState,
     BookingPriceStatus,
     BudgetBreakdownItem,
@@ -56,19 +78,26 @@ from planmytravel.schemas.research import (
     BudgetFitStatus,
     CategoryResearchStatus,
     DataConfidence,
+    DestinationInsight,
     HotelOption,
     ImageMetadataSchema,
+    LocalExperience,
     PracticalInfo,
     PriceScope,
     ResearchCompletenessStatus,
     ResearchContent,
     ResearchDraft,
     ResearchSource,
+    RestaurantRecommendation,
+    RouteSupportStatus,
+    SourceCategory,
     SourceUsage,
     StatedBudget,
     SynthesisStatus,
     Transportation,
+    TransportOption,
     TransportRouteOption,
+    VerificationStatus,
 )
 from planmytravel.services.research_freshness import (
     build_all_category_snapshots,
@@ -76,6 +105,658 @@ from planmytravel.services.research_freshness import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _append_source_id(existing: list[str], source_id: str | None, *, limit: int = 4) -> list[str]:
+    if not source_id or source_id in existing or len(existing) >= limit:
+        return list(existing)
+    return [*existing, source_id]
+
+
+def _append_source_url(existing: list[str], url: str | None, *, limit: int = 4) -> list[str]:
+    cleaned = sanitize_external_url(url) if url else None
+    if not cleaned or cleaned in existing or len(existing) >= limit:
+        return list(existing)
+    return [*existing, cleaned]
+
+
+def _ensure_provider_source(
+    updated_sources: list[ResearchSource],
+    sources_by_url: dict[str, ResearchSource],
+    *,
+    raw_url: str | None,
+    title: str | None,
+    category: SourceCategory,
+    retrieved_at: datetime,
+    section: str = "overview",
+) -> str | None:
+    url = normalize_url(raw_url or "") if raw_url else None
+    if url is None:
+        return None
+    if url in sources_by_url:
+        return sources_by_url[url].id
+    sid = source_id_for_url(url)
+    domain = url.split("://", 1)[1].split("/", 1)[0].removeprefix("www.")
+    new_src = ResearchSource(
+        id=sid,
+        title=(title or domain)[:300],
+        url=url,
+        domain=domain[:200],
+        category=category,
+        confidence=0.65,
+        verification=VerificationStatus.ESTIMATED,
+        retrieved_at=retrieved_at,
+        section=section,
+    )
+    updated_sources.append(new_src)
+    sources_by_url[url] = new_src
+    return sid
+
+
+def _coords_compatible(
+    cur_lat: float | None,
+    cur_lon: float | None,
+    cand_lat: float | None,
+    cand_lon: float | None,
+) -> bool:
+    """Reject OSM backfill when both records have coordinates farther than 350 m."""
+    if cur_lat is None or cur_lon is None or cand_lat is None or cand_lon is None:
+        return True
+    dist = DistanceCalculator.haversine_distance_meters(cur_lat, cur_lon, cand_lat, cand_lon)
+    return dist is not None and dist <= DEFAULT_MAX_MATCH_DISTANCE_METERS
+
+
+def _merge_provider_results_into_draft(
+    draft: ResearchDraft,
+    sources: list[ResearchSource],
+    provider_results: Sequence[ProviderResult],
+    *,
+    now: datetime,
+) -> tuple[ResearchDraft, list[ResearchSource]]:
+    """Deterministically merge structured provider data without upgrading reliability.
+
+    - Preserves Wikivoyage and OpenStreetMap source provenance independently.
+    - Runs conservative Wikivoyage-OSM matching so matched entities receive OSM
+      geographic metadata (coordinates, address, hours, OSM object URL) while
+      retaining Wikivoyage's content and ``DataConfidence.ESTIMATED`` status.
+    - Never invents prices or booking URLs from OpenStreetMap POIs.
+    """
+    updated_sources = list(sources)
+    sources_by_url = {src.url: src for src in updated_sources}
+    sid_by_provider_url: dict[str, str] = {}
+
+    wv_items: list[ProviderItem] = []
+    osm_items: list[ProviderItem] = []
+    osm_retrieved_at = now
+
+    for res in provider_results:
+        if res.is_empty:
+            continue
+        is_osm = res.provider_id == "openstreetmap"
+        if not is_osm and res.source_url:
+            sid = _ensure_provider_source(
+                updated_sources,
+                sources_by_url,
+                raw_url=res.source_url,
+                title=res.source_title,
+                category=SourceCategory.GUIDE,
+                retrieved_at=res.retrieved_at or now,
+            )
+            if sid:
+                sid_by_provider_url[res.provider_id] = sid
+        for item in res.items:
+            kind = str((item.data or {}).get("kind") or "")
+            if is_osm or kind == "osm_poi":
+                osm_items.append(item)
+                if res.retrieved_at:
+                    osm_retrieved_at = res.retrieved_at
+            else:
+                wv_items.append(item)
+
+    match_by_wv_key: dict[int, MatchedPlaceRecord] = {}
+    osm_to_merge: list[ProviderItem] = list(osm_items)
+    if wv_items and osm_items:
+        match_outcome = match_wikivoyage_and_osm(wv_items, osm_items)
+        match_by_wv_key = {id(m.wikivoyage_item): m for m in match_outcome.matched}
+        osm_to_merge = list(match_outcome.unmatched_osm)
+
+    attractions = list(draft.attractions)
+    experiences = list(draft.local_experiences)
+    restaurants = list(draft.restaurants)
+    hotels = list(draft.accommodation.hotels)
+    insights = list(draft.insights)
+    transport_options = list(draft.transportation.options)
+    transport_overview = draft.transportation.overview
+    safety_text = draft.practical_info.safety
+    practical_sids = list(draft.practical_info.source_ids)
+
+    attr_idx = {normalize_place_identity(a.name): i for i, a in enumerate(attractions)}
+    exp_idx = {normalize_place_identity(e.name): i for i, e in enumerate(experiences)}
+    rest_idx = {normalize_place_identity(r.name): i for i, r in enumerate(restaurants)}
+    hotel_idx = {normalize_place_identity(h.name): i for i, h in enumerate(hotels)}
+
+    for res in provider_results:
+        if res.is_empty or res.provider_id == "openstreetmap":
+            continue
+        default_sid = sid_by_provider_url.get(res.provider_id)
+        for item in res.items:
+            item_url = normalize_url(item.source_url or "") if item.source_url else None
+            item_sid = (
+                sources_by_url[item_url].id
+                if item_url and item_url in sources_by_url
+                else default_sid
+            )
+            data = item.data or {}
+            kind = str(data.get("kind") or "")
+
+            if kind == "section":
+                sec = str(data.get("section") or item.title or "").strip().lower()
+                snippet = (item.summary or "").strip()
+                if not snippet:
+                    continue
+                if sec == "stay safe" and not (safety_text and safety_text.strip()):
+                    safety_text = snippet[:1200]
+                    practical_sids = _append_source_id(practical_sids, item_sid, limit=6)
+                elif sec in {"get in", "get around"}:
+                    mode_label = (
+                        "Arrival & intercity access" if sec == "get in" else "Local getting around"
+                    )
+                    if (
+                        not any(opt.mode.lower() == mode_label.lower() for opt in transport_options)
+                        and len(transport_options) < 8
+                    ):
+                        transport_options.append(
+                            TransportOption(
+                                mode=mode_label,
+                                description=snippet[:1000],
+                                source_ids=_append_source_id([], item_sid),
+                            )
+                        )
+                    if transport_overview.startswith("Local and intercity transport options"):
+                        transport_overview = snippet[:1200]
+                elif sec == "understand" and len(insights) < 8:
+                    if not any("wikivoyage" in ins.title.lower() for ins in insights):
+                        insights.append(
+                            DestinationInsight(
+                                title="Destination context (Wikivoyage)",
+                                detail=snippet[:1200],
+                            )
+                        )
+                continue
+
+            if kind != "listing":
+                continue
+
+            ltype = str(data.get("listing_type") or "").lower()
+            name = str(data.get("name") or item.title or "").strip()[:160]
+            key = normalize_place_identity(name)
+            if not name or not key:
+                continue
+
+            matched = match_by_wv_key.get(id(item))
+            osm_sid: str | None = None
+            osm_url: str | None = None
+            if matched is not None and matched.osm_url:
+                osm_url = matched.osm_url
+                osm_sid = _ensure_provider_source(
+                    updated_sources,
+                    sources_by_url,
+                    raw_url=matched.osm_url,
+                    title=matched.osm_item.source_title,
+                    category=SourceCategory.OTHER,
+                    retrieved_at=matched.osm_item.retrieved_at or osm_retrieved_at,
+                )
+
+            raw_lat = matched.latitude if matched else data.get("latitude")
+            raw_lon = matched.longitude if matched else data.get("longitude")
+            lat, lon, _, _ = sanitize_coordinates(raw_lat, raw_lon, reject_null_island=True)
+            has_coords = lat is not None and lon is not None
+            address = (
+                str(
+                    matched.address if matched and matched.address else data.get("address") or ""
+                ).strip()[:300]
+                or None
+            )
+            hours = (
+                str(
+                    matched.opening_hours
+                    if matched and matched.opening_hours
+                    else data.get("hours") or ""
+                ).strip()[:200]
+                or None
+            )
+            desc = str(data.get("description") or item.summary or address or "").strip()
+            price_note = str(data.get("price_text") or "").strip()[:200] or None
+            price_amount = data.get("price_amount")
+            price_currency = data.get("price_currency")
+            raw_site = matched.website if matched and matched.website else data.get("website")
+            website = sanitize_external_url(raw_site) if raw_site else None
+
+            if ltype == "see":
+                if key in attr_idx:
+                    cur = attractions[attr_idx[key]]
+                    sids = _append_source_id(cur.source_ids, item_sid)
+                    sids = _append_source_id(sids, osm_sid)
+                    surls = _append_source_url(cur.source_urls, website)
+                    surls = _append_source_url(surls, osm_url)
+                    upd: dict[str, Any] = {"source_ids": sids, "source_urls": surls}
+                    if not cur.address and address:
+                        upd["address"] = address
+                    if not cur.opening_hours and hours:
+                        upd["opening_hours"] = hours
+                    if cur.latitude is None and has_coords:
+                        upd.update(
+                            {
+                                "latitude": lat,
+                                "longitude": lon,
+                                "coordinate_source": "provider",
+                                "coordinate_confidence": "medium",
+                            }
+                        )
+                    if cur.price_amount is None and not cur.price_note and price_note:
+                        upd["price_note"] = price_note
+                        if isinstance(price_amount, (int, float)) and price_currency:
+                            upd["price_amount"] = float(price_amount)
+                            upd["price_currency"] = str(price_currency)[:8]
+                    attractions[attr_idx[key]] = cur.model_copy(update=upd)
+                elif len(attractions) < 14:
+                    attr_idx[key] = len(attractions)
+                    sids = _append_source_id([], item_sid)
+                    sids = _append_source_id(sids, osm_sid)
+                    surls = _append_source_url([], website)
+                    surls = _append_source_url(surls, osm_url)
+                    attractions.append(
+                        Attraction(
+                            name=name,
+                            category="Sightseeing",
+                            description=(desc or f"{name} in destination guide.")[:1200],
+                            address=address,
+                            latitude=lat,
+                            longitude=lon,
+                            coordinate_source="provider" if has_coords else "unknown",
+                            coordinate_confidence="medium" if has_coords else "unknown",
+                            opening_hours=hours,
+                            price_note=price_note,
+                            price_amount=float(price_amount)
+                            if isinstance(price_amount, (int, float))
+                            else None,
+                            price_currency=str(price_currency)[:8] if price_currency else None,
+                            source_ids=sids,
+                            source_urls=surls,
+                            confidence_status=DataConfidence.ESTIMATED,
+                        )
+                    )
+            elif ltype == "do":
+                if key in exp_idx:
+                    cur_exp = experiences[exp_idx[key]]
+                    sids = _append_source_id(cur_exp.source_ids, item_sid)
+                    sids = _append_source_id(sids, osm_sid)
+                    surls = _append_source_url(cur_exp.source_urls, website)
+                    surls = _append_source_url(surls, osm_url)
+                    exp_upd: dict[str, Any] = {"source_ids": sids, "source_urls": surls}
+                    if not cur_exp.address and address:
+                        exp_upd["address"] = address
+                    if cur_exp.latitude is None and has_coords:
+                        exp_upd.update(
+                            {
+                                "latitude": lat,
+                                "longitude": lon,
+                                "coordinate_source": "provider",
+                                "coordinate_confidence": "medium",
+                            }
+                        )
+                    if cur_exp.price_amount is None and not cur_exp.price_note and price_note:
+                        exp_upd["price_note"] = price_note
+                    experiences[exp_idx[key]] = cur_exp.model_copy(update=exp_upd)
+                elif len(experiences) < 8:
+                    exp_idx[key] = len(experiences)
+                    sids = _append_source_id([], item_sid)
+                    sids = _append_source_id(sids, osm_sid)
+                    surls = _append_source_url([], website)
+                    surls = _append_source_url(surls, osm_url)
+                    experiences.append(
+                        LocalExperience(
+                            name=name,
+                            category="Local Activity",
+                            description=(desc or f"{name} activity.")[:1200],
+                            address=address,
+                            latitude=lat,
+                            longitude=lon,
+                            coordinate_source="provider" if has_coords else "unknown",
+                            coordinate_confidence="medium" if has_coords else "unknown",
+                            price_note=price_note,
+                            price_amount=float(price_amount)
+                            if isinstance(price_amount, (int, float))
+                            else None,
+                            price_currency=str(price_currency)[:8] if price_currency else None,
+                            source_ids=sids,
+                            source_urls=surls,
+                            confidence_status=DataConfidence.ESTIMATED,
+                        )
+                    )
+            elif ltype == "eat":
+                if key in rest_idx:
+                    cur_rest = restaurants[rest_idx[key]]
+                    sids = _append_source_id(cur_rest.source_ids, item_sid)
+                    sids = _append_source_id(sids, osm_sid)
+                    surls = _append_source_url(cur_rest.source_urls, website)
+                    surls = _append_source_url(surls, osm_url)
+                    rest_upd: dict[str, Any] = {"source_ids": sids, "source_urls": surls}
+                    if not cur_rest.address and address:
+                        rest_upd["address"] = address
+                    if not cur_rest.opening_hours and hours:
+                        rest_upd["opening_hours"] = hours
+                    if cur_rest.latitude is None and has_coords:
+                        rest_upd.update(
+                            {
+                                "latitude": lat,
+                                "longitude": lon,
+                                "coordinate_source": "provider",
+                                "coordinate_confidence": "medium",
+                            }
+                        )
+                    if cur_rest.price_amount is None and not cur_rest.price_note and price_note:
+                        rest_upd["price_note"] = price_note
+                    restaurants[rest_idx[key]] = cur_rest.model_copy(update=rest_upd)
+                elif len(restaurants) < 8:
+                    rest_idx[key] = len(restaurants)
+                    sids = _append_source_id([], item_sid)
+                    sids = _append_source_id(sids, osm_sid)
+                    surls = _append_source_url([], website)
+                    surls = _append_source_url(surls, osm_url)
+                    restaurants.append(
+                        RestaurantRecommendation(
+                            name=name,
+                            address=address,
+                            latitude=lat,
+                            longitude=lon,
+                            coordinate_source="provider" if has_coords else "unknown",
+                            coordinate_confidence="medium" if has_coords else "unknown",
+                            description=(desc or f"Listed dining option: {name}.")[:800],
+                            opening_hours=hours,
+                            price_note=price_note,
+                            price_amount=float(price_amount)
+                            if isinstance(price_amount, (int, float))
+                            else None,
+                            price_currency=str(price_currency)[:8] if price_currency else None,
+                            source_ids=sids,
+                            source_urls=surls,
+                            confidence_status=DataConfidence.ESTIMATED,
+                        )
+                    )
+            elif ltype == "sleep":
+                actionable_listing_url = (
+                    website
+                    if website
+                    and classify_external_link_url(website)
+                    in ("direct_booking", "official_provider")
+                    else None
+                )
+                if key in hotel_idx:
+                    cur_hotel = hotels[hotel_idx[key]]
+                    sids = _append_source_id(cur_hotel.source_ids, item_sid)
+                    sids = _append_source_id(sids, osm_sid)
+                    surls = _append_source_url(cur_hotel.source_urls, website)
+                    surls = _append_source_url(surls, osm_url)
+                    h_upd: dict[str, Any] = {"source_ids": sids, "source_urls": surls}
+                    if not cur_hotel.address and address:
+                        h_upd["address"] = address
+                    if not cur_hotel.listing_url and actionable_listing_url:
+                        h_upd["listing_url"] = actionable_listing_url
+                    if cur_hotel.latitude is None and has_coords:
+                        h_upd.update(
+                            {
+                                "latitude": lat,
+                                "longitude": lon,
+                                "coordinate_source": "provider",
+                                "coordinate_confidence": "medium",
+                            }
+                        )
+                    hotels[hotel_idx[key]] = cur_hotel.model_copy(update=h_upd)
+                elif len(hotels) < 8:
+                    hotel_idx[key] = len(hotels)
+                    has_parsed_price = isinstance(price_amount, (int, float)) and bool(
+                        price_currency
+                    )
+                    sids = _append_source_id([], item_sid)
+                    sids = _append_source_id(sids, osm_sid)
+                    surls = _append_source_url([], website)
+                    surls = _append_source_url(surls, osm_url)
+                    hotels.append(
+                        HotelOption(
+                            name=name[:200],
+                            address=address,
+                            latitude=lat,
+                            longitude=lon,
+                            coordinate_source="provider" if has_coords else "unknown",
+                            coordinate_confidence="medium" if has_coords else "unknown",
+                            description=(desc[:800] if desc else None),
+                            price_per_night=float(price_amount) if has_parsed_price else None,
+                            currency=str(price_currency)[:8] if has_parsed_price else None,
+                            price_note=price_note,
+                            price_status=(
+                                BookingPriceStatus.ESTIMATED
+                                if has_parsed_price
+                                else BookingPriceStatus.UNAVAILABLE
+                            ),
+                            listing_url=actionable_listing_url,
+                            source_ids=sids,
+                            source_urls=surls,
+                            confidence_status=DataConfidence.ESTIMATED,
+                        )
+                    )
+
+    # Merge unmatched OSM POIs conservatively (never invent prices or booking URLs).
+    for osm in osm_to_merge:
+        data = osm.data or {}
+        if str(data.get("kind") or "") != "osm_poi":
+            continue
+        name = str(data.get("name") or osm.title or "").strip()[:160]
+        key = normalize_place_identity(name)
+        if not name or not key:
+            continue
+        osm_cat = str(data.get("category") or "").lower()
+        osm_sub = str(data.get("osm_subtype") or "poi").replace("_", " ").title()
+        lat, lon, _, _ = sanitize_coordinates(
+            data.get("latitude"), data.get("longitude"), reject_null_island=True
+        )
+        has_coords = lat is not None and lon is not None
+        address = str(data.get("address") or "").strip()[:300] or None
+        hours = str(data.get("opening_hours") or "").strip()[:200] or None
+        website = sanitize_external_url(data.get("website")) if data.get("website") else None
+        cuisine = str(data.get("cuisine") or "").strip()[:100] or None
+        acc_type = str(data.get("accommodation_type") or "").strip()[:80] or "Hotel"
+        desc = str(data.get("description") or osm.summary or f"{name} ({osm_sub}).").strip()
+        osm_url = osm.source_url or data.get("osm_url")
+
+        def _register_osm_sid(
+            url_val: object = osm_url,
+            title_val: str | None = osm.source_title,
+            ret_val: datetime | None = osm.retrieved_at,
+        ) -> str | None:
+            return _ensure_provider_source(
+                updated_sources,
+                sources_by_url,
+                raw_url=str(url_val) if url_val else None,
+                title=title_val,
+                category=SourceCategory.OTHER,
+                retrieved_at=ret_val or osm_retrieved_at,
+            )
+
+        if osm_cat == ProviderCategory.ATTRACTIONS.value:
+            if key in attr_idx:
+                cur = attractions[attr_idx[key]]
+                if _coords_compatible(cur.latitude, cur.longitude, lat, lon):
+                    osm_sid = _register_osm_sid()
+                    upd = {
+                        "source_ids": _append_source_id(cur.source_ids, osm_sid),
+                        "source_urls": _append_source_url(
+                            _append_source_url(cur.source_urls, website), osm_url
+                        ),
+                    }
+                    if not cur.address and address:
+                        upd["address"] = address
+                    if not cur.opening_hours and hours:
+                        upd["opening_hours"] = hours
+                    if cur.latitude is None and has_coords:
+                        upd.update(
+                            {
+                                "latitude": lat,
+                                "longitude": lon,
+                                "coordinate_source": "provider",
+                                "coordinate_confidence": "medium",
+                            }
+                        )
+                    attractions[attr_idx[key]] = cur.model_copy(update=upd)
+            elif len(attractions) < 14 and has_coords:
+                osm_sid = _register_osm_sid()
+                attr_idx[key] = len(attractions)
+                attractions.append(
+                    Attraction(
+                        name=name,
+                        category=osm_sub[:80],
+                        description=desc[:1200],
+                        address=address,
+                        latitude=lat,
+                        longitude=lon,
+                        coordinate_source="provider",
+                        coordinate_confidence="medium",
+                        opening_hours=hours,
+                        source_ids=_append_source_id([], osm_sid),
+                        source_urls=_append_source_url(_append_source_url([], website), osm_url),
+                        confidence_status=DataConfidence.ESTIMATED,
+                    )
+                )
+        elif osm_cat == ProviderCategory.RESTAURANTS.value:
+            if key in rest_idx:
+                cur_r = restaurants[rest_idx[key]]
+                if _coords_compatible(cur_r.latitude, cur_r.longitude, lat, lon):
+                    osm_sid = _register_osm_sid()
+                    r_upd: dict[str, Any] = {
+                        "source_ids": _append_source_id(cur_r.source_ids, osm_sid),
+                        "source_urls": _append_source_url(
+                            _append_source_url(cur_r.source_urls, website), osm_url
+                        ),
+                    }
+                    if not cur_r.address and address:
+                        r_upd["address"] = address
+                    if not cur_r.opening_hours and hours:
+                        r_upd["opening_hours"] = hours
+                    if cur_r.latitude is None and has_coords:
+                        r_upd.update(
+                            {
+                                "latitude": lat,
+                                "longitude": lon,
+                                "coordinate_source": "provider",
+                                "coordinate_confidence": "medium",
+                            }
+                        )
+                    restaurants[rest_idx[key]] = cur_r.model_copy(update=r_upd)
+            elif len(restaurants) < 8 and has_coords:
+                osm_sid = _register_osm_sid()
+                rest_idx[key] = len(restaurants)
+                restaurants.append(
+                    RestaurantRecommendation(
+                        name=name,
+                        cuisine=cuisine or "Local Cuisine",
+                        address=address,
+                        latitude=lat,
+                        longitude=lon,
+                        coordinate_source="provider",
+                        coordinate_confidence="medium",
+                        description=desc[:800],
+                        opening_hours=hours,
+                        source_ids=_append_source_id([], osm_sid),
+                        source_urls=_append_source_url(_append_source_url([], website), osm_url),
+                        confidence_status=DataConfidence.ESTIMATED,
+                    )
+                )
+        elif osm_cat == ProviderCategory.ACCOMMODATION.value:
+            if key in hotel_idx:
+                cur_h = hotels[hotel_idx[key]]
+                if _coords_compatible(cur_h.latitude, cur_h.longitude, lat, lon):
+                    osm_sid = _register_osm_sid()
+                    h_upd = {
+                        "source_ids": _append_source_id(cur_h.source_ids, osm_sid),
+                        "source_urls": _append_source_url(
+                            _append_source_url(cur_h.source_urls, website), osm_url
+                        ),
+                    }
+                    if not cur_h.address and address:
+                        h_upd["address"] = address
+                    if cur_h.latitude is None and has_coords:
+                        h_upd.update(
+                            {
+                                "latitude": lat,
+                                "longitude": lon,
+                                "coordinate_source": "provider",
+                                "coordinate_confidence": "medium",
+                            }
+                        )
+                    hotels[hotel_idx[key]] = cur_h.model_copy(update=h_upd)
+            elif len(hotels) < 8 and has_coords:
+                osm_sid = _register_osm_sid()
+                hotel_idx[key] = len(hotels)
+                hotels.append(
+                    HotelOption(
+                        name=name[:200],
+                        address=address,
+                        latitude=lat,
+                        longitude=lon,
+                        coordinate_source="provider",
+                        coordinate_confidence="medium",
+                        accommodation_type=acc_type,
+                        description=desc[:800],
+                        # Never invent OSM hotel prices or fabricate booking URLs.
+                        price_status=BookingPriceStatus.UNAVAILABLE,
+                        listing_url=None,
+                        source_ids=_append_source_id([], osm_sid),
+                        source_urls=_append_source_url(_append_source_url([], website), osm_url),
+                        confidence_status=DataConfidence.ESTIMATED,
+                    )
+                )
+        elif osm_cat in {
+            ProviderCategory.LOCAL_TRANSPORT.value,
+            ProviderCategory.INTERCITY_TRANSPORT.value,
+        }:
+            if len(transport_options) < 8 and not any(
+                name.lower() in opt.mode.lower() or name.lower() in opt.description.lower()
+                for opt in transport_options
+            ):
+                osm_sid = _register_osm_sid()
+                hub_desc = f"{name} ({osm_sub})"
+                if address:
+                    hub_desc = f"{hub_desc} — {address}"
+                transport_options.append(
+                    TransportOption(
+                        mode=f"{osm_sub}: {name}"[:80],
+                        description=hub_desc[:1000],
+                        source_ids=_append_source_id([], osm_sid),
+                    )
+                )
+
+    updated_draft = draft.model_copy(
+        update={
+            "insights": insights[:8],
+            "attractions": attractions[:14],
+            "local_experiences": experiences[:8],
+            "restaurants": restaurants[:8],
+            "transportation": draft.transportation.model_copy(
+                update={
+                    "overview": transport_overview,
+                    "options": transport_options[:8],
+                }
+            ),
+            "accommodation": draft.accommodation.model_copy(update={"hotels": hotels[:8]}),
+            "practical_info": draft.practical_info.model_copy(
+                update={
+                    "safety": safety_text,
+                    "source_ids": practical_sids[:6],
+                }
+            ),
+        }
+    )
+    return updated_draft, updated_sources
 
 
 def assemble_research(
@@ -88,6 +769,8 @@ def assemble_research(
     cost_evidence: bool = True,
     evidence: list[dict[str, Any]] | None = None,
     fx_rates: FXRateTable | None = None,
+    provider_results: Sequence[ProviderResult] | None = None,
+    airport_reference: Any | None = None,
 ) -> ResearchContent:
     """Assemble only source-backed, schema-validated, normalized research output.
 
@@ -95,6 +778,10 @@ def assemble_research(
     database, keeping assembly deterministic and straightforward to test.
     """
     now = datetime.now(UTC)
+    if provider_results:
+        draft, sources = _merge_provider_results_into_draft(
+            draft, sources, provider_results, now=now
+        )
     valid_ids = {source.id for source in sources}
     _apply_source_usage(draft, sources)
     enriched_sources: list[ResearchSource] = []
@@ -194,10 +881,14 @@ def assemble_research(
         hotel.model_copy(update={"source_ids": _filter_ids(hotel.source_ids, valid_ids)})
         for hotel in draft.accommodation.hotels
     ][:8]
-    filtered_options = [
-        option.model_copy(update={"source_ids": _filter_ids(option.source_ids, valid_ids)})
-        for option in draft.transportation.options
-    ][:8]
+    filtered_options = validate_transport_options(
+        [
+            option.model_copy(update={"source_ids": _filter_ids(option.source_ids, valid_ids)})
+            for option in draft.transportation.options
+        ][:8],
+        origin=requirements.departure_location,
+        destination=destination,
+    )
     filtered_routes = [
         route.model_copy(update={"source_ids": _filter_ids(route.source_ids, valid_ids)})
         for route in draft.transportation.routes
@@ -218,6 +909,7 @@ def assemble_research(
         evidence=evidence,
         now=now,
         enricher=enricher,
+        airport_reference=airport_reference,
     )
     normalized_hotels = booking_bundle.hotels
     normalized_areas = booking_bundle.areas
@@ -651,6 +1343,30 @@ def _assemble_budget(
                     source_url=b_cat.source_url,
                 )
             )
+    elif normalized_items:
+        for item in normalized_items:
+            reconciled_breakdown.append(
+                BudgetBreakdownItem(
+                    category=item.label,
+                    amount=round(item.total_amount, 2)
+                    if not item.is_missing and item.total_amount is not None
+                    else None,
+                    currency=primary_currency or item.currency,
+                    scope=PriceScope.UNKNOWN if item.is_missing else PriceScope.FIXED_TOTAL,
+                    is_missing=item.is_missing,
+                    note=item.note,
+                    pricing_basis=item.pricing_basis,
+                    unit_amount=item.unit_amount,
+                    nights=item.nights,
+                    rooms=item.rooms,
+                    travellers=item.travellers,
+                    price_source=item.price_source,
+                    calculation_label=item.calculation_label,
+                    assumption_note=item.assumption_note,
+                    source_ids=list(item.source_ids),
+                    source_url=item.source_url,
+                )
+            )
 
     has_priced_items = any(not i.is_missing and i.amount is not None for i in reconciled_breakdown)
     effective_total: float | None = (
@@ -672,7 +1388,11 @@ def _assemble_budget(
         if analysis is not None
         else BudgetCompleteness.INCOMPLETE
     )
-    missing_categories = list(analysis.missing_categories) if analysis else []
+    missing_categories = (
+        list(analysis.missing_categories)
+        if analysis is not None
+        else [item.category for item in reconciled_breakdown if item.is_missing]
+    )
     remaining_budget: float | None = analysis.remaining_budget if analysis else None
     unconverted = analysis.unconverted_currencies if analysis else {}
     unconverted_cats = list(analysis.unconverted_categories) if analysis else []
@@ -1155,12 +1875,21 @@ def compute_category_statuses(
     route_count = len(content.transportation.routes)
     transfer_count = len(content.transportation.transfers)
     option_count = len(content.transportation.options)
-    if route_count > 0 or transfer_count > 0:
+    has_supported_route = any(
+        r.route_support_status == RouteSupportStatus.SUPPORTED
+        for r in content.transportation.routes
+    )
+    has_sourced_transfer = any(bool(t.source_ids) for t in content.transportation.transfers)
+    if has_supported_route or has_sourced_transfer:
         trans_state = BookingCategoryState.COMPLETED
         trans_msg = None
-    elif option_count > 0 and content.synthesis_status == SynthesisStatus.COMPLETE:
+    elif (route_count > 0 or transfer_count > 0 or option_count > 0) and (
+        content.synthesis_status == SynthesisStatus.COMPLETE
+    ):
         trans_state = BookingCategoryState.PARTIAL
-        trans_msg = "General transport advice available; retry Transportation for specific routes."
+        trans_msg = (
+            "Feasibility checked; specific transport schedules and fares could not be verified."
+        )
     else:
         trans_state = BookingCategoryState.FAILED
         trans_msg = "Transportation routes could not be verified yet."
@@ -1648,8 +2377,7 @@ def attach_research_evidence_refs(
             update={
                 "evidence_refs": build_entity_evidence_refs(
                     entity_name=(
-                        f"{r.mode} {r.departure_location or ''} "
-                        f"-> {r.arrival_location or ''}"
+                        f"{r.mode} {r.departure_location or ''} -> {r.arrival_location or ''}"
                     ).strip(),
                     source_ids=resolve_valid_source_ids(
                         r.source_ids, r.source_urls, source_map=ev_source_map, url_map=url_map

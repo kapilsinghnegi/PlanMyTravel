@@ -1,19 +1,22 @@
-"""Rail and train booking research, official source grounding, and search links."""
+"""Rail and train booking research, feasibility validation, and search links."""
 
 from __future__ import annotations
 
 import hashlib
-from datetime import UTC, date, datetime
+from collections.abc import Sequence
+from datetime import date, datetime
+from typing import Any
 
 from planmytravel.ai.research.brief import ResearchBrief
-from planmytravel.ai.research.sources import normalize_url
-from planmytravel.core.config import Settings
-from planmytravel.planning.booking import (
-    BookingLinkBuilder,
-    classify_external_link_url,
-    sanitize_external_url,
+from planmytravel.ai.research.transport_feasibility import (
+    CanonicalTransportMode,
+    assess_corridor_feasibility,
+    classify_transport_mode,
+    is_indian_rail_corridor,
+    validate_and_normalize_route,
 )
-from planmytravel.planning.money import resolve_explicit_or_parsed_money
+from planmytravel.core.config import Settings
+from planmytravel.planning.booking import BookingLinkBuilder
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import (
     BookingCategoryState,
@@ -21,22 +24,12 @@ from planmytravel.schemas.research import (
     CategoryResearchStatus,
     DataConfidence,
     ExternalLinkSchema,
+    FeasibilityStatus,
     PriceScope,
     ResearchSource,
-    SourceCategory,
+    RouteSupportStatus,
+    ScheduleStatus,
     TransportRouteOption,
-    VerificationStatus,
-)
-
-_OFFICIAL_RAIL_DOMAINS = (
-    "irctc.co.in",
-    "indianrailways.gov.in",
-    "indianrail.gov.in",
-    "nationalrail.co.uk",
-    "amtrak.com",
-    "bahn.de",
-    "sncf-connect.com",
-    "jreast.co.jp",
 )
 
 
@@ -49,17 +42,28 @@ def build_train_search_queries(
     requirements: TripRequirements,
     settings: Settings,
 ) -> list[tuple[str, str]]:
-    """Build train research query when origin and destination differ."""
+    """Build train research query only when continuous rail is not geographically infeasible."""
     origin = (requirements.departure_location or "").strip()
     destination = (requirements.destination or brief.destination).strip()
     if not origin or origin.lower() == destination.lower():
         return []
+    feasibility = assess_corridor_feasibility(origin, destination, mode="rail")
+    if feasibility.status == FeasibilityStatus.INFEASIBLE:
+        return []
     year = date.today().year
     _ = settings
+    if is_indian_rail_corridor(origin, destination):
+        return [
+            (
+                "trains",
+                f"trains from {origin} to {destination} timetable IRCTC Express "
+                f"duration fare {year}",
+            )
+        ]
     return [
         (
             "trains",
-            f"trains from {origin} to {destination} timetable IRCTC Express duration fare {year}",
+            f"trains from {origin} to {destination} rail route operator duration fare {year}",
         )
     ]
 
@@ -70,8 +74,9 @@ def normalize_and_enrich_trains(
     requirements: TripRequirements,
     source_map: dict[str, ResearchSource],
     now: datetime,
+    evidence: Sequence[dict[str, Any]] | None = None,
 ) -> tuple[list[TransportRouteOption], CategoryResearchStatus]:
-    """Normalize rail options without fabricating times or seat availability."""
+    """Normalize rail options with strict geographic feasibility and evidence checks."""
     origin = (requirements.departure_location or "").strip() or None
     destination = (requirements.destination or "Destination").strip()
     travel_date = requirements.travel_dates.start_date if requirements.travel_dates else None
@@ -85,47 +90,46 @@ def normalize_and_enrich_trains(
             last_researched_at=now,
         )
 
+    corridor_feasibility = assess_corridor_feasibility(origin, destination, mode="rail")
+    if corridor_feasibility.status == FeasibilityStatus.INFEASIBLE:
+        return [], CategoryResearchStatus(
+            category="trains",
+            status=BookingCategoryState.SKIPPED,
+            message=(
+                corridor_feasibility.reason
+                or "No continuous passenger rail corridor exists between origin and destination."
+            ),
+            option_count=0,
+            last_researched_at=now,
+        )
+
     rail_routes = [
-        r
-        for r in routes
-        if any(k in r.mode.lower() for k in ("train", "rail", "shatabdi", "vande", "express"))
+        r for r in routes if classify_transport_mode(r.mode) == CanonicalTransportMode.RAIL
     ]
     seen: set[str] = set()
     enriched: list[TransportRouteOption] = []
 
     for idx, route in enumerate(rail_routes):
-        dep = (route.departure_location or origin).strip()
-        arr = (route.arrival_location or destination).strip()
-        dedupe_key = f"{dep.lower()}:{arr.lower()}:{(route.train_number or route.operator or idx)}"
+        validated, _drop_reason = validate_and_normalize_route(
+            route,
+            default_origin=origin,
+            default_destination=destination,
+            source_map=source_map,
+            now=now,
+            evidence=evidence,
+        )
+        if validated is None:
+            continue
+        dep = (validated.departure_location or origin).strip()
+        arr = (validated.arrival_location or destination).strip()
+        dedupe_key = (
+            f"{dep.lower()}:{arr.lower()}:{validated.train_number or validated.operator or idx}"
+        )
         if dedupe_key in seen:
             continue
         seen.add(dedupe_key)
 
-        matched = [source_map[sid] for sid in route.source_ids if sid in source_map]
-        raw_listing = sanitize_external_url(route.listing_url)
-        listing_url = (
-            raw_listing
-            if raw_listing
-            and classify_external_link_url(raw_listing) in ("direct_booking", "official_provider")
-            else None
-        )
-        if not listing_url:
-            for src in matched:
-                if any(
-                    dom in src.domain.lower() for dom in _OFFICIAL_RAIL_DOMAINS
-                ) or src.category in (
-                    SourceCategory.OFFICIAL,
-                    SourceCategory.TRANSPORT,
-                    SourceCategory.BOOKING,
-                ):
-                    cand_url = sanitize_external_url(src.url)
-                    if cand_url and classify_external_link_url(cand_url) in (
-                        "direct_booking",
-                        "official_provider",
-                    ):
-                        listing_url = cand_url
-                        break
-
+        indian_rail = is_indian_rail_corridor(dep, arr)
         info_links = [
             ExternalLinkSchema(
                 label=link.label,
@@ -137,7 +141,10 @@ def normalize_and_enrich_trains(
                 availability_note=link.availability_note,
             )
             for link in BookingLinkBuilder.informational_links_for_urls(
-                [*(s.url for s in matched), *([raw_listing] if raw_listing else [])]
+                [
+                    *(validated.source_urls or []),
+                    *([route.listing_url] if route.listing_url else []),
+                ]
             )
         ]
 
@@ -148,92 +155,33 @@ def normalize_and_enrich_trains(
                 provider=link.provider,
                 link_type=link.link_type,
                 is_external=True,
+                is_search_link=link.is_search_link,
+                availability_note=link.availability_note,
             )
             for link in BookingLinkBuilder.transport_route_links(
                 origin=dep,
                 destination=arr,
                 mode="train",
                 travel_date=travel_date,
-                listing_url=listing_url,
-                provider_name=route.operator or "IRCTC / Rail",
+                listing_url=validated.listing_url,
+                provider_name=validated.operator or ("IRCTC / Rail" if indian_rail else "Rail"),
+                include_indian_providers=indian_rail,
             )
         ][:6]
 
-        is_official = any(
-            any(dom in s.domain.lower() for dom in _OFFICIAL_RAIL_DOMAINS)
-            or s.category == SourceCategory.OFFICIAL
-            for s in matched
-        )
-        parsed_money = resolve_explicit_or_parsed_money(
-            explicit_amount=route.price_amount,
-            explicit_currency=route.price_currency,
-            note=route.price_note,
-            context_text=f"{dep} {arr}",
-            context_currency=None,
-            default_scope=(route.price_scope.value if route.price_scope else "round_trip"),
-        )
-        eff_amount = (
-            float(parsed_money.amount) if parsed_money.amount is not None else route.price_amount
-        )
-        eff_currency = parsed_money.currency or route.price_currency
-        price_status = BookingPriceStatus.UNAVAILABLE
-        if eff_amount is not None:
-            price_status = (
-                BookingPriceStatus.SOURCED_INDICATIVE if matched else BookingPriceStatus.ESTIMATED
-            )
-
-        confidence = DataConfidence.UNKNOWN
-        if matched:
-            oldest = max(
-                (
-                    now
-                    - (
-                        s.retrieved_at.replace(tzinfo=UTC)
-                        if s.retrieved_at.tzinfo is None
-                        else s.retrieved_at
-                    )
-                ).days
-                for s in matched
-            )
-            if oldest > 90:
-                confidence = DataConfidence.OUTDATED_POSSIBLE
-            elif is_official or any(s.verification == VerificationStatus.VERIFIED for s in matched):
-                confidence = DataConfidence.VERIFIED
-            else:
-                confidence = DataConfidence.ESTIMATED
-
         enriched.append(
-            route.model_copy(
+            validated.model_copy(
                 update={
-                    "id": route.id or _train_id(dedupe_key),
+                    "id": validated.id or _train_id(dedupe_key),
                     "mode": "Train",
-                    "departure_location": dep,
-                    "arrival_location": arr,
-                    "listing_url": listing_url,
-                    "price_amount": eff_amount,
-                    "price_currency": eff_currency,
-                    "price_min": (
-                        float(parsed_money.amount_min)
-                        if parsed_money.amount_min is not None
-                        else route.price_min
-                    ),
-                    "price_max": (
-                        float(parsed_money.amount_max)
-                        if parsed_money.amount_max is not None
-                        else route.price_max
-                    ),
-                    "price_status": price_status,
-                    "price_scope": route.price_scope or PriceScope.ROUND_TRIP,
                     "booking_links": links,
                     "informational_links": info_links,
-                    "last_researched_at": route.last_researched_at or now,
-                    "confidence_status": confidence,
-                    "source_urls": [u for u in (normalize_url(s.url) for s in matched) if u][:4],
                 }
             )
         )
 
     if not enriched:
+        indian_rail = is_indian_rail_corridor(origin, destination)
         fallback_links = [
             ExternalLinkSchema(
                 label=link.label,
@@ -241,25 +189,35 @@ def normalize_and_enrich_trains(
                 provider=link.provider,
                 link_type=link.link_type,
                 is_external=True,
+                is_search_link=link.is_search_link,
+                availability_note=link.availability_note,
             )
             for link in BookingLinkBuilder.transport_route_links(
                 origin=origin,
                 destination=destination,
                 mode="train",
                 travel_date=travel_date,
+                include_indian_providers=indian_rail,
             )
         ][:6]
+        note = (
+            corridor_feasibility.reason
+            if corridor_feasibility.reason
+            else "Check train availability, schedules, and fares directly on rail booking sites."
+        )
         enriched.append(
             TransportRouteOption(
                 id=_train_id(f"search:{origin}:{destination}"),
                 mode="Train",
                 departure_location=origin,
                 arrival_location=destination,
-                price_note=(
-                    "Check train availability, schedules, and fares directly on rail booking sites."
-                ),
+                price_note=note[:200],
                 price_status=BookingPriceStatus.UNAVAILABLE,
                 price_scope=PriceScope.PER_PERSON,
+                feasibility_status=corridor_feasibility.status,
+                feasibility_note=corridor_feasibility.reason,
+                route_support_status=RouteSupportStatus.UNAVAILABLE,
+                schedule_status=ScheduleStatus.UNAVAILABLE,
                 booking_links=fallback_links,
                 last_researched_at=now,
                 confidence_status=DataConfidence.UNKNOWN,
@@ -269,16 +227,21 @@ def normalize_and_enrich_trains(
             category="trains",
             status=BookingCategoryState.PARTIAL,
             message=(
-                "Train schedules and fares could not be verified; official rail links provided."
+                "Rail feasibility checked; specific schedules and fares could not be verified."
             ),
             option_count=1,
             last_researched_at=now,
         )
 
+    has_supported = any(r.route_support_status == RouteSupportStatus.SUPPORTED for r in enriched)
     return enriched, CategoryResearchStatus(
         category="trains",
-        status=BookingCategoryState.COMPLETED,
-        message=f"Found {len(enriched)} rail option(s) with booking links.",
+        status=(BookingCategoryState.COMPLETED if has_supported else BookingCategoryState.PARTIAL),
+        message=(
+            f"Found {len(enriched)} rail option(s) with source attribution."
+            if has_supported
+            else "Rail route details and schedules could not be verified from sources."
+        ),
         option_count=len(enriched),
         last_researched_at=now,
     )

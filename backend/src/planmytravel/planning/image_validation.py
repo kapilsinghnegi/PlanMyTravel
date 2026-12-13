@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import socket
 import time
@@ -184,7 +185,7 @@ async def verify_remote_image(
         for _ in range(max_redirects + 1):
             parsed = urlparse(current_url)
             host = parsed.hostname or ""
-            if check_dns and not resolve_public_host(host):
+            if check_dns and not await asyncio.to_thread(resolve_public_host, host):
                 outcome = ImageValidationOutcome(
                     url=safe_url,
                     is_valid=False,

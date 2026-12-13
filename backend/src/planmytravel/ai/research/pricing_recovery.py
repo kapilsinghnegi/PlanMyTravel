@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -52,6 +53,9 @@ async def recover_pricing_from_evidence(
     sources: list[ResearchSource],
     evidence_items: list[object],
     reasoning_effort: str = "low",
+    hotels: Sequence[object] = (),
+    routes: Sequence[object] = (),
+    missing_categories: Sequence[str] = (),
 ) -> tuple[BudgetDraft, LLMCompletion]:
     """Run a focused budget extraction pass over retrieved cost and booking evidence."""
     cost_sections = {
@@ -75,6 +79,28 @@ async def recover_pricing_from_evidence(
         return BudgetDraft(), LLMCompletion(data={}, provider=provider.name, model=provider.model)
 
     source_lines = "\n".join(f"[{src.id}] {src.title[:60]} ({src.domain})" for src in sources[:24])
+    hotel_names = [
+        str(getattr(h, "name", "") or "").strip()
+        for h in hotels[:5]
+        if getattr(h, "name", None)
+    ]
+    route_labels = [
+        (
+            f"{getattr(r, 'mode', '')}: "
+            f"{getattr(r, 'departure_location', '')}->{getattr(r, 'arrival_location', '')}"
+        ).strip()
+        for r in routes[:4]
+        if getattr(r, "departure_location", None) or getattr(r, "arrival_location", None)
+    ]
+    context_lines: list[str] = []
+    if missing_categories:
+        context_lines.append(f"Missing categories to prioritize: {', '.join(missing_categories)}")
+    if hotel_names:
+        context_lines.append(f"Researched accommodation options: {', '.join(hotel_names)}")
+    if route_labels:
+        context_lines.append(f"Researched transport routes: {', '.join(route_labels)}")
+    extra_context = ("\n".join(context_lines) + "\n") if context_lines else ""
+
     stated_budget = (
         f"{brief.budget.get('amount')} {brief.budget.get('currency')}"
         if brief.budget and brief.budget.get("amount") and brief.budget.get("currency")
@@ -86,7 +112,8 @@ async def recover_pricing_from_evidence(
         f"Duration days: {brief.duration_days}\n"
         f"Travellers: {brief.travellers}\n"
         f"Stated budget: {stated_budget}\n"
-        f"Travel style: {brief.travel_style or 'balanced'}\n\n"
+        f"Travel style: {brief.travel_style or 'balanced'}\n"
+        f"{extra_context}\n"
         f"Retrieved Sources:\n{source_lines}\n\n"
         f"Evidence Snippets:\n{formatted_findings}\n\n"
         "Produce a clean, source-grounded `budget` estimate and category `breakdown`."

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 import httpx
@@ -92,7 +93,7 @@ async def enrich_research_images(
     content: ResearchContent,
     *,
     client: httpx.AsyncClient | None = None,
-    timeout_seconds: float = 8.0,
+    timeout_seconds: float = 15.0,
 ) -> ResearchContent:
     """Best-effort async open-license visual discovery on assembled research.
 
@@ -110,7 +111,7 @@ async def enrich_research_images(
 
     enricher = ImageEnricher(allow_category_fallback=False)
     owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=3.5)
+    http = client or httpx.AsyncClient(timeout=4.5)
 
     # Seed used_urls with all already-valid existing entity image URLs so retries
     # never overwrite working photos or produce duplicates across entities.
@@ -233,11 +234,50 @@ async def enrich_research_images(
         if not tasks:
             return content
 
-        results = await gather_bounded(
-            [coro for _, _, coro in tasks],
-            concurrency=4,
-            timeout_seconds=timeout_seconds,
-        )
+        started_at = time.monotonic()
+        priority_entries: list[tuple[int, tuple[str, int, Any]]] = []
+        secondary_entries: list[tuple[int, tuple[str, int, Any]]] = []
+        for pos, entry in enumerate(tasks):
+            kind, idx, _ = entry
+            is_priority = (
+                kind == "destination"
+                or (kind == "attraction" and idx < 6)
+                or (kind == "hotel" and idx < 4)
+            )
+            if is_priority:
+                priority_entries.append((pos, entry))
+            else:
+                secondary_entries.append((pos, entry))
+
+        results: list[Any] = [None] * len(tasks)
+        if priority_entries:
+            wave1_budget = (
+                timeout_seconds
+                if not secondary_entries
+                else max(timeout_seconds * 0.65, min(timeout_seconds, 0.05))
+            )
+            wave1_outcomes = await gather_bounded(
+                [entry[2] for _, entry in priority_entries],
+                concurrency=6,
+                timeout_seconds=wave1_budget,
+            )
+            for (pos, _), outcome in zip(priority_entries, wave1_outcomes, strict=False):
+                results[pos] = outcome
+
+        if secondary_entries:
+            elapsed = time.monotonic() - started_at
+            remaining = timeout_seconds - elapsed
+            if remaining > 0.02:
+                wave2_outcomes = await gather_bounded(
+                    [entry[2] for _, entry in secondary_entries],
+                    concurrency=6,
+                    timeout_seconds=remaining,
+                )
+                for (pos, _), outcome in zip(secondary_entries, wave2_outcomes, strict=False):
+                    results[pos] = outcome
+            else:
+                for _, entry in secondary_entries:
+                    entry[2].close()
 
         def _pick_unique_schema(
             img: EnrichedImage, fallback_name: str

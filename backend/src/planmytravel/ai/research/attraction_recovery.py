@@ -8,6 +8,7 @@ Strict evidence grounding: never fabricates attractions outside retrieved source
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -114,6 +115,7 @@ def build_category_queries_for_target(
     target_category: str,
     brief: ResearchBrief,
     max_queries: int = 3,
+    missing_categories: Sequence[str] = (),
 ) -> list[tuple[str, str]]:
     """Build focused search queries for retrying a single research category."""
     destination = brief.destination
@@ -149,10 +151,24 @@ def build_category_queries_for_target(
             ),
         ][:max_queries]
     if target_category == "pricing":
-        q_cost = f"{destination} trip cost daily budget hotel food transport prices"
-        q_tickets = f"{destination} attraction ticket entry fees local transport cost"
-        return [
-            ("costs", q_cost.strip()),
-            ("costs", q_tickets.strip()),
-        ][:max_queries]
+        missing_low = " ".join(missing_categories).lower()
+        queries: list[tuple[str, str]] = []
+        if not missing_categories or "accommodation" in missing_low or "hotel" in missing_low:
+            queries.append(
+                ("costs", f"{destination} hotel room price per night budget midrange rates")
+            )
+        if brief.departure_location and (
+            not missing_categories or "flight" in missing_low or "rail" in missing_low
+        ):
+            queries.append(
+                (
+                    "costs",
+                    f"{brief.departure_location} to {destination} flight train ticket price",
+                )
+            )
+        queries.append(
+            ("costs", f"{destination} trip cost daily budget food local transport prices")
+        )
+        queries.append(("costs", f"{destination} attraction ticket entry fees museum prices"))
+        return queries[:max_queries]
     return []

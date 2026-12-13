@@ -12,8 +12,10 @@ from datetime import date
 
 from planmytravel.ai.research.booking.orchestrator import BookingResearchOrchestrator
 from planmytravel.ai.research.brief import ResearchBrief
+from planmytravel.ai.research.transport_feasibility import assess_corridor_feasibility
 from planmytravel.core.config import Settings
 from planmytravel.schemas.requirements import Budget, TripRequirements
+from planmytravel.schemas.research import FeasibilityStatus
 
 # Core categories searched across all trips.
 CORE_SECTIONS: tuple[str, ...] = (
@@ -69,6 +71,47 @@ def _budget_hint(brief: ResearchBrief) -> str:
     return ""
 
 
+def _build_transportation_overview_query(
+    *,
+    origin: str | None,
+    destination: str,
+) -> str:
+    dep = f"from {origin.strip()} " if origin and origin.strip() else ""
+    if origin and origin.strip():
+        rail_feas = assess_corridor_feasibility(origin, destination, mode="rail")
+        road_feas = assess_corridor_feasibility(origin, destination, mode="road")
+        if (
+            rail_feas.status == FeasibilityStatus.INFEASIBLE
+            and road_feas.status == FeasibilityStatus.INFEASIBLE
+        ):
+            return _join(
+                dep,
+                "to",
+                destination,
+                "flights multimodal connections airport transfers and getting around",
+            )
+        if rail_feas.status == FeasibilityStatus.INFEASIBLE:
+            road_phrase = (
+                "seasonal mountain road conditions"
+                if road_feas.status == FeasibilityStatus.SEASONAL_OR_CONDITIONAL
+                else "buses road routes"
+            )
+            return _join(
+                dep,
+                "to",
+                destination,
+                "flights",
+                road_phrase,
+                "airport transfers and getting around",
+            )
+    return _join(
+        dep,
+        "to",
+        destination,
+        "flights trains buses airport transfers and local getting around",
+    )
+
+
 def _dedupe(entries: list[tuple[str, str]]) -> list[tuple[str, str]]:
     seen: set[str] = set()
     unique: list[tuple[str, str]] = []
@@ -95,7 +138,6 @@ def build_queries(
     interests = _interest_terms(brief)
     style = _style_terms(brief)
     budget = _budget_hint(brief)
-    departure = f"from {brief.departure_location} " if brief.departure_location else ""
 
     if requirements is None:
         budget_obj = None
@@ -163,11 +205,9 @@ def build_queries(
         ),
         (
             "transportation",
-            _join(
-                departure,
-                "to",
-                destination,
-                "flights trains buses airport transfers and local getting around",
+            _build_transportation_overview_query(
+                origin=brief.departure_location,
+                destination=destination,
             ),
         ),
     ]

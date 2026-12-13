@@ -1065,6 +1065,77 @@ def resolve_hotel_line_item(
     )
 
 
+def _describe_unpriced_hotel(
+    *,
+    hotels: list[dict[str, Any]],
+    stay: StayParameters,
+    primary_currency: str | None,
+) -> tuple[BudgetLineItem | None, str | None]:
+    """Preserve grounded hotel identity and sources when nightly pricing is unavailable."""
+    named_hotels = [h for h in hotels if str(h.get("name") or "").strip()]
+    if not named_hotels:
+        return None, None
+    selected = next((h for h in named_hotels if h.get("is_selected")), None)
+    chosen = selected or named_hotels[0]
+    is_selected = selected is not None
+    name = str(chosen.get("name") or "").strip()
+    hotel_nights = stay.nights
+    if stay.nights_source != "explicit_dates":
+        h_in = _coerce_iso_date(chosen.get("checkin_date"))
+        h_out = _coerce_iso_date(chosen.get("checkout_date"))
+        if h_in and h_out and h_out > h_in:
+            hotel_nights = max(1, (h_out - h_in).days)
+    hotel_rooms = stay.rooms
+    if stay.rooms_source != "explicit" and chosen.get("rooms"):
+        hotel_rooms = max(1, int(chosen["rooms"]))
+
+    night_word = "night" if hotel_nights == 1 else "nights"
+    room_word = "room" if hotel_rooms == 1 else "rooms"
+    prefix = "Selected stay" if is_selected else "Researched stay"
+    extra_count = len(named_hotels) - 1
+    extra_suffix = (
+        f" (+{extra_count} more researched option{'s' if extra_count != 1 else ''})"
+        if not is_selected and extra_count > 0
+        else ""
+    )
+    note = (
+        f"{prefix}: {name}{extra_suffix} ({hotel_nights} {night_word}, {hotel_rooms} {room_word}) "
+        "— nightly rate unavailable; verify pricing via external booking links."
+    )
+    selection_note = (
+        f"Accommodation identifies {name} "
+        f"({hotel_nights} {night_word} \u00d7 {hotel_rooms} {room_word}), "
+        "but verified nightly pricing is unavailable — check external provider links."
+    )
+    item_currency = (str(chosen.get("currency") or primary_currency or "USD")).upper()
+    return (
+        BudgetLineItem(
+            category=CanonicalBudgetCategory.ACCOMMODATION,
+            label="Accommodation",
+            unit_amount=None,
+            total_amount=None,
+            currency=item_currency,
+            scope="unknown",
+            pricing_basis="unknown",
+            nights=hotel_nights,
+            rooms=hotel_rooms,
+            travellers=stay.travellers,
+            price_source="missing",
+            calculation_label=None,
+            assumption_note=None,
+            is_missing=True,
+            is_estimated=True,
+            note=note,
+            original_amount=None,
+            original_currency=None,
+            source_ids=tuple(str(s) for s in (chosen.get("source_ids") or ()) if s)[:4],
+            source_url=chosen.get("listing_url")
+            or next((str(u) for u in (chosen.get("source_urls") or ()) if u), None),
+        ),
+        selection_note,
+    )
+
+
 def resolve_route_line_item(
     *,
     routes: list[dict[str, Any]],
@@ -1190,6 +1261,15 @@ def reconcile_macro_budget_items(
         primary_currency=primary_currency,
         fx_rates=fx_rates,
     )
+    unpriced_hotel, unpriced_hotel_note = (
+        (None, None)
+        if chosen_hotel is not None
+        else _describe_unpriced_hotel(
+            hotels=hotels,
+            stay=stay,
+            primary_currency=primary_currency,
+        )
+    )
     chosen_route: BudgetLineItem | None = None
     route_sel_note: str | None = None
     if allow_routes_without_origin or departure_location:
@@ -1207,6 +1287,7 @@ def reconcile_macro_budget_items(
     items: list[BudgetLineItem] = []
     seen_cats: set[CanonicalBudgetCategory] = set()
     used_hotel_note = False
+    used_unpriced_hotel_note = False
     used_route_note = False
 
     for raw in raw_breakdown:
@@ -1238,6 +1319,18 @@ def reconcile_macro_budget_items(
             seen_cats.add(cat)
             items.append(chosen_hotel)
             used_hotel_note = True
+            continue
+
+        if (
+            cat == CanonicalBudgetCategory.ACCOMMODATION
+            and not is_user_entered
+            and chosen_hotel is None
+            and unpriced_hotel is not None
+            and (bool(raw.get("is_missing")) or raw.get("amount") is None)
+        ):
+            seen_cats.add(cat)
+            items.append(unpriced_hotel)
+            used_unpriced_hotel_note = True
             continue
 
         if (
@@ -1352,6 +1445,10 @@ def reconcile_macro_budget_items(
         seen_cats.add(CanonicalBudgetCategory.ACCOMMODATION)
         items.append(chosen_hotel)
         used_hotel_note = True
+    elif unpriced_hotel is not None and CanonicalBudgetCategory.ACCOMMODATION not in seen_cats:
+        seen_cats.add(CanonicalBudgetCategory.ACCOMMODATION)
+        items.append(unpriced_hotel)
+        used_unpriced_hotel_note = True
 
     if chosen_route is not None and CanonicalBudgetCategory.FLIGHTS not in seen_cats:
         seen_cats.add(CanonicalBudgetCategory.FLIGHTS)
@@ -1360,6 +1457,8 @@ def reconcile_macro_budget_items(
 
     if used_hotel_note and hotel_sel_note:
         selection_notes.append(hotel_sel_note)
+    elif used_unpriced_hotel_note and unpriced_hotel_note:
+        selection_notes.append(unpriced_hotel_note)
     if used_route_note and route_sel_note:
         selection_notes.append(route_sel_note)
 
