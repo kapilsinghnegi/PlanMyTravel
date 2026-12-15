@@ -13,9 +13,17 @@ from collections.abc import Sequence
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from planmytravel.ai.llm.base import LLMProvider
+from planmytravel.ai.llm.budget import (
+    prepare_budgeted_research_prompt,
+    resolve_effective_provider,
+)
 from planmytravel.ai.llm.types import LLMCompletion
+from planmytravel.ai.providers.groq import to_strict_json_schema
 from planmytravel.ai.research.brief import ResearchBrief
-from planmytravel.ai.research.findings import format_findings
+from planmytravel.ai.research.findings import (
+    format_findings,
+    select_relevant_sources_for_findings,
+)
 from planmytravel.ai.research.synthesis import prune_schema_node
 from planmytravel.core.exceptions import AIResponseValidationError
 from planmytravel.schemas.research import (
@@ -74,31 +82,60 @@ async def recover_attractions_from_evidence(
     if not scoped_items:
         scoped_items = list(evidence_items)
 
-    formatted_findings = format_findings(scoped_items, max_chars=3600)
-    if not formatted_findings.strip():
+    initial_findings = format_findings(scoped_items, max_chars=3600)
+    if not initial_findings.strip():
         return AttractionRecoveryDraft(), LLMCompletion(
             data={}, provider=provider.name, model=provider.model
         )
 
-    source_lines = "\n".join(f"[{src.id}] {src.title[:60]} ({src.domain})" for src in sources[:24])
     interests_text = ", ".join(brief.interests) if brief.interests else "general sightseeing"
-    user_prompt = (
-        f"Destination: {brief.destination}\n"
-        f"Duration days: {brief.duration_days}\n"
-        f"Interests: {interests_text}\n"
-        f"Travel style: {brief.travel_style or 'balanced'}\n\n"
-        f"Retrieved Sources:\n{source_lines}\n\n"
-        f"Evidence Snippets:\n{formatted_findings}\n\n"
-        "Extract as many distinct, real, source-backed attractions (aim for 4-10 if present) "
-        "along with local experiences, day trips, and notable food spots supported by the evidence."
-    )
+
+    def _build_prompts(cap: int) -> tuple[str, list[dict[str, str]]]:
+        formatted_findings = (
+            initial_findings if cap == 3600 else format_findings(scoped_items, max_chars=cap)
+        )
+        relevant_sources = select_relevant_sources_for_findings(
+            sources, formatted_findings, max_sources=24
+        )
+        source_lines = "\n".join(
+            f"[{src.id}] {src.title[:60]} ({src.domain})" for src in relevant_sources
+        )
+        user_prompt = (
+            f"Destination: {brief.destination}\n"
+            f"Duration days: {brief.duration_days}\n"
+            f"Interests: {interests_text}\n"
+            f"Travel style: {brief.travel_style or 'balanced'}\n\n"
+            f"Retrieved Sources:\n{source_lines}\n\n"
+            f"Evidence Snippets:\n{formatted_findings}\n\n"
+            "Extract as many distinct, real, source-backed attractions (aim for 4-10 if present) "
+            "along with local experiences, day trips, and notable food spots supported by "
+            "the evidence."
+        )
+        return _ATTRACTION_RECOVERY_SYSTEM_PROMPT, [{"role": "user", "content": user_prompt}]
+
     schema_dict = prune_schema_node(AttractionRecoveryDraft.model_json_schema())
+    strict_schema = to_strict_json_schema(schema_dict)
+    provider_settings = getattr(provider, "settings", None)
+    provider_name, model_name = resolve_effective_provider(provider, provider_settings)
+    _, messages, budget_plan = prepare_budgeted_research_prompt(
+        provider_name=provider_name,
+        model=model_name,
+        settings=provider_settings,
+        initial_cap=3600,
+        compaction_caps=(2400, 1500),
+        build_prompts=_build_prompts,
+        schema=strict_schema,
+        desired_max_completion_tokens=2200,
+        reasoning_effort=reasoning_effort,
+        min_target_visible_tokens=1000,
+        operation="research_attraction_recovery",
+    )
     completion = await provider.complete_json(
         system_prompt=_ATTRACTION_RECOVERY_SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": user_prompt}],
+        messages=messages,
         schema=schema_dict,
         schema_name="attraction_recovery_draft",
-        max_completion_tokens=2200,
+        max_completion_tokens=budget_plan.completion_tokens,
         reasoning_effort=reasoning_effort,
         operation="research_attraction_recovery",
     )

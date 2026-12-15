@@ -18,7 +18,7 @@ from __future__ import annotations
 import enum
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -45,6 +45,7 @@ from planmytravel.schemas.research import (
     DataConfidence,
     FeasibilityStatus,
     ResearchSource,
+    RoadRoutingMetadata,
     RouteSupportStatus,
     ScheduleStatus,
     SourceCategory,
@@ -777,7 +778,7 @@ def assess_corridor_feasibility(
                 status=FeasibilityStatus.INFEASIBLE,
                 reason=f"Direct water/ferry transport does not serve inland hub {inland_hub}.",
             )
-        if ferry_topology is not None and ferry_topology.status in {"supported", "ambiguous"}:
+        if ferry_topology is not None and ferry_topology.status == "supported":
             return CorridorFeasibility(
                 mode=canon_mode,
                 status=FeasibilityStatus.SEASONAL_OR_CONDITIONAL,
@@ -785,6 +786,15 @@ def assess_corridor_feasibility(
                 reason=(
                     "Mapped OpenStreetMap ferry topology connects this corridor; actual passenger "
                     "service, seasonal schedules, and fares require external source verification."
+                ),
+            )
+        if ferry_topology is not None and ferry_topology.status == "ambiguous":
+            return CorridorFeasibility(
+                mode=canon_mode,
+                status=FeasibilityStatus.UNKNOWN,
+                reason=(
+                    "Multiple mapped OpenStreetMap ferry routes match this corridor; specific "
+                    "route connectivity and passenger service require external verification."
                 ),
             )
         if ferry_topology is not None and ferry_topology.status in {
@@ -834,12 +844,17 @@ def assess_corridor_feasibility(
         and d_geo.landmass is not None
         and o_geo.landmass != d_geo.landmass
     ):
-        extra_ferry = (
-            " Mapped OpenStreetMap ferry topology supports the geographical water crossing; "
-            "schedules and fares require verification."
-            if ferry_topology is not None and ferry_topology.status in {"supported", "ambiguous"}
-            else ""
-        )
+        extra_ferry = ""
+        if ferry_topology is not None and ferry_topology.status == "supported":
+            extra_ferry = (
+                " Mapped OpenStreetMap ferry topology supports the geographical water crossing; "
+                "schedules and fares require verification."
+            )
+        elif ferry_topology is not None and ferry_topology.status == "ambiguous":
+            extra_ferry = (
+                " Mapped OpenStreetMap ferry topology is ambiguous across multiple routes; "
+                "the water crossing requires external verification."
+            )
         return CorridorFeasibility(
             mode=canon_mode,
             status=FeasibilityStatus.MULTIMODAL_REQUIRED,
@@ -1239,6 +1254,39 @@ def _has_verified_schedule_evidence(
     )
 
 
+def _lookup_ferry_topology(
+    dep: str | None,
+    arr: str | None,
+    *,
+    ferry_topology: FerryTopologyAssessment | None = None,
+    ferry_topologies: Mapping[tuple[str, str], FerryTopologyAssessment] | None = None,
+) -> FerryTopologyAssessment | None:
+    if ferry_topology is not None:
+        return ferry_topology
+    if not ferry_topologies or not dep or not arr:
+        return None
+    key = (" ".join(dep.lower().split()), " ".join(arr.lower().split()))
+    return ferry_topologies.get(key)
+
+
+def _lookup_road_routing(
+    dep: str | None,
+    arr: str | None,
+    *,
+    mode: str | None,
+    road_routing: RoadRoutingMetadata | None = None,
+    road_routes: Mapping[tuple[str, str], RoadRoutingMetadata] | None = None,
+) -> RoadRoutingMetadata | None:
+    if classify_transport_mode(mode) != CanonicalTransportMode.ROAD:
+        return None
+    if road_routing is not None:
+        return road_routing
+    if not road_routes or not dep or not arr:
+        return None
+    key = (" ".join(dep.lower().split()), " ".join(arr.lower().split()))
+    return road_routes.get(key)
+
+
 def _normalize_segments(
     route: TransportRouteOption,
     *,
@@ -1246,6 +1294,8 @@ def _normalize_segments(
     arr: str,
     source_map: dict[str, ResearchSource],
     evidence: Sequence[dict[str, Any]] | None,
+    ferry_topologies: Mapping[tuple[str, str], FerryTopologyAssessment] | None = None,
+    road_routes: Mapping[tuple[str, str], RoadRoutingMetadata] | None = None,
 ) -> list[TransportSegment]:
     if not route.segments:
         return []
@@ -1253,7 +1303,13 @@ def _normalize_segments(
     for seg in route.segments[:6]:
         seg_dep = (seg.origin or dep or "").strip() or None
         seg_arr = (seg.destination or arr or "").strip() or None
-        seg_feas = assess_corridor_feasibility(seg_dep, seg_arr, mode=seg.mode)
+        seg_ferry = _lookup_ferry_topology(seg_dep, seg_arr, ferry_topologies=ferry_topologies)
+        seg_feas = assess_corridor_feasibility(
+            seg_dep,
+            seg_arr,
+            mode=seg.mode,
+            ferry_topology=seg_ferry,
+        )
         if seg_feas.status == FeasibilityStatus.INFEASIBLE:
             continue
         seg_matched = [source_map[sid] for sid in seg.source_ids if sid in source_map]
@@ -1273,6 +1329,12 @@ def _normalize_segments(
         else:
             seg_supported = bool(seg_matched)
 
+        seg_road = seg.road_routing or _lookup_road_routing(
+            seg_dep,
+            seg_arr,
+            mode=seg.mode,
+            road_routes=road_routes,
+        )
         if not seg_supported:
             out.append(
                 seg.model_copy(
@@ -1286,6 +1348,7 @@ def _normalize_segments(
                         "price_amount": None,
                         "price_currency": None,
                         "price_status": BookingPriceStatus.UNAVAILABLE,
+                        "road_routing": seg_road,
                         "source_ids": [],
                         "source_urls": [],
                     }
@@ -1352,6 +1415,7 @@ def _normalize_segments(
                     "price_amount": seg_price_amt,
                     "price_currency": seg_price_curr,
                     "price_status": seg_price_status,
+                    "road_routing": seg_road,
                     "source_ids": [s.id for s in seg_matched][:4],
                     "source_urls": [s.url for s in seg_matched if s.url][:4],
                 }
@@ -1369,15 +1433,24 @@ def validate_and_normalize_route(
     now: datetime,
     evidence: Sequence[dict[str, Any]] | None = None,
     ferry_topology: FerryTopologyAssessment | None = None,
+    ferry_topologies: Mapping[tuple[str, str], FerryTopologyAssessment] | None = None,
+    road_routing: RoadRoutingMetadata | None = None,
+    road_routes: Mapping[tuple[str, str], RoadRoutingMetadata] | None = None,
 ) -> tuple[TransportRouteOption | None, str | None]:
     """Validate corridor feasibility and corroborate individual route/segment claims."""
     dep = (route.departure_location or default_origin or "").strip() or None
     arr = (route.arrival_location or default_destination or "").strip()
+    eff_ferry = _lookup_ferry_topology(
+        dep,
+        arr,
+        ferry_topology=ferry_topology,
+        ferry_topologies=ferry_topologies,
+    )
     feasibility = assess_corridor_feasibility(
         dep,
         arr,
         mode=route.mode,
-        ferry_topology=ferry_topology,
+        ferry_topology=eff_ferry,
     )
 
     if feasibility.status == FeasibilityStatus.INFEASIBLE:
@@ -1435,6 +1508,15 @@ def validate_and_normalize_route(
             arr=arr,
             source_map=source_map,
             evidence=evidence,
+            ferry_topologies=ferry_topologies,
+            road_routes=road_routes,
+        )
+        eff_road = route.road_routing or _lookup_road_routing(
+            dep,
+            arr,
+            mode=route.mode,
+            road_routing=road_routing,
+            road_routes=road_routes,
         )
         return (
             route.model_copy(
@@ -1465,6 +1547,7 @@ def validate_and_normalize_route(
                     "route_support_status": RouteSupportStatus.UNVERIFIED,
                     "schedule_status": ScheduleStatus.UNAVAILABLE,
                     "segments": cleaned_segments,
+                    "road_routing": eff_road,
                     "listing_url": None,
                     "source_ids": [],
                     "source_urls": [],
@@ -1634,6 +1717,15 @@ def validate_and_normalize_route(
         arr=arr,
         source_map=source_map,
         evidence=evidence,
+        ferry_topologies=ferry_topologies,
+        road_routes=road_routes,
+    )
+    eff_road = route.road_routing or _lookup_road_routing(
+        dep,
+        arr,
+        mode=route.mode,
+        road_routing=road_routing,
+        road_routes=road_routes,
     )
 
     return (
@@ -1662,6 +1754,7 @@ def validate_and_normalize_route(
                 "route_support_status": RouteSupportStatus.SUPPORTED,
                 "schedule_status": schedule_status,
                 "segments": cleaned_segments,
+                "road_routing": eff_road,
                 "confidence_status": confidence,
                 "last_researched_at": route.last_researched_at or now,
                 "source_ids": [s.id for s in matched][:4],

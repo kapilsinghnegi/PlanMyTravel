@@ -69,6 +69,9 @@ All configuration values below are verified directly against `backend/src/planmy
 | `RESEARCH_SEARCH_PROVIDER` | No | `tavily` | Active web search provider (`tavily` supported today) |
 | `RESEARCH_MAX_CONCURRENCY` / `RESEARCH_MAX_RESULTS_PER_QUERY` / `RESEARCH_EVIDENCE_MAX_AGE_DAYS` | No | `3` / `6` / `30` | Search concurrency, per-query limit, and evidence freshness threshold |
 | `RESEARCH_REASONING_EFFORT` / `RESEARCH_SYNTHESIS_MAX_COMPLETION_TOKENS` / `RESEARCH_MAX_SOURCES` / `RESEARCH_EVIDENCE_MAX_CHARS` / `RESEARCH_MAX_CONCURRENT_JOBS` | No | `low` / `3400` / `40` / `3500` / `1` | Synthesis budgets and worker job concurrency |
+| `OPENROUTESERVICE_API_KEY` | No | `""` | Optional server-side OpenRouteService API key (via `Authorization` header); leave blank to skip ORS road routing |
+| `OPENROUTESERVICE_ENABLED` / `OPENROUTESERVICE_BASE_URL` / `OPENROUTESERVICE_PROFILE` / `OPENROUTESERVICE_TIMEOUT_SECONDS` | No | `true` / `https://api.heigit.org/openrouteservice` / `driving-car` / `15.0` | Hosted HeiGIT ORS Directions v2 endpoint (`{base_url}/v2/directions/{profile}`), routing profile, and timeout; legacy `api.openrouteservice.org` (removed 2026-11-24) is rejected with a migration error |
+| `OPENROUTESERVICE_DAILY_LIMIT` / `OPENROUTESERVICE_PER_MINUTE_LIMIT` / `OPENROUTESERVICE_CACHE_TTL_SECONDS` / `OPENROUTESERVICE_MAX_CONCURRENCY` | No | `2000` / `40` / `604800` / `2` | Process-local 24-hour rolling daily & per-minute ORS quota guards (not account-wide across multiple worker processes; verified against HeiGIT ORS docs 2026-12-17) and TTL cache settings; attribution `© openrouteservice.org by HeiGIT \| Map data © OpenStreetMap contributors` |
 
 ### Background Worker, FX, Sharing & Rate Limits
 

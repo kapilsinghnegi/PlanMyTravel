@@ -771,6 +771,8 @@ def assemble_research(
     fx_rates: FXRateTable | None = None,
     provider_results: Sequence[ProviderResult] | None = None,
     airport_reference: Any | None = None,
+    ferry_topologies: Any | None = None,
+    road_routes: Any | None = None,
 ) -> ResearchContent:
     """Assemble only source-backed, schema-validated, normalized research output.
 
@@ -910,6 +912,8 @@ def assemble_research(
         now=now,
         enricher=enricher,
         airport_reference=airport_reference,
+        ferry_topologies=ferry_topologies,
+        road_routes=road_routes,
     )
     normalized_hotels = booking_bundle.hotels
     normalized_areas = booking_bundle.areas
@@ -2479,6 +2483,29 @@ def attach_research_evidence_refs(
         )
         for h in content.accommodation.hotels
     ]
+    insights = [
+        ins.model_copy(
+            update={
+                "source_ids": (
+                    ins_sids := resolve_valid_source_ids(
+                        ins.source_ids, None, source_map=ev_source_map, url_map=url_map
+                    )
+                ),
+                "evidence_refs": (
+                    build_entity_evidence_refs(
+                        entity_name=ins.title,
+                        source_ids=ins_sids,
+                        source_map=ev_source_map,
+                        evidence_by_sid=ev_by_sid,
+                        primary_claim_type=EvidenceClaimType.FACT,
+                    )
+                    if ins_sids
+                    else ins.evidence_refs
+                ),
+            }
+        )
+        for ins in content.insights
+    ]
     practical_sids = resolve_valid_source_ids(
         content.practical_info.source_ids, None, source_map=ev_source_map, url_map=url_map, limit=6
     )
@@ -2582,6 +2609,7 @@ def attach_research_evidence_refs(
     return content.model_copy(
         update={
             "sources": enriched_sources,
+            "insights": insights,
             "attractions": attractions,
             "local_experiences": experiences,
             "restaurants": restaurants,

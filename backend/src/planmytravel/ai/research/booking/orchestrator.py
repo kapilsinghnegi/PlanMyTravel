@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -24,6 +25,7 @@ from planmytravel.ai.research.booking.transfers import (
     normalize_and_enrich_transfers,
 )
 from planmytravel.ai.research.brief import ResearchBrief
+from planmytravel.ai.research.providers.osm_ferry import FerryTopologyAssessment
 from planmytravel.ai.research.providers.ourairports import OurAirportsReferenceService
 from planmytravel.ai.research.transport_feasibility import (
     CanonicalTransportMode,
@@ -44,6 +46,7 @@ from planmytravel.schemas.research import (
     HotelOption,
     PriceScope,
     ResearchSource,
+    RoadRoutingMetadata,
     TransferOption,
     TransportRouteOption,
 )
@@ -91,6 +94,8 @@ class BookingResearchOrchestrator:
         now: datetime,
         enricher: ImageEnricher,
         airport_reference: OurAirportsReferenceService | None = None,
+        ferry_topologies: Mapping[tuple[str, str], FerryTopologyAssessment] | None = None,
+        road_routes: Mapping[tuple[str, str], RoadRoutingMetadata] | None = None,
     ) -> BookingResearchBundle:
         """Run each booking category normalization independently so errors stay isolated."""
         statuses: list[CategoryResearchStatus] = []
@@ -182,6 +187,8 @@ class BookingResearchOrchestrator:
                 source_map=source_map,
                 now=now,
                 evidence=evidence,
+                ferry_topologies=ferry_topologies,
+                road_routes=road_routes,
             )
             if validated is None:
                 continue

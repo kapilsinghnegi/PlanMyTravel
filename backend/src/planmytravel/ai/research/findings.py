@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+import re
+from collections.abc import Iterable, Sequence
 
 from planmytravel.ai.research.sources import source_id_for_url
+
+_SOURCE_ID_RE = re.compile(r"\[(s[a-f0-9]+)\]")
 
 _MAX_CONTENT_PER_ITEM = 280
 _LOW_SIGNAL_HOSTS = (
@@ -124,4 +127,22 @@ def format_findings(
     return text[:max_chars]
 
 
-__all__ = ["format_findings"]
+def select_relevant_sources_for_findings[SourceT](
+    sources: Sequence[SourceT],
+    findings: str,
+    *,
+    max_sources: int = 24,
+) -> list[SourceT]:
+    """Filter sources to those cited in ``findings``, preserving fallback attribution."""
+    findings_source_ids = set(_SOURCE_ID_RE.findall(findings))
+    relevant = [
+        src
+        for src in sources
+        if not findings_source_ids or getattr(src, "id", None) in findings_source_ids
+    ][:max_sources]
+    if not relevant:
+        return list(sources[:max_sources])
+    return relevant
+
+
+__all__ = ["format_findings", "select_relevant_sources_for_findings"]

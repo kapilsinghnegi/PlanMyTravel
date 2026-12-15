@@ -18,12 +18,16 @@ from typing import Any
 
 import httpx
 
+from planmytravel.ai.llm.budget import calculate_completion_budget
 from planmytravel.ai.llm.errors import (
+    LLMCompletionTruncatedError,
     LLMErrorCategory,
     LLMProviderFailure,
     classify_rate_limit_message,
     is_daily_quota,
+    is_json_truncation_syntax,
     is_rate_limit,
+    is_truncation_finish_reason,
     retry_after_from_message,
     retry_after_seconds,
 )
@@ -110,20 +114,44 @@ class OpenAICompatibleProvider:
         reasoning_effort: str | None = None,
         operation: str = "synthesis",
     ) -> LLMCompletion:
-        schema_text = json.dumps(schema, ensure_ascii=False)
+        schema_text = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
         prompt = (
             f"{system_prompt}\n\nReturn only a JSON object matching this JSON schema "
             f"(schema name: {schema_name}):\n{schema_text}"
         )
-        payload = {
-            "model": self.model,
-            "messages": [{"role": "system", "content": prompt}, *messages],
-            "temperature": self.settings.llm_temperature,
-            "max_tokens": max_completion_tokens or self.settings.llm_max_completion_tokens,
-        }
+        desired_tokens = max_completion_tokens or self.settings.llm_max_completion_tokens
+        budget_plan = calculate_completion_budget(
+            provider_name=self.name,
+            model=self.model,
+            system_prompt=prompt,
+            messages=messages,
+            desired_max_completion_tokens=desired_tokens,
+            schema=None,
+            strategy="plain",
+            reasoning_effort=reasoning_effort,
+            settings=self.settings,
+        )
+        if not budget_plan.fits:
+            raise LLMProviderFailure(
+                f"Fallback request exceeds token budget: {budget_plan.reason}",
+                provider=self.name,
+                model=self.model,
+                category=LLMErrorCategory.BAD_REQUEST,
+            )
 
+        effective_max_tokens = budget_plan.completion_tokens
+        current_messages = list(messages)
         last_error: Exception | None = None
         for attempt in range(self.settings.llm_max_retries + 1):
+            payload = {
+                "model": self.model,
+                "messages": [{"role": "system", "content": prompt}, *current_messages],
+                "temperature": self.settings.llm_temperature,
+                "max_tokens": effective_max_tokens,
+            }
+            last_content: str = ""
+            last_finish_reason: str | None = None
+            last_usage = TokenUsage()
             try:
                 response = await self._client.post(
                     f"{self._base_url}/chat/completions",
@@ -136,22 +164,38 @@ class OpenAICompatibleProvider:
                 if response.status_code >= 400:
                     self._raise_for_status(response)
                 data = response.json()
-                content = (
-                    data.get("choices", [{}])[0].get("message", {}).get("content") or ""
-                ).strip()
-                if not content:
+                choice = (data.get("choices") or [{}])[0]
+                last_finish_reason = choice.get("finish_reason")
+                last_usage = self._usage(data.get("usage"))
+                last_content = (choice.get("message", {}).get("content") or "").strip()
+
+                if is_truncation_finish_reason(last_finish_reason):
+                    raise LLMCompletionTruncatedError(
+                        "The fallback AI completion was truncated before finishing valid JSON",
+                        provider=self.name,
+                        model=self.model,
+                        finish_reason=last_finish_reason,
+                        strategy="plain",
+                        max_completion_tokens=effective_max_tokens,
+                        usage=last_usage,
+                    )
+
+                if not last_content:
                     raise AIResponseValidationError("The AI provider returned an empty response")
                 return LLMCompletion(
-                    data=_parse_json_content(content),
+                    data=_parse_json_content(last_content),
                     provider=self.name,
                     model=self.model,
-                    usage=self._usage(data.get("usage")),
+                    usage=last_usage,
                     estimated_cost=estimate_cost(
-                        self._usage(data.get("usage")),
+                        last_usage,
                         input_cost_per_million=self.settings.fallback_llm_input_cost_per_million,
                         output_cost_per_million=self.settings.fallback_llm_output_cost_per_million,
                     ),
+                    finish_reason=last_finish_reason,
                 )
+            except LLMCompletionTruncatedError:
+                raise
             except LLMProviderFailure as exc:
                 last_error = exc
                 wait = exc.retry_after
@@ -189,7 +233,29 @@ class OpenAICompatibleProvider:
             except (httpx.HTTPError, json.JSONDecodeError) as exc:
                 last_error = exc
                 if isinstance(exc, json.JSONDecodeError):
+                    if is_json_truncation_syntax(last_content, exc):
+                        raise LLMCompletionTruncatedError(
+                            "The fallback AI completion returned incomplete JSON consistent with "
+                            "truncation",
+                            provider=self.name,
+                            model=self.model,
+                            finish_reason=last_finish_reason,
+                            strategy="plain",
+                            max_completion_tokens=effective_max_tokens,
+                            usage=last_usage,
+                        ) from exc
                     if attempt < self.settings.llm_max_retries:
+                        current_messages = [
+                            *messages,
+                            {
+                                "role": "user",
+                                "content": (
+                                    "Your previous response was not valid JSON. Return ONLY one "
+                                    "valid JSON object matching the schema with no surrounding "
+                                    "prose."
+                                ),
+                            },
+                        ]
                         await asyncio.sleep(_backoff(attempt))
                         continue
                     raise AIResponseValidationError(
@@ -321,10 +387,15 @@ class OpenAICompatibleProvider:
         input_tokens = int(raw.get("prompt_tokens") or 0)
         output_tokens = int(raw.get("completion_tokens") or 0)
         total_tokens = int(raw.get("total_tokens") or input_tokens + output_tokens)
+        details = raw.get("completion_tokens_details")
+        reasoning_tokens = (
+            int(details.get("reasoning_tokens") or 0) if isinstance(details, dict) else 0
+        )
         return TokenUsage(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             total_tokens=total_tokens,
+            reasoning_tokens=reasoning_tokens,
         )
 
 

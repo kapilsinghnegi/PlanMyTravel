@@ -9,7 +9,12 @@ import pytest
 from groq import APIConnectionError, BadRequestError, RateLimitError
 from pydantic import SecretStr
 
-from planmytravel.ai.llm.errors import LLMErrorCategory, LLMProviderFailure
+from planmytravel.ai.llm.budget import calculate_completion_budget, estimate_text_tokens
+from planmytravel.ai.llm.errors import (
+    LLMCompletionTruncatedError,
+    LLMErrorCategory,
+    LLMProviderFailure,
+)
 from planmytravel.ai.providers.groq import GroqProvider, to_strict_json_schema
 from planmytravel.core.config import Settings
 from planmytravel.core.exceptions import AIResponseValidationError, LLMProviderError
@@ -42,12 +47,21 @@ class FakeClient:
 
 
 class Completion:
-    def __init__(self, content: str, *, usage: Any | None = None) -> None:
+    def __init__(
+        self,
+        content: str | None,
+        *,
+        usage: Any | None = None,
+        finish_reason: str | None = None,
+    ) -> None:
         self.choices = [
             type(
                 "Choice",
                 (),
-                {"message": type("Message", (), {"content": content})()},
+                {
+                    "message": type("Message", (), {"content": content})(),
+                    "finish_reason": finish_reason,
+                },
             )()
         ]
         self.usage = usage
@@ -407,3 +421,301 @@ async def test_generate_json_large_schema_fallback_preserves_nested_fields() -> 
     assert '"geographic_zone":"string|null"' in fallback_prompt
     assert '"category":"string"' in fallback_prompt
     assert len(fallback_prompt) < len(json.dumps(large_schema))
+
+
+async def test_complete_json_records_normal_and_unknown_finish_reasons() -> None:
+    usage = SimpleNamespace(
+        prompt_tokens=100,
+        completion_tokens=50,
+        total_tokens=150,
+        completion_tokens_details=SimpleNamespace(reasoning_tokens=12),
+    )
+    client = FakeClient(
+        [
+            Completion(json.dumps({"reply": "Stop"}), usage=usage, finish_reason="stop"),
+            Completion(json.dumps({"reply": "Unknown"}), finish_reason="vendor_custom_done"),
+        ]
+    )
+    provider = GroqProvider(make_settings(), client=client)
+
+    comp_stop = await provider.complete_json(
+        system_prompt="prompt",
+        messages=[{"role": "user", "content": "hi"}],
+        schema=SCHEMA,
+        schema_name="test_schema",
+    )
+    assert comp_stop.data == {"reply": "Stop"}
+    assert comp_stop.finish_reason == "stop"
+    assert comp_stop.usage.reasoning_tokens == 12
+
+    comp_unknown = await provider.complete_json(
+        system_prompt="prompt",
+        messages=[{"role": "user", "content": "hi"}],
+        schema=SCHEMA,
+        schema_name="test_schema",
+    )
+    assert comp_unknown.data == {"reply": "Unknown"}
+    assert comp_unknown.finish_reason == "vendor_custom_done"
+
+
+async def test_finish_reason_length_does_not_retry_identically_and_transitions_strategy() -> None:
+    client = FakeClient(
+        [
+            # json_schema hits finish_reason="length" -> must NOT retry json_schema identically
+            Completion('{"reply": "cut', finish_reason="length"),
+            # transitions directly to json_object -> succeeds
+            Completion(json.dumps({"reply": "Recovered in json_object"}), finish_reason="stop"),
+        ]
+    )
+    provider = GroqProvider(make_settings(llm_max_retries=2), client=client)
+
+    comp = await provider.complete_json(
+        system_prompt="prompt",
+        messages=[{"role": "user", "content": "hi"}],
+        schema=SCHEMA,
+        schema_name="test_schema",
+    )
+
+    assert comp.data == {"reply": "Recovered in json_object"}
+    assert len(client.chat.completions.requests) == 2
+    assert client.chat.completions.requests[0]["response_format"]["type"] == "json_schema"
+    assert client.chat.completions.requests[1]["response_format"] == {"type": "json_object"}
+
+
+async def test_json_object_truncation_falls_back_to_plain_and_never_succeeds_partial() -> None:
+    client = FakeClient(
+        [
+            bad_request("invalid JSON schema for response_format"),
+            # json_object returns 200 OK with finish_reason="length" (even syntactically closed)
+            Completion(json.dumps({"reply": "partial"}), finish_reason="length"),
+            # transitions to plain (response_format=None) -> succeeds
+            Completion(json.dumps({"reply": "Plain ok"}), finish_reason="stop"),
+        ]
+    )
+    provider = GroqProvider(make_settings(llm_max_retries=2), client=client)
+
+    comp = await provider.complete_json(
+        system_prompt="prompt",
+        messages=[{"role": "user", "content": "hi"}],
+        schema=SCHEMA,
+        schema_name="test_schema",
+    )
+
+    assert comp.data == {"reply": "Plain ok"}
+    assert len(client.chat.completions.requests) == 3
+    assert client.chat.completions.requests[0]["response_format"]["type"] == "json_schema"
+    assert client.chat.completions.requests[1]["response_format"] == {"type": "json_object"}
+    assert client.chat.completions.requests[2]["response_format"] is None
+
+
+async def test_all_strategies_truncated_raises_structured_error_without_repeating() -> None:
+    client = FakeClient(
+        [
+            Completion('{"reply": "cut', finish_reason="length"),
+            Completion('{"reply": "cut', finish_reason="length"),
+            Completion('{"reply": "cut', finish_reason="length"),
+        ]
+    )
+    provider = GroqProvider(make_settings(llm_max_retries=2), client=client)
+
+    with pytest.raises(LLMCompletionTruncatedError) as exc_info:
+        await provider.complete_json(
+            system_prompt="prompt",
+            messages=[{"role": "user", "content": "hi"}],
+            schema=SCHEMA,
+            schema_name="test_schema",
+        )
+
+    assert exc_info.value.category is LLMErrorCategory.COMPLETION_TRUNCATED
+    assert exc_info.value.finish_reason == "length"
+    assert isinstance(exc_info.value, AIResponseValidationError)
+    assert isinstance(exc_info.value, LLMProviderFailure)
+    # Exactly 1 attempt per strategy (3 total), zero identical retries
+    assert len(client.chat.completions.requests) == 3
+
+
+async def test_bad_request_truncation_does_not_retry_identically_before_fallback() -> None:
+    client = FakeClient(
+        [
+            bad_request(
+                "max completion tokens reached before generating a valid document: "
+                "the output was truncated to fit max_completion_tokens"
+            ),
+            Completion(json.dumps({"reply": "Fallback succeeded"}), finish_reason="stop"),
+        ]
+    )
+    provider = GroqProvider(make_settings(llm_max_retries=2), client=client)
+
+    comp = await provider.complete_json(
+        system_prompt="prompt",
+        messages=[{"role": "user", "content": "hi"}],
+        schema=SCHEMA,
+        schema_name="test_schema",
+    )
+
+    assert comp.data == {"reply": "Fallback succeeded"}
+    assert len(client.chat.completions.requests) == 2
+    assert client.chat.completions.requests[0]["response_format"]["type"] == "json_schema"
+    assert client.chat.completions.requests[1]["response_format"] == {"type": "json_object"}
+
+
+async def test_malformed_json_retry_modifies_request_and_truncation_syntax_is_detected() -> None:
+    # Non-truncated malformed JSON modifies messages on retry (not identical)
+    client = FakeClient([Completion("not json"), Completion(json.dumps({"reply": "Fixed"}))])
+    provider = GroqProvider(make_settings(llm_max_retries=1), client=client)
+    comp = await provider.complete_json(
+        system_prompt="prompt",
+        messages=[{"role": "user", "content": "hi"}],
+        schema=SCHEMA,
+        schema_name="test_schema",
+    )
+    assert comp.data == {"reply": "Fixed"}
+    assert len(client.chat.completions.requests) == 2
+    assert len(client.chat.completions.requests[1]["messages"]) > len(
+        client.chat.completions.requests[0]["messages"]
+    )
+
+    # Truncation-like JSON syntax (even with finish_reason=None) falls back rather than retrying
+    trunc_client = FakeClient(
+        [
+            Completion('{"reply": "cut mid string', finish_reason=None),
+            Completion(json.dumps({"reply": "Recovered"}), finish_reason="stop"),
+        ]
+    )
+    trunc_provider = GroqProvider(make_settings(llm_max_retries=2), client=trunc_client)
+    comp2 = await trunc_provider.complete_json(
+        system_prompt="prompt",
+        messages=[{"role": "user", "content": "hi"}],
+        schema=SCHEMA,
+        schema_name="test_schema",
+    )
+    assert comp2.data == {"reply": "Recovered"}
+    assert trunc_client.chat.completions.requests[0]["response_format"]["type"] == "json_schema"
+    assert trunc_client.chat.completions.requests[1]["response_format"] == {"type": "json_object"}
+
+
+async def test_fallback_recalculates_completion_budget_and_stays_within_tpm() -> None:
+    # Large schema (>4000 chars) + sizable prompt near 8000 TPM must REDUCE completion tokens
+    # on fallback rather than adding an unbudgeted +600 bump.
+    large_schema = {
+        "type": "object",
+        "properties": {f"field_{idx}": {"type": "string"} for idx in range(130)},
+    }
+    long_prompt = "Travel research detail. " * 350  # ~8,400 chars (~2,800+ tokens)
+    client = FakeClient(
+        [
+            bad_request("invalid JSON schema for response_format"),
+            Completion(json.dumps({"field_0": "ok"}), finish_reason="stop"),
+        ]
+    )
+    provider = GroqProvider(
+        make_settings(llm_max_completion_tokens=3400, groq_request_token_budget=8000),
+        client=client,
+    )
+
+    comp = await provider.complete_json(
+        system_prompt=long_prompt,
+        messages=[{"role": "user", "content": "hi"}],
+        schema=large_schema,
+        schema_name="large_schema",
+    )
+
+    assert comp.data == {"field_0": "ok"}
+    req_schema = client.chat.completions.requests[0]
+    req_obj = client.chat.completions.requests[1]
+    assert req_obj["max_completion_tokens"] <= 3400
+    # Verify fallback prompt + completion fits within configured 8000 TPM budget
+    fallback_sys = req_obj["messages"][0]["content"]
+    fallback_plan = calculate_completion_budget(
+        provider_name="groq",
+        model="openai/gpt-oss-120b",
+        system_prompt=fallback_sys,
+        messages=[{"role": "user", "content": "hi"}],
+        desired_max_completion_tokens=3400,
+        schema=None,
+        strategy="json_object",
+        reasoning_effort="low",
+        settings=provider.settings,
+    )
+    assert fallback_plan.fits is True
+    assert req_obj["max_completion_tokens"] == fallback_plan.completion_tokens
+    assert (
+        fallback_plan.estimated_input_tokens + req_obj["max_completion_tokens"]
+        <= fallback_plan.request_token_budget - fallback_plan.safety_margin_tokens
+    )
+    # Also schema request respected budget
+    assert req_schema["max_completion_tokens"] <= 3400
+
+
+async def test_oversized_prompt_fails_explicitly_without_calling_provider() -> None:
+    huge_prompt = "Oversized destination dossier token chunk. " * 900  # > 36,000 chars
+    client = FakeClient([Completion(json.dumps({"reply": "unreachable"}))])
+    provider = GroqProvider(make_settings(groq_request_token_budget=8000), client=client)
+
+    with pytest.raises(LLMProviderFailure) as exc_info:
+        await provider.complete_json(
+            system_prompt=huge_prompt,
+            messages=[{"role": "user", "content": "hi"}],
+            schema=SCHEMA,
+            schema_name="test_schema",
+        )
+
+    assert exc_info.value.category is LLMErrorCategory.BAD_REQUEST
+    assert len(client.chat.completions.requests) == 0
+
+
+def test_token_budget_handles_reasoning_reserves_and_prompt_sizes() -> None:
+    small_plan = calculate_completion_budget(
+        provider_name="groq",
+        model="openai/gpt-oss-120b",
+        system_prompt="Brief prompt",
+        messages=[{"role": "user", "content": "hi"}],
+        desired_max_completion_tokens=2048,
+        reasoning_effort="low",
+    )
+    assert small_plan.fits is True
+    assert small_plan.completion_tokens == 2048
+    assert small_plan.reasoning_reserve_tokens == 400
+    assert small_plan.visible_output_tokens == 1648
+
+    high_reasoning_plan = calculate_completion_budget(
+        provider_name="groq",
+        model="openai/gpt-oss-120b",
+        system_prompt="Brief prompt",
+        messages=[{"role": "user", "content": "hi"}],
+        desired_max_completion_tokens=2048,
+        reasoning_effort="high",
+    )
+    assert high_reasoning_plan.reasoning_reserve_tokens > small_plan.reasoning_reserve_tokens
+    assert high_reasoning_plan.visible_output_tokens < small_plan.visible_output_tokens
+
+    # Conservative estimator counts dense JSON at least as aggressively as len/3.0
+    dense_json = json.dumps({"k": [1, 2, 3, "value"] * 40}, separators=(",", ":"))
+    assert estimate_text_tokens(dense_json) >= len(dense_json) // 3
+
+
+async def test_corrective_retry_recalculates_token_budget() -> None:
+    prompt = "Travel planning details. " * 200
+    client = FakeClient([Completion("not json"), Completion(json.dumps({"reply": "Fixed"}))])
+    provider = GroqProvider(
+        make_settings(
+            llm_max_retries=1,
+            llm_max_completion_tokens=2048,
+            groq_request_token_budget=3200,
+        ),
+        client=client,
+    )
+
+    comp = await provider.complete_json(
+        system_prompt=prompt,
+        messages=[{"role": "user", "content": "hi"}],
+        schema=SCHEMA,
+        schema_name="test_schema",
+    )
+
+    assert comp.data == {"reply": "Fixed"}
+    assert len(client.chat.completions.requests) == 2
+    req0_tokens = client.chat.completions.requests[0]["max_completion_tokens"]
+    req1_tokens = client.chat.completions.requests[1]["max_completion_tokens"]
+    # Corrective user message adds input tokens, so recalculated retry ceiling is strictly lower
+    assert req1_tokens < req0_tokens

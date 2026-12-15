@@ -28,11 +28,29 @@ from planmytravel.ai.research.attraction_recovery import (
     build_category_queries_for_target,
     recover_attractions_from_evidence,
 )
+from planmytravel.ai.research.booking.accommodation import rank_and_enrich_hotels
+from planmytravel.ai.research.booking.accommodation_pricing import classify_and_summarize_tiers
+from planmytravel.ai.research.booking.flights import normalize_and_enrich_flights
 from planmytravel.ai.research.booking.orchestrator import BookingResearchOrchestrator
+from planmytravel.ai.research.booking.trains import normalize_and_enrich_trains
+from planmytravel.ai.research.booking.transfers import normalize_and_enrich_transfers
 from planmytravel.ai.research.brief import build_brief
+from planmytravel.ai.research.category_recovery import (
+    apply_remapped_source_usage,
+    merge_practical_info,
+    merge_transportation_slice,
+    recover_accommodation_from_evidence,
+    recover_flights_from_evidence,
+    recover_insights_from_evidence,
+    recover_practical_info_from_evidence,
+    recover_trains_from_evidence,
+    recover_transfers_from_evidence,
+    recover_transportation_from_evidence,
+)
 from planmytravel.ai.research.engine import (
     _assemble_budget,
     _merge_provider_results_into_draft,
+    _non_accommodation_summary,
     assemble_research,
     attach_research_evidence_refs,
     build_incomplete_research,
@@ -40,7 +58,6 @@ from planmytravel.ai.research.engine import (
     compute_overall_completeness,
     merge_sources,
     recompute_pricing_only,
-    remap_content_source_ids,
 )
 from planmytravel.ai.research.evidence import classify_evidence
 from planmytravel.ai.research.normalization import (
@@ -51,6 +68,8 @@ from planmytravel.ai.research.normalization import (
 )
 from planmytravel.ai.research.pricing_recovery import recover_pricing_from_evidence
 from planmytravel.ai.research.providers import (
+    FerryTopologyAssessment,
+    OpenRouteServiceTravelProvider,
     OpenStreetMapTravelProvider,
     OurAirportsReferenceService,
     ProviderCategory,
@@ -66,6 +85,12 @@ from planmytravel.ai.research.providers import (
 from planmytravel.ai.research.queries import ResearchQuery, build_queries
 from planmytravel.ai.research.sources import normalize_url, sources_from_evidence
 from planmytravel.ai.research.synthesis import ResearchSynthesizer
+from planmytravel.ai.research.transport_feasibility import (
+    CanonicalTransportMode,
+    assess_corridor_feasibility,
+    classify_transport_mode,
+    validate_transport_options,
+)
 from planmytravel.ai.research.visual import enrich_research_images
 from planmytravel.ai.research.web.provider import WebResearchProvider
 from planmytravel.ai.research.web.types import (
@@ -79,7 +104,7 @@ from planmytravel.core.exceptions import (
     AIResponseValidationError,
     ResearchUnavailableError,
 )
-from planmytravel.planning.budget import classify_budget_category
+from planmytravel.planning.budget import classify_budget_category, resolve_stay_parameters
 from planmytravel.planning.geo.hierarchy import sanitize_coordinates
 from planmytravel.planning.images import ImageEnricher
 from planmytravel.planning.money import FXRateTable
@@ -87,11 +112,16 @@ from planmytravel.planning.zones import normalize_place_identity
 from planmytravel.repositories.research import ResearchEvidenceRepository
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import (
+    Accommodation,
     BudgetBreakdownItem,
     BudgetCompleteness,
     BudgetDraft,
+    FeasibilityStatus,
+    PracticalInfo,
     ResearchContent,
     ResearchDraft,
+    RoadRoutingMetadata,
+    Transportation,
 )
 from planmytravel.services.fx_service import build_trip_fx_table
 from planmytravel.services.research_freshness import extract_category_snapshot
@@ -199,6 +229,16 @@ class ResearchExecutor:
                 timeout_seconds=settings.openstreetmap_timeout_seconds,
             )
             self._auto_providers.append(osm)
+        if (
+            settings.openrouteservice_enabled
+            and "openrouteservice" not in self._explicit_provider_ids
+        ):
+            ors = OpenRouteServiceTravelProvider(settings)
+            self.provider_registry.register(
+                ors,
+                timeout_seconds=settings.openrouteservice_timeout_seconds,
+            )
+            self._auto_providers.append(ors)
 
     def _should_auto_collect(self, provider_id: str) -> bool:
         return provider_id in self._explicit_provider_ids or type(self.web).__module__.startswith(
@@ -338,6 +378,361 @@ class ResearchExecutor:
                 results.append(osm_outcome.result)
 
         return results
+
+    def _resolve_place_coordinates(
+        self,
+        place: str | None,
+        *,
+        requirements: TripRequirements,
+        provider_results: Sequence[ProviderResult],
+        active_content: ResearchContent | None = None,
+    ) -> tuple[float, float] | None:
+        """Resolve bounded coordinates conservatively from exact trip/provider data only."""
+        target = (place or "").strip()
+        if not target:
+            return None
+        target_key = normalize_place_identity(target)
+        if not target_key:
+            return None
+        dest_key = normalize_place_identity(requirements.destination or "")
+
+        # 1. Explicit destination hierarchy coordinates when matching trip destination
+        hier = getattr(requirements, "destination_hierarchy", None)
+        if hier is not None and target_key == dest_key:
+            lat, lon, _, _ = sanitize_coordinates(
+                getattr(hier, "latitude", None),
+                getattr(hier, "longitude", None),
+                reject_null_island=True,
+            )
+            if lat is not None and lon is not None:
+                return lat, lon
+
+        # 2. Exact normalized match in structured provider items (OSM / Wikivoyage);
+        #    reject substring matches and return None if multiple distinct candidates exist.
+        provider_matches: list[tuple[float, float]] = []
+        for res in provider_results:
+            for item in res.items:
+                data = item.data or {}
+                item_name = str(data.get("name") or item.title or "").strip()
+                item_key = normalize_place_identity(item_name)
+                if item_key and item_key == target_key:
+                    lat, lon, _, _ = sanitize_coordinates(
+                        data.get("latitude"),
+                        data.get("longitude"),
+                        reject_null_island=True,
+                    )
+                    if lat is not None and lon is not None:
+                        provider_matches.append((lat, lon))
+        if provider_matches:
+            first_lat, first_lon = provider_matches[0]
+            if all(
+                abs(lat - first_lat) <= 0.01 and abs(lon - first_lon) <= 0.01
+                for lat, lon in provider_matches[1:]
+            ):
+                return first_lat, first_lon
+            return None
+
+        # 3. Exact normalized match in persisted active_content entities;
+        #    return None if multiple distinct candidates exist.
+        if active_content is not None:
+            content_matches: list[tuple[float, float]] = []
+            for group in (active_content.attractions, active_content.accommodation.hotels):
+                for entity in group:
+                    ent_key = normalize_place_identity(getattr(entity, "name", "") or "")
+                    if ent_key and ent_key == target_key:
+                        lat, lon, _, _ = sanitize_coordinates(
+                            getattr(entity, "latitude", None),
+                            getattr(entity, "longitude", None),
+                            reject_null_island=True,
+                        )
+                        if lat is not None and lon is not None:
+                            content_matches.append((lat, lon))
+            if content_matches:
+                first_lat, first_lon = content_matches[0]
+                if all(
+                    abs(lat - first_lat) <= 0.01 and abs(lon - first_lon) <= 0.01
+                    for lat, lon in content_matches[1:]
+                ):
+                    return first_lat, first_lon
+                return None
+
+        # 4. Destination-level anchor coordinates (median of retrieved POIs)
+        if target_key == dest_key:
+            anchor = self._derive_anchor_coordinates(list(provider_results))
+            if anchor is not None:
+                return anchor
+            content_anchor = self._content_anchor_coordinates(active_content)
+            if content_anchor is not None:
+                return content_anchor
+
+        # 5. Airport coordinates ONLY when the endpoint explicitly identifies an airport
+        #    (explicit IATA/ICAO code or explicit "airport" name) and is unambiguous.
+        if self.airport_reference.is_available():
+            code_res = self.airport_reference.resolve_code(target)
+            if (
+                code_res.status == "resolved"
+                and code_res.match_type in {"iata", "icao"}
+                and code_res.selected is not None
+            ):
+                lat, lon, _, _ = sanitize_coordinates(
+                    code_res.selected.latitude,
+                    code_res.selected.longitude,
+                    reject_null_island=True,
+                )
+                if lat is not None and lon is not None:
+                    return lat, lon
+            if "airport" in target.lower():
+                ap_res = self.airport_reference.resolve_destination(target)
+                if ap_res.status == "resolved" and ap_res.selected is not None:
+                    lat, lon, _, _ = sanitize_coordinates(
+                        ap_res.selected.latitude,
+                        ap_res.selected.longitude,
+                        reject_null_island=True,
+                    )
+                    if lat is not None and lon is not None:
+                        return lat, lon
+
+        return None
+
+    async def _collect_ferry_topologies(
+        self,
+        routes: Sequence[Any],
+        *,
+        requirements: TripRequirements,
+        provider_results: Sequence[ProviderResult],
+        active_content: ResearchContent | None = None,
+    ) -> dict[tuple[str, str], FerryTopologyAssessment]:
+        """Fetch bounded OSM ferry topology once per unique water/multimodal corridor."""
+        if not routes or not self.settings.openstreetmap_enabled:
+            return {}
+        osm_provider = self.provider_registry.get("openstreetmap")
+        if not isinstance(osm_provider, OpenStreetMapTravelProvider):
+            return {}
+        if not osm_provider.is_configured():
+            return {}
+
+        default_origin = (requirements.departure_location or "").strip() or None
+        default_dest = (requirements.destination or "").strip()
+        corridors: list[tuple[str, str]] = []
+        seen_keys: set[tuple[str, str]] = set()
+
+        def _maybe_add(mode_str: str | None, dep_raw: str | None, arr_raw: str | None) -> None:
+            canon = classify_transport_mode(mode_str)
+            if canon not in {CanonicalTransportMode.WATER, CanonicalTransportMode.MULTIMODAL}:
+                return
+            dep = (dep_raw or default_origin or "").strip()
+            arr = (arr_raw or default_dest).strip()
+            if not dep or not arr or dep.lower() == arr.lower():
+                return
+            key = (" ".join(dep.lower().split()), " ".join(arr.lower().split()))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                corridors.append((dep, arr))
+
+        for route in routes:
+            _maybe_add(
+                getattr(route, "mode", None),
+                getattr(route, "departure_location", None),
+                getattr(route, "arrival_location", None),
+            )
+            for seg in getattr(route, "segments", None) or ():
+                _maybe_add(
+                    getattr(seg, "mode", None),
+                    getattr(seg, "origin", None) or getattr(route, "departure_location", None),
+                    getattr(seg, "destination", None) or getattr(route, "arrival_location", None),
+                )
+
+        if not corridors:
+            return {}
+
+        topologies: dict[tuple[str, str], FerryTopologyAssessment] = {}
+        for dep, arr in corridors:
+            o_coords = self._resolve_place_coordinates(
+                dep,
+                requirements=requirements,
+                provider_results=provider_results,
+                active_content=active_content,
+            )
+            d_coords = self._resolve_place_coordinates(
+                arr,
+                requirements=requirements,
+                provider_results=provider_results,
+                active_content=active_content,
+            )
+            if o_coords is None or d_coords is None:
+                continue
+            key = (" ".join(dep.lower().split()), " ".join(arr.lower().split()))
+            try:
+                assessment = await osm_provider.fetch_ferry_topology(
+                    dep,
+                    arr,
+                    origin_coords=o_coords,
+                    destination_coords=d_coords,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Ferry topology lookup failed cleanly for %s -> %s: %s",
+                    dep,
+                    arr,
+                    exc,
+                )
+                continue
+            topologies[key] = assessment
+        return topologies
+
+    def _is_destination_anchor_fallback(
+        self,
+        place: str | None,
+        *,
+        requirements: TripRequirements,
+        provider_results: Sequence[ProviderResult],
+        active_content: ResearchContent | None = None,
+    ) -> bool:
+        target = (place or "").strip()
+        target_key = normalize_place_identity(target)
+        dest_key = normalize_place_identity(requirements.destination or "")
+        if not target_key or target_key != dest_key:
+            return False
+        hier = getattr(requirements, "destination_hierarchy", None)
+        if hier is not None:
+            lat, lon, _, _ = sanitize_coordinates(
+                getattr(hier, "latitude", None),
+                getattr(hier, "longitude", None),
+                reject_null_island=True,
+            )
+            if lat is not None and lon is not None:
+                return False
+        for res in provider_results:
+            for item in res.items:
+                data = item.data or {}
+                item_name = str(data.get("name") or item.title or "").strip()
+                if normalize_place_identity(item_name) == target_key:
+                    lat, lon, _, _ = sanitize_coordinates(
+                        data.get("latitude"),
+                        data.get("longitude"),
+                        reject_null_island=True,
+                    )
+                    if lat is not None and lon is not None:
+                        return False
+        if active_content is not None:
+            for group in (active_content.attractions, active_content.accommodation.hotels):
+                for entity in group:
+                    if normalize_place_identity(getattr(entity, "name", "") or "") == target_key:
+                        lat, lon, _, _ = sanitize_coordinates(
+                            getattr(entity, "latitude", None),
+                            getattr(entity, "longitude", None),
+                            reject_null_island=True,
+                        )
+                        if lat is not None and lon is not None:
+                            return False
+        return True
+
+    async def _collect_road_routes(
+        self,
+        routes: Sequence[Any],
+        *,
+        requirements: TripRequirements,
+        provider_results: Sequence[ProviderResult],
+        active_content: ResearchContent | None = None,
+    ) -> dict[tuple[str, str], RoadRoutingMetadata]:
+        """Compute optional ORS road-network distance/duration once per road corridor."""
+        if not routes or not self.settings.openrouteservice_enabled:
+            return {}
+        ors_provider = self.provider_registry.get("openrouteservice")
+        if not isinstance(ors_provider, OpenRouteServiceTravelProvider):
+            return {}
+        if not ors_provider.is_configured():
+            return {}
+
+        default_origin = (requirements.departure_location or "").strip() or None
+        default_dest = (requirements.destination or "").strip()
+        corridors: list[tuple[str, str]] = []
+        seen_keys: set[tuple[str, str]] = set()
+
+        def _maybe_add(mode_str: str | None, dep_raw: str | None, arr_raw: str | None) -> None:
+            canon = classify_transport_mode(mode_str)
+            if canon != CanonicalTransportMode.ROAD:
+                return
+            dep = (dep_raw or default_origin or "").strip()
+            arr = (arr_raw or default_dest).strip()
+            if not dep or not arr or dep.lower() == arr.lower():
+                return
+            key = (" ".join(dep.lower().split()), " ".join(arr.lower().split()))
+            if key in seen_keys:
+                return
+            feasibility = assess_corridor_feasibility(dep, arr, mode=mode_str or "Road")
+            if feasibility.status == FeasibilityStatus.INFEASIBLE:
+                return
+            seen_keys.add(key)
+            corridors.append((dep, arr))
+
+        for route in routes:
+            route_mode = getattr(route, "mode", None)
+            route_dep = getattr(route, "departure_location", None)
+            route_arr = getattr(route, "arrival_location", None)
+            _maybe_add(route_mode, route_dep, route_arr)
+            for seg in getattr(route, "segments", None) or ():
+                _maybe_add(
+                    getattr(seg, "mode", None),
+                    getattr(seg, "origin", None) or route_dep,
+                    getattr(seg, "destination", None) or route_arr,
+                )
+
+        if not corridors:
+            return {}
+
+        road_routes: dict[tuple[str, str], RoadRoutingMetadata] = {}
+        for dep, arr in corridors:
+            o_coords = self._resolve_place_coordinates(
+                dep,
+                requirements=requirements,
+                provider_results=provider_results,
+                active_content=active_content,
+            )
+            d_coords = self._resolve_place_coordinates(
+                arr,
+                requirements=requirements,
+                provider_results=provider_results,
+                active_content=active_content,
+            )
+            if o_coords is None or d_coords is None:
+                continue
+            extra_caveats: list[str] = []
+            if self._is_destination_anchor_fallback(
+                dep,
+                requirements=requirements,
+                provider_results=provider_results,
+                active_content=active_content,
+            ) or self._is_destination_anchor_fallback(
+                arr,
+                requirements=requirements,
+                provider_results=provider_results,
+                active_content=active_content,
+            ):
+                extra_caveats.append(
+                    "Approximate destination-level anchor coordinates were used; "
+                    "actual door-to-door driving distance and time may vary."
+                )
+            key = (" ".join(dep.lower().split()), " ".join(arr.lower().split()))
+            try:
+                outcome = await ors_provider.compute_route(
+                    origin_coords=o_coords,
+                    destination_coords=d_coords,
+                    origin=dep,
+                    destination=arr,
+                    extra_caveats=extra_caveats or None,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "OpenRouteService lookup failed cleanly for %s -> %s: %s",
+                    dep,
+                    arr,
+                    exc,
+                )
+                continue
+            if outcome.metadata is not None:
+                road_routes[key] = outcome.metadata
+        return road_routes
 
     async def run(
         self,
@@ -575,6 +970,16 @@ class ResearchExecutor:
             payloads=(draft,),
         )
         await self.airport_reference.ensure_loaded()
+        ferry_topologies = await self._collect_ferry_topologies(
+            draft.transportation.routes,
+            requirements=requirements,
+            provider_results=provider_results,
+        )
+        road_routes = await self._collect_road_routes(
+            draft.transportation.routes,
+            requirements=requirements,
+            provider_results=provider_results,
+        )
         assembled = assemble_research(
             draft,
             sources,
@@ -584,6 +989,8 @@ class ResearchExecutor:
             fx_rates=fx_rates,
             provider_results=provider_results or None,
             airport_reference=self.airport_reference,
+            ferry_topologies=ferry_topologies or None,
+            road_routes=road_routes or None,
         )
         enriched = await enrich_research_images(assembled)
         post_image_statuses = compute_category_statuses(enriched, now=datetime.now(UTC))
@@ -994,71 +1401,227 @@ class ResearchExecutor:
             )
             return recompute_pricing_only(merged_content, requirements, now=now, fx_rates=fx_rates)
 
-        # General category retry via synthesizer for remaining section-scoped categories
-        draft, completion = await self.synthesizer.synthesize(
-            brief=brief,
-            evidence=evidence,
-            sources=new_sources,
-        )
-        if self.usage is not None:
-            await self.usage.record_completion(
-                job_id=job_id,
-                operation=f"research_category_{target_category}",
-                completion=completion,
-            )
-        fx_rates = await self._build_fx_table(
-            requirements=requirements,
-            payloads=(draft, active_content),
-        )
-        await self.airport_reference.ensure_loaded()
-        re_assembled = assemble_research(
-            draft,
-            new_sources,
-            requirements,
-            cost_evidence=True,
-            evidence=evidence_dicts,
-            fx_rates=fx_rates,
-            provider_results=provider_results or None,
-            airport_reference=self.airport_reference,
-        )
-        re_assembled = remap_content_source_ids(re_assembled, id_map)
-        existing_merged_urls = {s.url for s in merged_sources}
-        for src in re_assembled.sources:
-            if src.url not in existing_merged_urls:
-                merged_sources.append(src)
-                existing_merged_urls.add(src.url)
-        updates: dict[str, object] = {
-            "sources": merged_sources,
-            "last_researched_at": now,
-        }
+        # Category-scoped recovery for remaining retryable categories
+        # (never monolithic ResearchDraft)
+        destination = requirements.destination or active_content.destination
+        valid_ids = {s.id for s in merged_sources}
         snapshots = dict(active_content.category_snapshots or {})
-        selected_hotel_ids = {
-            h.id for h in active_content.accommodation.hotels if h.is_selected and h.id
-        }
-        selected_hotel_names = {
-            normalize_place_identity(h.name)
-            for h in active_content.accommodation.hotels
-            if h.is_selected and h.name
-        }
-        selected_route_ids = {
-            r.id for r in active_content.transportation.routes if r.is_selected and r.id
-        }
+        updates: dict[str, object] = {"last_researched_at": now}
+        remapped_usage: list[Any] = []
+        should_enrich_images = False
+        recovered_transport_slice: Transportation | None = None
+
+        def _remap_ids(ids: list[str]) -> list[str]:
+            out: list[str] = []
+            for sid in ids:
+                mapped = id_map.get(sid, sid)
+                if mapped in valid_ids and mapped not in out:
+                    out.append(mapped)
+            return out
 
         if target_category == "insights":
-            updates["overview"] = re_assembled.overview
-            updates["highlights"] = re_assembled.highlights
-            updates["insights"] = re_assembled.insights
+            recovered_insights, rec_comp = await recover_insights_from_evidence(
+                provider=self.llm,
+                brief=brief,
+                sources=new_sources,
+                evidence_items=evidence,
+                reasoning_effort=self.settings.research_reasoning_effort,
+            )
+            if self.usage is not None and rec_comp.data:
+                await self.usage.record_completion(
+                    job_id=job_id,
+                    operation="research_category_insights",
+                    completion=rec_comp,
+                )
+            remapped_usage = [
+                u.model_copy(update={"source_id": id_map.get(u.source_id, u.source_id)})
+                for u in recovered_insights.source_usage
+            ]
+            merged_sources = apply_remapped_source_usage(merged_sources, remapped_usage, {})
+            next_insights = [
+                i.model_copy(
+                    update={
+                        "detail": i.detail.strip(),
+                        "source_ids": _remap_ids(i.source_ids),
+                    }
+                )
+                for i in recovered_insights.insights
+                if i.detail.strip()
+            ][:8]
+            if provider_results:
+                temp_draft = ResearchDraft(
+                    destination=destination,
+                    overview=(recovered_insights.overview or "").strip() or active_content.overview,
+                    insights=next_insights,
+                    transportation=Transportation(overview=active_content.transportation.overview),
+                    accommodation=Accommodation(overview=active_content.accommodation.overview),
+                    practical_info=PracticalInfo(),
+                    budget=BudgetDraft(currency=active_content.budget.currency),
+                )
+                merged_draft, merged_sources = _merge_provider_results_into_draft(
+                    temp_draft,
+                    merged_sources,
+                    provider_results,
+                    now=now,
+                )
+                next_insights = list(merged_draft.insights)
+            ov_cand = (recovered_insights.overview or "").strip()
+            hl_cand = [h.strip() for h in recovered_insights.highlights if h.strip()][:8]
+            updates["overview"] = ov_cand or active_content.overview
+            updates["highlights"] = hl_cand or active_content.highlights
+            updates["insights"] = next_insights or active_content.insights
             snapshots["insights"] = extract_category_snapshot(requirements, "insights")
+
         elif target_category == "practical_info":
-            updates["practical_info"] = re_assembled.practical_info
+            recovered_pi, rec_comp = await recover_practical_info_from_evidence(
+                provider=self.llm,
+                brief=brief,
+                sources=new_sources,
+                evidence_items=evidence,
+                reasoning_effort=self.settings.research_reasoning_effort,
+            )
+            if self.usage is not None and rec_comp.data:
+                await self.usage.record_completion(
+                    job_id=job_id,
+                    operation="research_category_practical_info",
+                    completion=rec_comp,
+                )
+            remapped_usage = [
+                u.model_copy(update={"source_id": id_map.get(u.source_id, u.source_id)})
+                for u in recovered_pi.source_usage
+            ]
+            merged_sources = apply_remapped_source_usage(merged_sources, remapped_usage, {})
+            valid_ids = {s.id for s in merged_sources}
+            pi_item = recovered_pi.practical_info.model_copy(
+                update={"source_ids": _remap_ids(recovered_pi.practical_info.source_ids)}
+            )
+            if provider_results:
+                temp_draft = ResearchDraft(
+                    destination=destination,
+                    overview=active_content.overview,
+                    transportation=Transportation(overview=active_content.transportation.overview),
+                    accommodation=Accommodation(overview=active_content.accommodation.overview),
+                    practical_info=pi_item,
+                    budget=BudgetDraft(currency=active_content.budget.currency),
+                )
+                merged_draft, merged_sources = _merge_provider_results_into_draft(
+                    temp_draft,
+                    merged_sources,
+                    provider_results,
+                    now=now,
+                )
+                pi_item = merged_draft.practical_info
+                valid_ids = {s.id for s in merged_sources}
+            updates["practical_info"] = merge_practical_info(
+                active_content.practical_info,
+                pi_item,
+                valid_source_ids=valid_ids,
+            )
             snapshots["practical_info"] = extract_category_snapshot(requirements, "practical_info")
+
         elif target_category == "accommodation":
+            recovered_acc, rec_comp = await recover_accommodation_from_evidence(
+                provider=self.llm,
+                brief=brief,
+                sources=new_sources,
+                evidence_items=evidence,
+                reasoning_effort=self.settings.research_reasoning_effort,
+            )
+            if self.usage is not None and rec_comp.data:
+                await self.usage.record_completion(
+                    job_id=job_id,
+                    operation="research_category_accommodation",
+                    completion=rec_comp,
+                )
+            remapped_usage = [
+                u.model_copy(update={"source_id": id_map.get(u.source_id, u.source_id)})
+                for u in recovered_acc.source_usage
+            ]
+            merged_sources = apply_remapped_source_usage(merged_sources, remapped_usage, {})
+            valid_ids = {s.id for s in merged_sources}
+            acc_draft = recovered_acc.accommodation.model_copy(
+                update={
+                    "areas": [
+                        a.model_copy(update={"source_ids": _remap_ids(a.source_ids)})
+                        for a in recovered_acc.accommodation.areas[:8]
+                    ],
+                    "hotels": [
+                        h.model_copy(update={"source_ids": _remap_ids(h.source_ids)})
+                        for h in recovered_acc.accommodation.hotels[:8]
+                    ],
+                }
+            )
+            if provider_results:
+                temp_draft = ResearchDraft(
+                    destination=destination,
+                    overview=active_content.overview,
+                    transportation=Transportation(overview=active_content.transportation.overview),
+                    accommodation=acc_draft,
+                    practical_info=PracticalInfo(),
+                    budget=BudgetDraft(currency=active_content.budget.currency),
+                )
+                merged_draft, merged_sources = _merge_provider_results_into_draft(
+                    temp_draft,
+                    merged_sources,
+                    provider_results,
+                    now=now,
+                )
+                acc_draft = merged_draft.accommodation
+            source_map = {src.id: src for src in merged_sources}
+            enricher = ImageEnricher(allow_category_fallback=False)
+            norm_hotels, norm_areas, _acc_status = rank_and_enrich_hotels(
+                acc_draft.hotels,
+                areas=acc_draft.areas,
+                requirements=requirements,
+                source_map=source_map,
+                evidence=evidence_dicts,
+                now=now,
+                enricher=enricher,
+            )
+            fx_rates = await self._build_fx_table(
+                requirements=requirements,
+                payloads=(norm_hotels, active_content),
+            )
+            selected_hotel_ids = {
+                h.id for h in active_content.accommodation.hotels if h.is_selected and h.id
+            }
+            selected_hotel_names = {
+                normalize_place_identity(h.name)
+                for h in active_content.accommodation.hotels
+                if h.is_selected and h.name
+            }
             prev_hotel_images = {
                 normalize_place_identity(h.name): h.image
                 for h in active_content.accommodation.hotels
                 if h.image is not None and h.image.image_url
             }
-            hotels = [
+            chosen_hotels = norm_hotels or list(active_content.accommodation.hotels)
+            chosen_areas = norm_areas or list(active_content.accommodation.areas)
+            stay = resolve_stay_parameters(
+                days=requirements.duration_days,
+                start_date=(
+                    requirements.travel_dates.start_date if requirements.travel_dates else None
+                ),
+                end_date=(
+                    requirements.travel_dates.end_date if requirements.travel_dates else None
+                ),
+                explicit_nights=requirements.duration_nights,
+                travellers=requirements.travellers,
+                explicit_rooms=requirements.rooms,
+            )
+            other_total, core_other_ok = _non_accommodation_summary(
+                active_content.budget, requirements
+            )
+            tiered_hotels, tier_summaries, rec_tier, tier_reason = classify_and_summarize_tiers(
+                chosen_hotels,
+                areas=chosen_areas,
+                requirements=requirements,
+                stay=stay,
+                other_expenses_total=other_total,
+                core_other_complete=core_other_ok,
+                fx_rates=fx_rates,
+            )
+            final_hotels = [
                 h.model_copy(
                     update={
                         "is_selected": (
@@ -1077,27 +1640,339 @@ class ResearchExecutor:
                         ),
                     }
                 )
-                for h in re_assembled.accommodation.hotels
+                for h in tiered_hotels
             ]
-            updates["accommodation"] = re_assembled.accommodation.model_copy(
-                update={"hotels": hotels}
+            ov_cand = acc_draft.overview.strip() if rec_comp.data else ""
+            updates["accommodation"] = active_content.accommodation.model_copy(
+                update={
+                    "overview": ov_cand or active_content.accommodation.overview,
+                    "areas": chosen_areas,
+                    "hotels": final_hotels,
+                    "tiers": tier_summaries,
+                    "recommended_tier": rec_tier,
+                    "tier_recommendation_reason": tier_reason,
+                }
             )
             snapshots["accommodation"] = extract_category_snapshot(requirements, "accommodation")
-        elif target_category in {"transportation", "flights", "trains", "transfers"}:
-            routes = [
-                r.model_copy(update={"is_selected": (r.id in selected_route_ids) or r.is_selected})
-                for r in re_assembled.transportation.routes
-            ]
-            updates["transportation"] = re_assembled.transportation.model_copy(
-                update={"routes": routes}
-            )
-            for key in ("transportation", "flights", "trains", "transfers"):
-                snapshots[key] = extract_category_snapshot(requirements, key)
+            should_enrich_images = True
 
+        elif target_category in {"transportation", "flights", "trains", "transfers"}:
+            selected_route_ids = {
+                r.id for r in active_content.transportation.routes if r.is_selected and r.id
+            }
+            if target_category == "flights":
+                rec_fl, rec_comp = await recover_flights_from_evidence(
+                    provider=self.llm,
+                    brief=brief,
+                    sources=new_sources,
+                    evidence_items=evidence,
+                    reasoning_effort=self.settings.research_reasoning_effort,
+                )
+                if self.usage is not None and rec_comp.data:
+                    await self.usage.record_completion(
+                        job_id=job_id,
+                        operation="research_category_flights",
+                        completion=rec_comp,
+                    )
+                remapped_usage = [
+                    u.model_copy(update={"source_id": id_map.get(u.source_id, u.source_id)})
+                    for u in rec_fl.source_usage
+                ]
+                merged_sources = apply_remapped_source_usage(merged_sources, remapped_usage, {})
+                valid_ids = {s.id for s in merged_sources}
+                source_map = {src.id: src for src in merged_sources}
+                await self.airport_reference.ensure_loaded()
+                remapped_routes = [
+                    r.model_copy(update={"source_ids": _remap_ids(r.source_ids)})
+                    for r in rec_fl.routes[:6]
+                ]
+                origin_str = (requirements.departure_location or "").strip()
+                dest_str = (requirements.destination or "").strip()
+                explicitly_infeasible_air = bool(
+                    origin_str
+                    and dest_str
+                    and origin_str.lower() != dest_str.lower()
+                    and assess_corridor_feasibility(origin_str, dest_str, mode="flight").status
+                    == FeasibilityStatus.INFEASIBLE
+                )
+                has_existing_air = any(
+                    classify_transport_mode(r.mode) == CanonicalTransportMode.AIR
+                    for r in active_content.transportation.routes
+                )
+                has_recovered_flights = bool(rec_comp.data and remapped_routes)
+                if not has_recovered_flights and has_existing_air and not explicitly_infeasible_air:
+                    norm_flights = []
+                else:
+                    norm_flights, _fl_status = normalize_and_enrich_flights(
+                        remapped_routes,
+                        requirements=requirements,
+                        source_map=source_map,
+                        now=now,
+                        evidence=evidence_dicts,
+                        airport_reference=self.airport_reference,
+                    )
+                fx_rates = await self._build_fx_table(
+                    requirements=requirements,
+                    payloads=(norm_flights, active_content),
+                )
+                updates["transportation"] = merge_transportation_slice(
+                    existing=active_content.transportation,
+                    target_category="flights",
+                    new_routes=norm_flights,
+                    selected_route_ids=selected_route_ids,
+                    allow_empty_flight_replacement=explicitly_infeasible_air,
+                )
+                recovered_transport_slice = Transportation(
+                    overview=active_content.transportation.overview,
+                    routes=norm_flights,
+                )
+                snapshots["flights"] = extract_category_snapshot(requirements, "flights")
+
+            elif target_category == "trains":
+                rec_tr, rec_comp = await recover_trains_from_evidence(
+                    provider=self.llm,
+                    brief=brief,
+                    sources=new_sources,
+                    evidence_items=evidence,
+                    reasoning_effort=self.settings.research_reasoning_effort,
+                )
+                if self.usage is not None and rec_comp.data:
+                    await self.usage.record_completion(
+                        job_id=job_id,
+                        operation="research_category_trains",
+                        completion=rec_comp,
+                    )
+                remapped_usage = [
+                    u.model_copy(update={"source_id": id_map.get(u.source_id, u.source_id)})
+                    for u in rec_tr.source_usage
+                ]
+                merged_sources = apply_remapped_source_usage(merged_sources, remapped_usage, {})
+                valid_ids = {s.id for s in merged_sources}
+                source_map = {src.id: src for src in merged_sources}
+                remapped_routes = [
+                    r.model_copy(update={"source_ids": _remap_ids(r.source_ids)})
+                    for r in rec_tr.routes[:6]
+                ]
+                origin_str = (requirements.departure_location or "").strip()
+                dest_str = (requirements.destination or "").strip()
+                explicitly_infeasible_rail = bool(
+                    origin_str
+                    and dest_str
+                    and origin_str.lower() != dest_str.lower()
+                    and assess_corridor_feasibility(origin_str, dest_str, mode="rail").status
+                    == FeasibilityStatus.INFEASIBLE
+                )
+                has_existing_rail = any(
+                    classify_transport_mode(r.mode) == CanonicalTransportMode.RAIL
+                    for r in active_content.transportation.routes
+                )
+                has_recovered_rail = bool(rec_comp.data and remapped_routes)
+                if not has_recovered_rail and has_existing_rail and not explicitly_infeasible_rail:
+                    norm_trains = []
+                else:
+                    norm_trains, _tr_status = normalize_and_enrich_trains(
+                        remapped_routes,
+                        requirements=requirements,
+                        source_map=source_map,
+                        now=now,
+                        evidence=evidence_dicts,
+                    )
+                fx_rates = await self._build_fx_table(
+                    requirements=requirements,
+                    payloads=(norm_trains, active_content),
+                )
+                updates["transportation"] = merge_transportation_slice(
+                    existing=active_content.transportation,
+                    target_category="trains",
+                    new_routes=norm_trains,
+                    selected_route_ids=selected_route_ids,
+                    allow_empty_rail_replacement=explicitly_infeasible_rail,
+                )
+                recovered_transport_slice = Transportation(
+                    overview=active_content.transportation.overview,
+                    routes=norm_trains,
+                )
+                snapshots["trains"] = extract_category_snapshot(requirements, "trains")
+
+            elif target_category == "transfers":
+                rec_tx, rec_comp = await recover_transfers_from_evidence(
+                    provider=self.llm,
+                    brief=brief,
+                    sources=new_sources,
+                    evidence_items=evidence,
+                    reasoning_effort=self.settings.research_reasoning_effort,
+                )
+                if self.usage is not None and rec_comp.data:
+                    await self.usage.record_completion(
+                        job_id=job_id,
+                        operation="research_category_transfers",
+                        completion=rec_comp,
+                    )
+                remapped_usage = [
+                    u.model_copy(update={"source_id": id_map.get(u.source_id, u.source_id)})
+                    for u in rec_tx.source_usage
+                ]
+                merged_sources = apply_remapped_source_usage(merged_sources, remapped_usage, {})
+                valid_ids = {s.id for s in merged_sources}
+                source_map = {src.id: src for src in merged_sources}
+                await self.airport_reference.ensure_loaded()
+                remapped_transfers = [
+                    t.model_copy(update={"source_ids": _remap_ids(t.source_ids)})
+                    for t in rec_tx.transfers[:6]
+                ]
+                norm_transfers, _tx_status = normalize_and_enrich_transfers(
+                    remapped_transfers,
+                    day_trips=active_content.day_trips,
+                    requirements=requirements,
+                    source_map=source_map,
+                    now=now,
+                    airport_reference=self.airport_reference,
+                )
+                fx_rates = await self._build_fx_table(
+                    requirements=requirements,
+                    payloads=(norm_transfers, active_content),
+                )
+                updates["transportation"] = merge_transportation_slice(
+                    existing=active_content.transportation,
+                    target_category="transfers",
+                    new_transfers=norm_transfers,
+                )
+                recovered_transport_slice = Transportation(
+                    overview=active_content.transportation.overview,
+                    transfers=norm_transfers,
+                )
+                snapshots["transfers"] = extract_category_snapshot(requirements, "transfers")
+
+            else:
+                # General "transportation" retry
+                rec_tp, rec_comp = await recover_transportation_from_evidence(
+                    provider=self.llm,
+                    brief=brief,
+                    sources=new_sources,
+                    evidence_items=evidence,
+                    reasoning_effort=self.settings.research_reasoning_effort,
+                )
+                if self.usage is not None and rec_comp.data:
+                    await self.usage.record_completion(
+                        job_id=job_id,
+                        operation="research_category_transportation",
+                        completion=rec_comp,
+                    )
+                remapped_usage = [
+                    u.model_copy(update={"source_id": id_map.get(u.source_id, u.source_id)})
+                    for u in rec_tp.source_usage
+                ]
+                merged_sources = apply_remapped_source_usage(merged_sources, remapped_usage, {})
+                valid_ids = {s.id for s in merged_sources}
+                tp_draft = rec_tp.transportation.model_copy(
+                    update={
+                        "options": [
+                            o.model_copy(update={"source_ids": _remap_ids(o.source_ids)})
+                            for o in rec_tp.transportation.options[:8]
+                        ],
+                        "routes": [
+                            r.model_copy(update={"source_ids": _remap_ids(r.source_ids)})
+                            for r in rec_tp.transportation.routes[:8]
+                        ],
+                        "transfers": [
+                            t.model_copy(update={"source_ids": _remap_ids(t.source_ids)})
+                            for t in rec_tp.transportation.transfers[:6]
+                        ],
+                    }
+                )
+                if provider_results:
+                    temp_draft = ResearchDraft(
+                        destination=destination,
+                        overview=active_content.overview,
+                        transportation=tp_draft,
+                        accommodation=Accommodation(overview=active_content.accommodation.overview),
+                        practical_info=PracticalInfo(),
+                        budget=BudgetDraft(currency=active_content.budget.currency),
+                    )
+                    merged_draft, merged_sources = _merge_provider_results_into_draft(
+                        temp_draft,
+                        merged_sources,
+                        provider_results,
+                        now=now,
+                    )
+                    tp_draft = merged_draft.transportation
+                source_map = {src.id: src for src in merged_sources}
+                filtered_options = validate_transport_options(
+                    tp_draft.options[:8],
+                    origin=requirements.departure_location,
+                    destination=destination,
+                )
+                await self.airport_reference.ensure_loaded()
+                ferry_topologies = await self._collect_ferry_topologies(
+                    tp_draft.routes,
+                    requirements=requirements,
+                    provider_results=provider_results,
+                    active_content=active_content,
+                )
+                road_routes = await self._collect_road_routes(
+                    tp_draft.routes,
+                    requirements=requirements,
+                    provider_results=provider_results,
+                    active_content=active_content,
+                )
+                bundle = BookingResearchOrchestrator.normalize_all(
+                    hotels=[],
+                    areas=[],
+                    routes=tp_draft.routes,
+                    transfers=tp_draft.transfers,
+                    day_trips=active_content.day_trips,
+                    requirements=requirements,
+                    source_map=source_map,
+                    evidence=evidence_dicts,
+                    now=now,
+                    enricher=ImageEnricher(allow_category_fallback=False),
+                    airport_reference=self.airport_reference,
+                    ferry_topologies=ferry_topologies or None,
+                    road_routes=road_routes or None,
+                )
+                recovered_modes = {classify_transport_mode(r.mode) for r in tp_draft.routes}
+                filtered_bundle_routes = [
+                    r for r in bundle.routes if classify_transport_mode(r.mode) in recovered_modes
+                ]
+                filtered_bundle_transfers = (
+                    bundle.transfers
+                    if (tp_draft.transfers or not active_content.transportation.transfers)
+                    else []
+                )
+                fx_rates = await self._build_fx_table(
+                    requirements=requirements,
+                    payloads=(filtered_bundle_routes, filtered_bundle_transfers, active_content),
+                )
+                updates["transportation"] = merge_transportation_slice(
+                    existing=active_content.transportation,
+                    target_category="transportation",
+                    new_routes=filtered_bundle_routes,
+                    new_transfers=filtered_bundle_transfers,
+                    new_options=filtered_options,
+                    new_overview=(tp_draft.overview if rec_comp.data else None),
+                    selected_route_ids=selected_route_ids,
+                )
+                recovered_transport_slice = Transportation(
+                    overview=(
+                        tp_draft.overview
+                        if rec_comp.data
+                        else active_content.transportation.overview
+                    ),
+                    options=filtered_options,
+                    routes=filtered_bundle_routes,
+                    transfers=filtered_bundle_transfers,
+                )
+                for key in ("transportation", "flights", "trains", "transfers"):
+                    snapshots[key] = extract_category_snapshot(requirements, key)
+        else:
+            raise ValueError(f"Unsupported category retry target: {target_category}")
+
+        updates["sources"] = merged_sources
         updates["category_snapshots"] = snapshots
         merged_content = attach_research_evidence_refs(
             active_content.model_copy(update=updates),
             evidence=evidence_dicts,
+            source_usage=remapped_usage,
         )
         if target_category in {
             "accommodation",
@@ -1109,16 +1984,21 @@ class ResearchExecutor:
             merged_content = recompute_pricing_only(
                 merged_content, requirements, now=now, fx_rates=fx_rates
             )
-        enriched = await enrich_research_images(merged_content)
-        statuses = compute_category_statuses(enriched, now=now)
-        return enriched.model_copy(
+        final_content = (
+            await enrich_research_images(merged_content) if should_enrich_images else merged_content
+        )
+        statuses = compute_category_statuses(final_content, now=now)
+        result = final_content.model_copy(
             update={
                 "category_statuses": statuses,
                 "completeness_status": compute_overall_completeness(
-                    statuses, synthesis_status=enriched.synthesis_status
+                    statuses, synthesis_status=final_content.synthesis_status
                 ),
             }
         )
+        if recovered_transport_slice is not None:
+            result._recovered_transport_slice = recovered_transport_slice
+        return result
 
     async def _collect(
         self,

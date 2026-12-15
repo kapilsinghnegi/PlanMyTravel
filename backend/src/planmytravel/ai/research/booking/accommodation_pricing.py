@@ -292,11 +292,7 @@ def normalize_hotel_pricing(
     taxes_included = (
         hotel.taxes_included
         if hotel.taxes_included is not None
-        else (
-            parsed.taxes_included
-            if parsed.taxes_included is not None
-            else fallback_tax_included
-        )
+        else (parsed.taxes_included if parsed.taxes_included is not None else fallback_tax_included)
     )
     taxes_status = (
         hotel.taxes_status
@@ -580,8 +576,7 @@ def _evaluate_total_budget_fit(
                 f"({conv.fx_rate_date}); verify live rates.",
             )
         fx_note = (
-            f"Indicatively converted from {stay_currency} at reference rate "
-            f"({conv.fx_rate_date})."
+            f"Indicatively converted from {stay_currency} at reference rate ({conv.fx_rate_date})."
         )
 
     projected_total = representative_stay + other_expenses_total

@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     llm_provider: str = "groq"
     groq_api_key: SecretStr = SecretStr("")
     groq_model: str = "openai/gpt-oss-120b"
+    groq_request_token_budget: int = Field(default=8000, ge=512, le=200_000)
     llm_temperature: float = 0.2
     llm_max_retries: int = 1
     llm_timeout: float = 30.0
@@ -92,6 +93,18 @@ class Settings(BaseSettings):
     ourairports_user_agent: str = (
         "PlanMyTravel/0.1 (https://github.com/kapilsinghnegi/PlanMyTravel; airport-reference)"
     )
+
+    # OpenRouteService optional road routing provider (free hosted HeiGIT Directions v2 API).
+    openrouteservice_enabled: bool = True
+    openrouteservice_api_key: SecretStr = SecretStr("")
+    openrouteservice_base_url: str = "https://api.heigit.org/openrouteservice"
+    openrouteservice_profile: str = "driving-car"
+    openrouteservice_timeout_seconds: float = Field(default=15.0, gt=0)
+    openrouteservice_daily_limit: int = Field(default=2000, ge=1)
+    openrouteservice_per_minute_limit: int = Field(default=40, ge=1)
+    openrouteservice_cache_ttl_seconds: int = Field(default=7 * 86_400, ge=0)
+    openrouteservice_cache_max_entries: int = Field(default=256, ge=1)
+    openrouteservice_max_concurrency: int = Field(default=2, ge=1, le=8)
 
     # Destination research.
     research_reasoning_effort: str = "low"

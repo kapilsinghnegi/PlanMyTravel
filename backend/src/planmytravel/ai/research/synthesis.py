@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from collections.abc import Iterable
 from datetime import date
 from typing import Any
@@ -10,10 +9,17 @@ from typing import Any
 from pydantic import ValidationError
 
 from planmytravel.ai.llm.base import LLMProvider
+from planmytravel.ai.llm.budget import (
+    prepare_budgeted_research_prompt,
+    resolve_effective_provider,
+)
 from planmytravel.ai.llm.types import LLMCompletion
 from planmytravel.ai.providers.groq import to_strict_json_schema
 from planmytravel.ai.research.brief import ResearchBrief
-from planmytravel.ai.research.findings import format_findings
+from planmytravel.ai.research.findings import (
+    format_findings,
+    select_relevant_sources_for_findings,
+)
 from planmytravel.ai.research.prompts import load_research_prompt
 from planmytravel.core.config import Settings
 from planmytravel.core.exceptions import AIResponseValidationError
@@ -43,6 +49,7 @@ _COMPUTED_ONLY_SCHEMA_FIELDS = frozenset(
         "confidence_status",
         "matches_budget",
         "estimated_duration_minutes",
+        "road_routing",
         "is_missing",
         "canonical_money",
         "original_amount",
@@ -191,73 +198,76 @@ class ResearchSynthesizer:
         sources: list[ResearchSource],
     ) -> tuple[ResearchDraft, LLMCompletion]:
         findings_cap = min(self.settings.research_evidence_max_chars, 4000)
-        findings = format_findings(
-            evidence,
+        evidence_list = list(evidence)
+        initial_findings = format_findings(
+            evidence_list,
             max_chars=findings_cap,
         )
-        if not findings.strip():
+        if not initial_findings.strip():
             raise AIResponseValidationError("No research evidence was available to synthesize")
 
-        findings_source_ids = set(re.findall(r"\[(s[a-f0-9]+)\]", findings))
-        relevant_sources = [
-            source
-            for source in sources
-            if not findings_source_ids or source.id in findings_source_ids
-        ][:28]
-        if not relevant_sources:
-            relevant_sources = sources[:28]
-
-        source_payload = [
-            {
-                "id": source.id,
-                "title": source.title[:42],
-                "verification": source.verification.value,
-                "section": source.section,
-            }
-            for source in relevant_sources
-        ]
-        system_prompt = (
-            load_research_prompt("research_synthesis.md")
-            .replace("__CURRENT_DATE__", date.today().isoformat())
-            .replace("__BRIEF__", brief.as_prompt_json())
-            .replace("__FINDINGS__", findings)
-            .replace(
-                "__SOURCES__",
-                json.dumps(source_payload, ensure_ascii=False, separators=(",", ":")),
-            )
+        prompt_template = load_research_prompt("research_synthesis.md")
+        today_str = date.today().isoformat()
+        brief_json = brief.as_prompt_json()
+        user_content = (
+            "Produce concise, complete destination research JSON including "
+            "attractions, hotels, restaurants, day_trips, transportation, "
+            "accommodation, practical_info, and budget."
         )
+
+        def _build_prompts(cap: int) -> tuple[str, list[dict[str, str]]]:
+            findings = (
+                initial_findings
+                if cap == findings_cap
+                else format_findings(evidence_list, max_chars=cap)
+            )
+            relevant_sources = select_relevant_sources_for_findings(
+                sources, findings, max_sources=28
+            )
+
+            source_payload = [
+                {
+                    "id": source.id,
+                    "title": source.title[:42],
+                    "verification": source.verification.value,
+                    "section": source.section,
+                }
+                for source in relevant_sources
+            ]
+            system_prompt = (
+                prompt_template.replace("__CURRENT_DATE__", today_str)
+                .replace("__BRIEF__", brief_json)
+                .replace("__FINDINGS__", findings)
+                .replace(
+                    "__SOURCES__",
+                    json.dumps(source_payload, ensure_ascii=False, separators=(",", ":")),
+                )
+            )
+            return system_prompt, [{"role": "user", "content": user_content}]
 
         raw_schema = ResearchDraft.model_json_schema()
         schema_dict = _prune_schema_node(raw_schema)
-
-        strict_schema_json = json.dumps(
-            to_strict_json_schema(schema_dict),
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-        # Measure realistic strict-schema + prompt size so Groq stays comfortably under 8000 TPM.
-        total_prompt_chars = len(system_prompt) + len(strict_schema_json)
-        estimated_prompt_tokens = max(1, int(total_prompt_chars / 3.5))
-        available_completion = max(2400, 7500 - estimated_prompt_tokens)
-        max_completion_tokens = min(
-            self.settings.research_synthesis_max_completion_tokens,
-            available_completion,
+        strict_schema = to_strict_json_schema(schema_dict)
+        provider_name, model_name = resolve_effective_provider(self.llm, self.settings)
+        system_prompt, messages, budget_plan = prepare_budgeted_research_prompt(
+            provider_name=provider_name,
+            model=model_name,
+            settings=self.settings,
+            initial_cap=findings_cap,
+            compaction_caps=(2600, 1800, 1200),
+            build_prompts=_build_prompts,
+            schema=strict_schema,
+            desired_max_completion_tokens=self.settings.research_synthesis_max_completion_tokens,
+            reasoning_effort=self.settings.research_reasoning_effort,
+            min_target_visible_tokens=1600,
+            operation="research_synthesis",
         )
         completion = await self.llm.complete_json(
             system_prompt=system_prompt,
-            messages=[
-                {
-                    "role": "user",
-                    "content": (
-                        "Produce concise, complete destination research JSON including "
-                        "attractions, hotels, restaurants, day_trips, transportation, "
-                        "accommodation, practical_info, and budget."
-                    ),
-                }
-            ],
+            messages=messages,
             schema=schema_dict,
             schema_name="destination_research",
-            max_completion_tokens=max_completion_tokens,
+            max_completion_tokens=budget_plan.completion_tokens,
             reasoning_effort=self.settings.research_reasoning_effort,
             operation="research_synthesis",
         )

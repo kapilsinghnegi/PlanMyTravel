@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from planmytravel.ai.llm.errors import LLMErrorCategory, LLMProviderFailure
+from planmytravel.ai.research.category_recovery import merge_transportation_slice
 from planmytravel.ai.research.engine import (
     attach_research_evidence_refs,
     build_incomplete_research,
@@ -328,9 +329,12 @@ class ResearchWorker:
                 await asyncio.gather(work, return_exceptions=True)
 
     async def _execute(self, job: ResearchJob) -> ResearchContent:
-        requirements, active_content, trip_owner_user_id, job_owner_user_id = (
-            await self._load_execution_context(job.id)
-        )
+        (
+            requirements,
+            active_content,
+            trip_owner_user_id,
+            job_owner_user_id,
+        ) = await self._load_execution_context(job.id)
         if not self.use_dynamic_providers and self.executor is not None:
             try:
                 if getattr(job, "run_type", "full") == "category_retry" and getattr(
@@ -506,9 +510,7 @@ class ResearchWorker:
                             prev_record.result, content
                         )
                 elif getattr(job, "target_category", None):
-                    current_active = await results.get_active_for_trip(
-                        job.trip_id, for_update=True
-                    )
+                    current_active = await results.get_active_for_trip(job.trip_id, for_update=True)
                     if (
                         current_active is not None
                         and expected_prev is not None
@@ -716,7 +718,12 @@ class ResearchWorker:
             return None, 0.0, False
 
         if isinstance(error, LLMProviderFailure):
-            if error.category in {LLMErrorCategory.AUTH, LLMErrorCategory.CONFIGURATION}:
+            if error.category in {
+                LLMErrorCategory.AUTH,
+                LLMErrorCategory.CONFIGURATION,
+                LLMErrorCategory.COMPLETION_TRUNCATED,
+                LLMErrorCategory.BAD_REQUEST,
+            }:
                 return None, 0.0, False
             if error.is_rate_limit:
                 if error.daily_quota:
@@ -957,6 +964,31 @@ class ItineraryWorker:
         install_stop_signal_handlers(self._stop)
 
 
+def _as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _category_freshness_timestamp(content: ResearchContent, category: str) -> datetime | None:
+    for item in content.category_statuses:
+        if item.category == category and item.last_researched_at is not None:
+            return _as_utc(item.last_researched_at)
+    return None
+
+
+def _is_incoming_snapshot_fresher(
+    latest_content: ResearchContent,
+    retried_content: ResearchContent,
+    category: str,
+) -> bool:
+    existing_ts = _category_freshness_timestamp(latest_content, category)
+    incoming_ts = _category_freshness_timestamp(retried_content, category)
+    if existing_ts is None or incoming_ts is None:
+        return False
+    return incoming_ts >= existing_ts
+
+
 def _merge_concurrent_category_retry(
     *,
     latest_content: ResearchContent,
@@ -972,13 +1004,29 @@ def _merge_concurrent_category_retry(
             existing_urls.add(src.url)
 
     snapshots = dict(latest_content.category_snapshots or {})
-    if target_category in (retried_content.category_snapshots or {}):
-        snapshots[target_category] = retried_content.category_snapshots[target_category]
+    snapshot_keys = (
+        ("transportation", "flights", "trains", "transfers")
+        if target_category == "transportation"
+        else (target_category,)
+    )
+    for snap_key in snapshot_keys:
+        if snap_key in (retried_content.category_snapshots or {}):
+            if snap_key not in snapshots or _is_incoming_snapshot_fresher(
+                latest_content, retried_content, snap_key
+            ):
+                snapshots[snap_key] = retried_content.category_snapshots[snap_key]
+
+    latest_ts = _as_utc(latest_content.last_researched_at)
+    retried_ts = _as_utc(retried_content.last_researched_at)
+    if latest_ts is not None and retried_ts is not None:
+        resolved_last_researched_at = max(latest_ts, retried_ts)
+    else:
+        resolved_last_researched_at = latest_ts or retried_ts or datetime.now(UTC)
 
     updates: dict[str, Any] = {
         "sources": merged_sources,
         "category_snapshots": snapshots,
-        "last_researched_at": retried_content.last_researched_at or datetime.now(UTC),
+        "last_researched_at": resolved_last_researched_at,
     }
 
     if target_category == "pricing":
@@ -999,7 +1047,18 @@ def _merge_concurrent_category_retry(
     elif target_category == "accommodation":
         updates["accommodation"] = retried_content.accommodation
     elif target_category in {"transportation", "flights", "trains", "transfers"}:
-        updates["transportation"] = retried_content.transportation
+        slice_tp = (
+            getattr(retried_content, "_recovered_transport_slice", None)
+            or retried_content.transportation
+        )
+        updates["transportation"] = merge_transportation_slice(
+            existing=latest_content.transportation,
+            target_category=target_category,
+            new_routes=slice_tp.routes,
+            new_transfers=slice_tp.transfers,
+            new_options=slice_tp.options,
+            new_overview=slice_tp.overview,
+        )
     elif target_category == "images":
         if (
             (
