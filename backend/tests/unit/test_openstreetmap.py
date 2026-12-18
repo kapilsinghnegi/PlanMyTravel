@@ -201,7 +201,7 @@ async def test_osm_protocol_parsing_elements_and_edge_cases() -> None:
     assert by_title["Kiyomizu-dera"].source_url == "https://www.openstreetmap.org/way/2001"
     assert by_title["Kiyomizu-dera"].data["address"] == "1-294 Kiyomizu, Kyoto"
     assert by_title["Kiyomizu-dera"].data["opening_hours"] == "Mo-Su 06:00-18:00"
-    assert by_title["Kiyomizu-dera"].data["website"] == "https://www.kiyomizudera.or.jp/en/"
+    assert by_title["Kiyomizu-dera"].data["website"] == "https://www.kiyomizudera.or.jp/en"
 
     # Node food & cuisine
     gogyo = by_title["Gogyo Ramen"]

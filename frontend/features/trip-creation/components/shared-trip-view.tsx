@@ -55,7 +55,6 @@ import {
   getSharedTrip,
   TripApiError,
 } from '@/features/trip-creation/services/trip-api';
-import { formatBudget } from '@/features/trip-creation/services/trip-mapping';
 import type {
   ApiSharedBudgetBreakdownItem,
   ApiSharedSource,
@@ -178,7 +177,7 @@ function formatMoneyRange(
   high: number | null | undefined,
   currency: string | null | undefined
 ): string | null {
-  const cur = currency ?? 'USD';
+  const cur = currency ?? null;
   const lowTxt = formatResearchMoney(low ?? null, cur);
   const highTxt = formatResearchMoney(high ?? null, cur);
   if (lowTxt && highTxt && low !== high) {
@@ -193,7 +192,7 @@ function BreakdownList({
   sourceContext,
 }: {
   items: ApiSharedBudgetBreakdownItem[];
-  defaultCurrency: string;
+  defaultCurrency: string | null;
   sourceContext?: SourceContext;
 }) {
   const ctx = useMemo(
@@ -547,8 +546,7 @@ export function SharedTripView({
                           <span className="text-xl font-bold">
                             {formatResearchMoney(
                               data.itinerary.budget_analysis
-                                .total_estimated_cost ??
-                                data.itinerary.total_cost,
+                                .total_estimated_cost ?? null,
                               data.itinerary.budget_analysis.currency
                             ) ?? 'Unavailable'}
                           </span>
@@ -686,7 +684,7 @@ export function SharedTripView({
                         <span className="text-xl font-bold">
                           {formatResearchMoney(
                             data.budget.total_estimate,
-                            data.budget.currency ?? 'USD'
+                            data.budget.currency
                           ) ?? 'Insufficient pricing evidence'}
                         </span>
                         {data.budget.per_person_estimate !== null && (
@@ -694,7 +692,7 @@ export function SharedTripView({
                             (
                             {formatResearchMoney(
                               data.budget.per_person_estimate,
-                              data.budget.currency ?? 'USD'
+                              data.budget.currency
                             )}{' '}
                             / person)
                           </span>
@@ -706,7 +704,7 @@ export function SharedTripView({
                           {(data.budget.verified_subtotal ?? 0) > 0 &&
                             `Verified: ${formatResearchMoney(
                               data.budget.verified_subtotal ?? null,
-                              data.budget.currency ?? 'USD'
+                              data.budget.currency
                             )}`}
                           {(data.budget.verified_subtotal ?? 0) > 0 &&
                             (data.budget.estimated_subtotal ?? 0) > 0 &&
@@ -714,7 +712,7 @@ export function SharedTripView({
                           {(data.budget.estimated_subtotal ?? 0) > 0 &&
                             `Estimated: ${formatResearchMoney(
                               data.budget.estimated_subtotal ?? null,
-                              data.budget.currency ?? 'USD'
+                              data.budget.currency
                             )}`}
                         </p>
                       )}
@@ -757,7 +755,7 @@ export function SharedTripView({
                       )}
                       <BreakdownList
                         items={data.budget.breakdown}
-                        defaultCurrency={data.budget.currency ?? 'USD'}
+                        defaultCurrency={data.budget.currency}
                         sourceContext={sharedSourceContext}
                       />
                       {data.budget.fx_disclaimer && (
@@ -767,18 +765,19 @@ export function SharedTripView({
                       )}
                     </>
                   ) : (
-                    data.overview.stated_budget && (
+                    data.overview.stated_budget &&
+                    data.overview.stated_budget.amount !== null && (
                       <p className="text-sm font-medium">
                         Target budget:{' '}
-                        {formatBudget({
-                          amount: data.overview.stated_budget.amount ?? 0,
-                          currency:
-                            data.overview.stated_budget.currency ?? 'USD',
-                          scope:
-                            data.overview.stated_budget.basis === 'per_person'
-                              ? 'per person'
-                              : 'total',
-                        })}
+                        {formatResearchMoney(
+                          data.overview.stated_budget.amount,
+                          data.overview.stated_budget.currency
+                        )}
+                        {data.overview.stated_budget.basis === 'per_person'
+                          ? ' per person'
+                          : data.overview.stated_budget.basis === 'total'
+                            ? ' total'
+                            : ''}
                       </p>
                     )
                   )}

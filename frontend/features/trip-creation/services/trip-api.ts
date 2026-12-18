@@ -669,6 +669,81 @@ export interface StreamMessageOptions {
   signal?: AbortSignal;
 }
 
+export interface SseEvent {
+  event: string;
+  data: string;
+}
+
+export function createSseParser(onEvent: (evt: SseEvent) => void): {
+  push: (chunk: string) => void;
+  flush: () => void;
+} {
+  let buffer = '';
+  let currentEvent = 'message';
+  let dataLines: string[] = [];
+
+  const dispatch = () => {
+    if (dataLines.length > 0) {
+      onEvent({ event: currentEvent, data: dataLines.join('\n') });
+    }
+    currentEvent = 'message';
+    dataLines = [];
+  };
+
+  const processLine = (rawLine: string) => {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (line === '') {
+      dispatch();
+      return;
+    }
+    if (line.startsWith(':')) {
+      return;
+    }
+    const colonIdx = line.indexOf(':');
+    const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+    const rawValue = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
+    const value = rawValue.startsWith(' ') ? rawValue.slice(1) : rawValue;
+    if (field === 'event') {
+      currentEvent = value || 'message';
+    } else if (field === 'data') {
+      dataLines.push(value);
+    }
+  };
+
+  return {
+    push(chunk: string) {
+      buffer += chunk;
+      let newlineIdx = buffer.search(/\r\n|\n|\r/);
+      while (newlineIdx !== -1) {
+        const line = buffer.slice(0, newlineIdx);
+        if (buffer[newlineIdx] === '\r' && buffer[newlineIdx + 1] === '\n') {
+          buffer = buffer.slice(newlineIdx + 2);
+        } else {
+          // If chunk ends right on '\r', wait for the next chunk to know whether '\n' follows.
+          if (buffer[newlineIdx] === '\r' && newlineIdx === buffer.length - 1) {
+            return;
+          }
+          buffer = buffer.slice(newlineIdx + 1);
+        }
+        processLine(line);
+        newlineIdx = buffer.search(/\r\n|\n|\r/);
+      }
+    },
+    flush() {
+      if (buffer.length > 0) {
+        const remaining = buffer;
+        buffer = '';
+        if (remaining.endsWith('\r')) {
+          processLine(remaining.slice(0, -1));
+        } else {
+          processLine(remaining);
+        }
+      }
+      dispatch();
+    },
+  };
+}
+
 export async function sendTripMessageStream(
   tripId: string,
   guestSessionId: string | null | undefined,
@@ -677,52 +752,72 @@ export async function sendTripMessageStream(
   options: StreamMessageOptions = {}
 ): Promise<ApiTripState> {
   const url = `${API_BASE_URL}/trips/${tripId}/messages/stream`;
-  const { headers: initialAuthHeaders, usedBearer } = await resolveAuthHeaders({
-    guestSessionId,
-    method: 'POST',
+  const payload = JSON.stringify({
+    content,
+    client_message_id: clientMessageId,
   });
-  let authHeaders = initialAuthHeaders;
 
-  let response = await fetch(url, {
-    method: 'POST',
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      ...authHeaders,
-    },
-    body: JSON.stringify({
-      content,
-      client_message_id: clientMessageId,
-    }),
-    signal: options.signal,
-  });
-  captureCsrfFromResponse(response);
+  let refreshedJwt = false;
+  let refreshedCsrf = false;
+  let overrideBearerToken: string | undefined;
+  let response: Response | null = null;
 
-  if (response.status === 401 && usedBearer) {
-    const refreshed = await getAuthenticatedBearerToken(true);
-    if (refreshed) {
-      authHeaders = { Authorization: `Bearer ${refreshed}` };
-      response = await fetch(url, {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          ...authHeaders,
-        },
-        body: JSON.stringify({
-          content,
-          client_message_id: clientMessageId,
-        }),
-        signal: options.signal,
-      });
-    } else {
-      clearAuthTokenCache();
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (options.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
     }
+    const { headers: authHeaders, usedBearer } = await resolveAuthHeaders({
+      guestSessionId,
+      bearerToken: overrideBearerToken,
+      forceRefresh: false,
+      method: 'POST',
+    });
+
+    response = await fetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders,
+      },
+      body: payload,
+      signal: options.signal,
+    });
+    captureCsrfFromResponse(response);
+
+    if (response.ok) {
+      break;
+    }
+
+    const error = await parseError(response);
+    if (error.status === 401 && usedBearer && !refreshedJwt) {
+      refreshedJwt = true;
+      const nextToken = await getAuthenticatedBearerToken(true);
+      if (nextToken) {
+        overrideBearerToken = nextToken;
+        continue;
+      }
+      clearAuthTokenCache();
+      throw error;
+    }
+    if (
+      error.status === 403 &&
+      error.code === 'csrf_validation_failed' &&
+      !usedBearer &&
+      !refreshedCsrf
+    ) {
+      refreshedCsrf = true;
+      const refreshedStatus = await getGuestSessionStatus();
+      if (refreshedStatus.active && refreshedStatus.csrf_token) {
+        continue;
+      }
+      throw error;
+    }
+    throw error;
   }
 
-  if (!response.ok) {
-    const error = await parseError(response);
-    throw error;
+  if (!response || !response.ok) {
+    throw new TripApiError('Streaming request failed', response?.status ?? 500);
   }
 
   if (!response.body) {
@@ -731,51 +826,54 @@ export async function sendTripMessageStream(
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
-  let buffer = '';
   let finalState: ApiTripState | null = null;
+  let streamError: TripApiError | null = null;
+
+  const parser = createSseParser(({ event, data: rawData }) => {
+    if (streamError) return;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(rawData) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (event === 'message.start') {
+      options.onStart?.(parsed as unknown as { id: string; role: string });
+    } else if (event === 'message.delta') {
+      options.onDelta?.(typeof parsed.delta === 'string' ? parsed.delta : '');
+    } else if (event === 'message.completed') {
+      finalState = parsed.trip_state as ApiTripState;
+      options.onCompleted?.(
+        parsed as unknown as {
+          id: string;
+          content: string;
+          trip_state: ApiTripState;
+        }
+      );
+    } else if (event === 'message.error') {
+      streamError = new TripApiError(
+        typeof parsed.error === 'string' ? parsed.error : 'Streaming error',
+        500,
+        typeof parsed.code === 'string' ? parsed.code : undefined
+      );
+    }
+  });
 
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-
-      let currentEvent = 'message';
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) {
-          currentEvent = 'message';
-          continue;
-        }
-
-        if (trimmed.startsWith('event:')) {
-          currentEvent = trimmed.replace(/^event:\s*/, '');
-        } else if (trimmed.startsWith('data:')) {
-          const jsonStr = trimmed.replace(/^data:\s*/, '');
-          try {
-            const data = JSON.parse(jsonStr);
-            if (currentEvent === 'message.start') {
-              options.onStart?.(data);
-            } else if (currentEvent === 'message.delta') {
-              options.onDelta?.(data.delta ?? '');
-            } else if (currentEvent === 'message.completed') {
-              finalState = data.trip_state as ApiTripState;
-              options.onCompleted?.(data);
-            } else if (currentEvent === 'message.error') {
-              throw new TripApiError(
-                data.error || 'Streaming error',
-                500,
-                data.code
-              );
-            }
-          } catch (e) {
-            if (e instanceof TripApiError) throw e;
-          }
-        }
+      if (done) {
+        parser.push(decoder.decode());
+        parser.flush();
+        break;
       }
+      parser.push(decoder.decode(value, { stream: true }));
+      if (streamError) {
+        throw streamError;
+      }
+    }
+    if (streamError) {
+      throw streamError;
     }
   } finally {
     reader.releaseLock();

@@ -7,6 +7,7 @@ requirements only, never inferred facts such as nationality.
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass
 from datetime import date
 
@@ -14,6 +15,7 @@ from planmytravel.ai.research.booking.orchestrator import BookingResearchOrchest
 from planmytravel.ai.research.brief import ResearchBrief
 from planmytravel.ai.research.transport_feasibility import assess_corridor_feasibility
 from planmytravel.core.config import Settings
+from planmytravel.planning.geo.hierarchy import ordered_destination_names
 from planmytravel.schemas.requirements import Budget, TripRequirements
 from planmytravel.schemas.research import FeasibilityStatus
 
@@ -64,8 +66,13 @@ def _budget_hint(brief: ResearchBrief) -> str:
         return ""
     amount = brief.budget.get("amount")
     currency = brief.budget.get("currency")
+    preference = brief.budget.get("preference")
     if amount and currency:
         return f"for a {currency} {amount:.0f} budget"
+    if preference and currency:
+        return f"for a {preference} budget priced in {currency}"
+    if preference:
+        return f"for a {preference} budget"
     if currency:
         return f"priced in {currency}"
     return ""
@@ -130,6 +137,13 @@ def build_queries(
     requirements: TripRequirements | None = None,
 ) -> list[ResearchQuery]:
     destination = brief.destination
+    dest_targets = ordered_destination_names(
+        destination,
+        brief.confirmed_destinations
+        or (requirements.confirmed_destinations if requirements else None),
+    )
+    primary_dest = dest_targets[0] if dest_targets else destination
+    is_multi_city = len(dest_targets) >= 2
     year = date.today().year
     depth = settings.tavily_search_depth or "basic"
     limit = settings.research_max_results_per_query or settings.tavily_max_results
@@ -145,9 +159,11 @@ def build_queries(
             budget_obj = Budget(
                 amount=brief.budget.get("amount"),
                 currency=brief.budget.get("currency"),
+                preference=brief.budget.get("preference"),
             )
         requirements = TripRequirements(
             destination=destination,
+            confirmed_destinations=brief.confirmed_destinations,
             duration_days=brief.duration_days,
             departure_location=brief.departure_location,
             travellers=brief.travellers,
@@ -162,16 +178,6 @@ def build_queries(
                 destination,
                 "travel guide overview highlights neighbourhoods and local culture",
                 season,
-                str(year),
-            ),
-        ),
-        (
-            "attractions",
-            _join(
-                "top attractions landmarks opening hours and entry fees in",
-                destination,
-                interests,
-                style,
                 str(year),
             ),
         ),
@@ -198,7 +204,7 @@ def build_queries(
             "day_trips",
             _join(
                 "best day trips excursions and nearby hill or scenic spots from",
-                destination,
+                primary_dest,
                 interests,
                 str(year),
             ),
@@ -207,10 +213,48 @@ def build_queries(
             "transportation",
             _build_transportation_overview_query(
                 origin=brief.departure_location,
-                destination=destination,
+                destination=primary_dest,
             ),
         ),
     ]
+
+    if is_multi_city:
+        for city in dest_targets[:4]:
+            entries.append(
+                (
+                    "attractions",
+                    _join(
+                        "top attractions landmarks opening hours and entry fees in",
+                        city,
+                        interests,
+                        style,
+                        str(year),
+                    ),
+                )
+            )
+        for prev_city, next_city in itertools.pairwise(dest_targets):
+            entries.append(
+                (
+                    "transportation",
+                    _build_transportation_overview_query(
+                        origin=prev_city,
+                        destination=next_city,
+                    ),
+                )
+            )
+    else:
+        entries.append(
+            (
+                "attractions",
+                _join(
+                    "top attractions landmarks opening hours and entry fees in",
+                    primary_dest,
+                    interests,
+                    style,
+                    str(year),
+                ),
+            )
+        )
 
     entries.extend(
         BookingResearchOrchestrator.build_category_queries(brief, requirements, settings)

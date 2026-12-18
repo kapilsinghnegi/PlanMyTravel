@@ -22,6 +22,14 @@ class BudgetBasis(enum.StrEnum):
     PER_PERSON = "per_person"
 
 
+class BudgetPreference(enum.StrEnum):
+    """Qualitative budget preference when no exact numeric cap is supplied."""
+
+    LOW = "low"
+    MODERATE = "moderate"
+    HIGH = "high"
+
+
 class TravelDates(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -39,6 +47,7 @@ class Budget(BaseModel):
     amount: float | None = Field(default=None, ge=0)
     currency: str | None = Field(default=None, max_length=8)
     basis: BudgetBasis | None = None
+    preference: BudgetPreference | None = None
 
     @field_validator("currency")
     @classmethod
@@ -101,6 +110,8 @@ class RequirementUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     destination: str | None = None
+    confirmed_destinations: list[str] | None = None
+    destination_scope_mode: DestinationScopeMode | None = None
     duration_days: int | None = None
     duration_nights: int | None = None
     travel_dates: TravelDates | None = None

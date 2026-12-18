@@ -12,6 +12,7 @@ from typing import Any
 from planmytravel.planning.booking import BookingLinkBuilder
 from planmytravel.planning.geo.distance import DistanceCalculator
 from planmytravel.planning.geo.hierarchy import (
+    ordered_destination_names,
     parse_destination_location,
     resolve_destination_scope,
     sanitize_coordinates,
@@ -167,6 +168,208 @@ def compute_day_feasibility_score(
         score -= 20
 
     return max(0, min(100, score))
+
+
+def _match_city_in_text(text: str, cities: list[str]) -> str | None:
+    if not text:
+        return None
+    low = text.lower()
+    for city in cities:
+        if re.search(rf"(?<![a-z0-9]){re.escape(city.lower())}(?![a-z0-9])", low):
+            return city
+    return None
+
+
+def _assign_candidate_city(cand: AttractionCandidate, cities: list[str]) -> str | None:
+    """Match an attraction candidate to its confirmed city in order of specificity."""
+    for field_val in (
+        cand.location_name or "",
+        cand.geographic_zone or "",
+        cand.name or "",
+        " ".join(cand.tags or ()),
+        cand.description or "",
+    ):
+        hit = _match_city_in_text(field_val, cities)
+        if hit is not None:
+            return hit
+    return None
+
+
+def _allocate_city_day_counts(
+    cities: list[str],
+    num_days: int,
+    city_item_counts: dict[str, int],
+) -> tuple[list[tuple[str, int]], list[str]]:
+    """Allocate contiguous day counts preserving confirmed city order without dropping cities."""
+    warnings: list[str] = []
+    if not cities:
+        return [], warnings
+    if num_days < len(cities):
+        overflow = cities[num_days:]
+        warnings.append(
+            f"Trip duration ({num_days} day{'s' if num_days != 1 else ''}) is shorter than "
+            f"the {len(cities)} confirmed destinations ({', '.join(cities)}). "
+            f"Dedicated days could not be allocated for: {', '.join(overflow)}."
+        )
+        return [(city, 1) for city in cities[:num_days]], warnings
+
+    counts: dict[str, int] = dict.fromkeys(cities, 1)
+    remaining = num_days - len(cities)
+    if remaining > 0:
+        total_items = sum(max(0, city_item_counts.get(c, 0)) for c in cities)
+        if total_items > 0:
+            raw_shares = {
+                c: (max(0, city_item_counts.get(c, 0)) / total_items) * remaining for c in cities
+            }
+            for c in cities:
+                add = int(raw_shares[c])
+                counts[c] += add
+                remaining -= add
+            if remaining > 0:
+                order = sorted(
+                    range(len(cities)),
+                    key=lambda idx: (
+                        -(raw_shares[cities[idx]] - int(raw_shares[cities[idx]])),
+                        idx,
+                    ),
+                )
+                for idx in order[:remaining]:
+                    counts[cities[idx]] += 1
+        else:
+            for idx in range(remaining):
+                counts[cities[idx % len(cities)]] += 1
+
+    return [(city, counts[city]) for city in cities], warnings
+
+
+def _find_intercity_route(
+    research_data: dict[str, Any] | None,
+    origin_city: str,
+    dest_city: str,
+) -> dict[str, Any] | None:
+    """Return a matching non-infeasible researched inter-city route, if one exists."""
+    if not isinstance(research_data, dict):
+        return None
+    transport = research_data.get("transportation")
+    routes = transport.get("routes") if isinstance(transport, dict) else None
+    if not isinstance(routes, list):
+        return None
+    orig_low = origin_city.strip().lower()
+    dest_low = dest_city.strip().lower()
+    for route in routes:
+        if not isinstance(route, dict):
+            continue
+        if str(route.get("feasibility_status") or "").lower() == "infeasible":
+            continue
+        dep = str(route.get("departure_location") or "").strip().lower()
+        arr = str(route.get("arrival_location") or "").strip().lower()
+        if not dep or not arr:
+            continue
+        if re.search(rf"(?<![a-z0-9]){re.escape(orig_low)}(?![a-z0-9])", dep) and re.search(
+            rf"(?<![a-z0-9]){re.escape(dest_low)}(?![a-z0-9])", arr
+        ):
+            return route
+    return None
+
+
+def _make_intercity_transfer_activity(
+    *,
+    origin_city: str,
+    dest_city: str,
+    currency: str,
+    route: dict[str, Any] | None,
+) -> ScheduledActivity:
+    """Create an explicit, honest inter-city transfer activity without inventing details."""
+    has_supported_route = bool(
+        route is not None and str(route.get("route_support_status") or "").lower() == "supported"
+    )
+    mode = str(route.get("mode") or "").strip() if route else ""
+    operator = str(route.get("operator") or "").strip() if route else ""
+    duration_note = str(route.get("duration_note") or "").strip() if route else ""
+    source_ids = list(route.get("source_ids") or []) if route else []
+    evidence_refs = list(route.get("evidence_refs") or []) if route else []
+
+    if route is not None and has_supported_route:
+        detail_parts = [p for p in (mode, operator, duration_note) if p]
+        detail_text = " · ".join(detail_parts)
+        description = (
+            f"Travel from {origin_city} to {dest_city}"
+            + (f" ({detail_text}). " if detail_text else ". ")
+            + "Confirm current schedule and fare before departure."
+        )
+    else:
+        description = (
+            f"Inter-city transfer from {origin_city} to {dest_city}. "
+            "Schedule, transport mode, duration, and fare need verification before booking."
+        )
+
+    return ScheduledActivity(
+        order_index=0,
+        title=f"Transfer from {origin_city} to {dest_city}",
+        description=description,
+        activity_type="transport",
+        start_time=None,
+        end_time=None,
+        duration_minutes=None,
+        location_name=f"{origin_city} to {dest_city}",
+        cost_amount=None,
+        currency=currency,
+        source_evidence_ids=source_ids,
+        evidence_refs=evidence_refs,
+        metadata={
+            "is_intercity_transfer": True,
+            "origin_city": origin_city,
+            "destination_city": dest_city,
+            "verification_required": not has_supported_route,
+            "travel_mode": mode.lower() if mode else "intercity_transfer",
+            "route_support_status": (
+                str(route.get("route_support_status") or "unverified") if route else "unavailable"
+            ),
+            "schedule_status": (
+                str(route.get("schedule_status") or "unverified") if route else "unavailable"
+            ),
+        },
+    )
+
+
+def _attach_city_metadata_to_day(
+    day: PlannedDay,
+    *,
+    city: str,
+    prefix_title: bool = True,
+    leading_transfer: ScheduledActivity | None = None,
+) -> PlannedDay:
+    """Associate every activity in a multi-city day cleanly with its assigned city."""
+    updated_activities: list[ScheduledActivity] = []
+    if leading_transfer is not None:
+        updated_activities.append(leading_transfer)
+    for act in day.activities:
+        new_meta = dict(act.metadata or {})
+        new_meta.setdefault("destination_city", city)
+        updated_activities.append(
+            replace(
+                act,
+                order_index=len(updated_activities),
+                metadata=new_meta,
+            )
+        )
+    new_title = day.title
+    if prefix_title and city.lower() not in (day.title or "").lower():
+        new_title = f"{city}: {day.title}"
+    new_notes = day.notes
+    if leading_transfer is not None:
+        transfer_note = (
+            f"Includes inter-city transfer from {leading_transfer.metadata.get('origin_city')} "
+            f"to {city}; allow extra buffer for check-out, transit, and check-in."
+        )
+        new_notes = f"{transfer_note} {new_notes}".strip() if new_notes else transfer_note
+    return replace(
+        day,
+        title=new_title,
+        notes=new_notes,
+        geographic_zone=day.geographic_zone or city,
+        activities=updated_activities,
+    )
 
 
 class BalancedScheduleBuilder(ScheduleBuilder):
@@ -416,14 +619,10 @@ class BalancedScheduleBuilder(ScheduleBuilder):
         dinner_end = min(dinner_start + 75, DAY_END_LIMIT_MINUTES)
         fallback_area = origin_label
         anchor_lat = (
-            anchor.get("latitude")
-            if anchor and anchor.get("has_valid_coordinates")
-            else None
+            anchor.get("latitude") if anchor and anchor.get("has_valid_coordinates") else None
         )
         anchor_lon = (
-            anchor.get("longitude")
-            if anchor and anchor.get("has_valid_coordinates")
-            else None
+            anchor.get("longitude") if anchor and anchor.get("has_valid_coordinates") else None
         )
         rest_pick, rest_dist_km, rest_hours_ok = pick_best_restaurant_for_slot(
             constraints.restaurants,
@@ -517,14 +716,10 @@ class BalancedScheduleBuilder(ScheduleBuilder):
             attractions=attractions,
         )
         anchor_lat = (
-            anchor.get("latitude")
-            if anchor and anchor.get("has_valid_coordinates")
-            else None
+            anchor.get("latitude") if anchor and anchor.get("has_valid_coordinates") else None
         )
         anchor_lon = (
-            anchor.get("longitude")
-            if anchor and anchor.get("has_valid_coordinates")
-            else None
+            anchor.get("longitude") if anchor and anchor.get("has_valid_coordinates") else None
         )
         activities: list[ScheduledActivity] = []
         order = 0
@@ -810,9 +1005,7 @@ class BalancedScheduleBuilder(ScheduleBuilder):
                 rest_end = min(rest_start + 75, DINNER_TARGET_MINUTES - 15)
                 if rest_end - rest_start >= 30:
                     stay_note = (
-                        f"at {anchor['name']}"
-                        if anchor and anchor.get("name")
-                        else "at your hotel"
+                        f"at {anchor['name']}" if anchor and anchor.get("name") else "at your hotel"
                     )
                     activities.append(
                         ScheduledActivity(
@@ -1093,6 +1286,19 @@ class BalancedScheduleBuilder(ScheduleBuilder):
         num_days = max(1, constraints.days_count)
         max_per_day = _pace_capacity(constraints.pace)
 
+        city_order = ordered_destination_names(
+            constraints.destination,
+            constraints.confirmed_destinations,
+        )
+        if len(city_order) >= 2:
+            return self._build_multi_city_plan(
+                attractions=attractions,
+                constraints=constraints,
+                city_order=city_order,
+                num_days=num_days,
+                max_per_day=max_per_day,
+            )
+
         geo_items = []
         for c in attractions:
             c_lat, c_lon, _, _ = sanitize_coordinates(
@@ -1235,6 +1441,203 @@ class BalancedScheduleBuilder(ScheduleBuilder):
                 ],
                 "destination_scope_mode": scope.scope_mode,
             },
+        )
+
+    def _build_multi_city_plan(
+        self,
+        *,
+        attractions: list[AttractionCandidate],
+        constraints: PlanningConstraints,
+        city_order: list[str],
+        num_days: int,
+        max_per_day: int,
+    ) -> ItineraryPlan:
+        """Build contiguous city-block days with explicit inter-city transfers."""
+        by_city: dict[str, list[AttractionCandidate]] = {c: [] for c in city_order}
+        unassigned: list[AttractionCandidate] = []
+        for cand in attractions:
+            matched_city = _assign_candidate_city(cand, city_order)
+            if matched_city is not None:
+                by_city[matched_city].append(cand)
+            else:
+                unassigned.append(cand)
+
+        for cand in unassigned:
+            lightest = min(city_order, key=lambda c: len(by_city[c]))
+            by_city[lightest].append(cand)
+
+        item_counts = {c: len(by_city[c]) for c in city_order}
+        allocations, planning_warnings = _allocate_city_day_counts(
+            city_order, num_days, item_counts
+        )
+
+        planned_days: list[PlannedDay] = []
+        base_date = constraints.start_date
+        used_restaurants: set[str] = set()
+        recent_cuisines: list[str] = []
+        per_meal_food_budget, _ = resolve_per_meal_food_budget_values(
+            budget_amount=constraints.budget_amount,
+            budget_currency=constraints.budget_currency,
+            budget_basis=constraints.budget_basis,
+            days_count=num_days,
+            travellers=constraints.travellers,
+            food_breakdown_amount=constraints.food_budget_amount,
+        )
+        dietary_needs = extract_explicit_dietary_tags(
+            *(constraints.special_requirements or []),
+            *(constraints.interests or []),
+        )
+
+        current_day_num = 1
+        prev_city: str | None = None
+        for city, block_days in allocations:
+            city_cands = by_city[city]
+            geo_items: list[GeoLocation] = []
+            for c in city_cands:
+                c_lat, c_lon, _, _ = sanitize_coordinates(
+                    c.latitude, c.longitude, reject_null_island=True
+                )
+                geo_items.append(
+                    GeoLocation(
+                        id=c.id,
+                        name=c.name,
+                        latitude=c_lat,
+                        longitude=c_lon,
+                        zone=c.geographic_zone or city,
+                        is_excursion=c.is_day_trip,
+                        metadata={"candidate": c},
+                    )
+                )
+
+            city_count = sum(1 for item in geo_items if not item.is_excursion)
+            excursion_count = sum(1 for item in geo_items if item.is_excursion)
+            city_days_avail = max(1, block_days - excursion_count)
+            effective_cap = (
+                min(max_per_day, max(1, (city_count + city_days_avail - 1) // city_days_avail))
+                if city_count > 0
+                else max_per_day
+            )
+            clusters = (
+                GeographicPlanner.group_and_sequence(
+                    geo_items,
+                    block_days,
+                    max_per_city_day=effective_cap,
+                )
+                if geo_items
+                else []
+            )
+            city_clusters = [cl for cl in clusters if not cl.is_excursion]
+            excursion_clusters = [cl for cl in clusters if cl.is_excursion]
+            block_buckets: list[list[AttractionCandidate]] = [[] for _ in range(block_days)]
+
+            ex_days = list(range(1, block_days - 1)) if block_days >= 3 else list(range(block_days))
+            used_ex_days: set[int] = set()
+            for idx, ex_cluster in enumerate(excursion_clusters):
+                if not ex_days:
+                    break
+                target_day = ex_days[idx % len(ex_days)]
+                while target_day in used_ex_days and len(used_ex_days) < block_days:
+                    target_day = (target_day + 1) % block_days
+                used_ex_days.add(target_day)
+                for it in ex_cluster.items:
+                    cand = it.metadata.get("candidate")
+                    if isinstance(cand, AttractionCandidate):
+                        block_buckets[target_day].append(cand)
+
+            open_days = [d for d in range(block_days) if d not in used_ex_days] or list(
+                range(block_days)
+            )
+            for idx, cl in enumerate(city_clusters):
+                target_day = open_days[idx % len(open_days)]
+                for it in cl.items:
+                    cand = it.metadata.get("candidate")
+                    if isinstance(cand, AttractionCandidate):
+                        if len(block_buckets[target_day]) < max_per_day or block_days == 1:
+                            block_buckets[target_day].append(cand)
+                        else:
+                            lightest = min(open_days, key=lambda d: len(block_buckets[d]))
+                            block_buckets[lightest].append(cand)
+
+            day_constraints = replace(
+                constraints,
+                destination=city,
+                confirmed_destinations=city_order,
+            )
+
+            for local_idx in range(block_days):
+                day_date = base_date + dt.timedelta(days=current_day_num - 1) if base_date else None
+                is_transition = prev_city is not None and local_idx == 0
+                leading_transfer: ScheduledActivity | None = None
+                if is_transition and prev_city is not None:
+                    matched_route = _find_intercity_route(
+                        constraints.research_data, prev_city, city
+                    )
+                    leading_transfer = _make_intercity_transfer_activity(
+                        origin_city=prev_city,
+                        dest_city=city,
+                        currency=constraints.budget_currency,
+                        route=matched_route,
+                    )
+
+                built_day = self.build_day_schedule(
+                    day_number=current_day_num,
+                    day_date=day_date,
+                    attractions=block_buckets[local_idx],
+                    constraints=day_constraints,
+                    used_restaurants=used_restaurants,
+                    recent_cuisines=recent_cuisines,
+                    per_meal_food_budget=per_meal_food_budget,
+                    dietary_needs=dietary_needs,
+                )
+                planned_days.append(
+                    _attach_city_metadata_to_day(
+                        built_day,
+                        city=city,
+                        prefix_title=True,
+                        leading_transfer=leading_transfer,
+                    )
+                )
+                current_day_num += 1
+            prev_city = city
+
+        planned_days = _deduplicate_activity_images(planned_days)
+        display_dest = ", ".join(city_order)
+        title = f"{display_dest} {num_days}-Day Itinerary"
+        desc = (
+            f"Multi-city {num_days}-day travel plan across {', '.join(city_order)} "
+            "organized into contiguous city blocks with explicit inter-city transfers."
+        )
+        scope = resolve_destination_scope(
+            constraints.destination,
+            confirmed_destinations=city_order,
+            scope_mode=constraints.destination_scope_mode,
+        )
+        accommodation_anchors = {
+            str(d.day_number): d.accommodation_anchor
+            for d in planned_days
+            if d.accommodation_anchor is not None
+        }
+        metadata: dict[str, Any] = {
+            "pace": constraints.pace,
+            "travellers": constraints.travellers,
+            "multi_city": True,
+            "city_day_allocations": [{"city": c, "days": n} for c, n in allocations],
+            "accommodation_anchors": accommodation_anchors,
+            "destination_hierarchy": (
+                scope.primary.model_dump(mode="json") if scope.primary else None
+            ),
+            "confirmed_destinations": city_order,
+            "destination_scope_mode": scope.scope_mode,
+        }
+        if planning_warnings:
+            metadata["planning_warnings"] = planning_warnings
+        return ItineraryPlan(
+            title=title,
+            description=desc,
+            days=planned_days,
+            total_cost=None,
+            currency=constraints.budget_currency,
+            metadata=metadata,
         )
 
     def _resolve_day_accommodation(
@@ -1517,9 +1920,7 @@ class BalancedScheduleBuilder(ScheduleBuilder):
             desc = str(restaurant.get("description") or "") or f"Enjoy {cuisine} in {rest_area}."
             raw_amt = restaurant.get("price_amount")
             orig_amount = float(raw_amt) if isinstance(raw_amt, (int, float)) else None
-            orig_currency = (
-                str(restaurant.get("price_currency") or "").strip().upper() or None
-            )
+            orig_currency = str(restaurant.get("price_currency") or "").strip().upper() or None
             price_tier, affordability, converted = classify_restaurant_pricing(
                 price_amount=orig_amount,
                 price_currency=orig_currency,

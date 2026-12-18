@@ -872,6 +872,31 @@ def assess_corridor_feasibility(
     )
 
 
+def is_unresolved_cross_border_rail_corridor(
+    origin: str | None,
+    destination: str | None,
+) -> bool:
+    """Return True for resolved cross-border rail corridors lacking crossing evidence.
+
+    Such corridors assess as UNKNOWN (not INFEASIBLE) because a rail link may exist,
+    but without retrieved route evidence we must not issue rail searches or emit a
+    fallback Train card. Unresolved endpoints and documented cross-border links
+    remain untouched.
+    """
+    o_geo = resolve_transport_place(origin)
+    d_geo = resolve_transport_place(destination)
+    if o_geo is None or d_geo is None:
+        return False
+    if not o_geo.country_code or not d_geo.country_code:
+        return False
+    if o_geo.country_code == d_geo.country_code:
+        return False
+    return (
+        assess_corridor_feasibility(origin, destination, mode="rail").status
+        == FeasibilityStatus.UNKNOWN
+    )
+
+
 def _collect_matched_evidence_text(
     matched_sources: list[ResearchSource],
     evidence: Sequence[dict[str, Any]] | None,
@@ -1851,6 +1876,7 @@ __all__ = [
     "classify_transport_mode",
     "destination_lacks_passenger_rail",
     "is_indian_rail_corridor",
+    "is_unresolved_cross_border_rail_corridor",
     "resolve_transport_place",
     "validate_and_normalize_route",
     "validate_transport_options",

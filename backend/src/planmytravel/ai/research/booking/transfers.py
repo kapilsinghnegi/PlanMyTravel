@@ -11,6 +11,7 @@ from planmytravel.ai.research.sources import normalize_url
 from planmytravel.ai.research.transport_feasibility import destination_lacks_passenger_rail
 from planmytravel.core.config import Settings
 from planmytravel.planning.booking import BookingLinkBuilder, classify_external_link_url
+from planmytravel.planning.geo.hierarchy import ordered_destination_names
 from planmytravel.planning.geo.travel_time import TravelTimeEstimator
 from planmytravel.planning.money import resolve_explicit_or_parsed_money
 from planmytravel.planning.zones import _default_destination_zone, extract_mentioned_distance_km
@@ -54,8 +55,21 @@ def build_transfer_search_queries(
     settings: Settings,
 ) -> list[tuple[str, str]]:
     """Build targeted airport/station transfer and local transport queries."""
-    destination = (requirements.destination or brief.destination).strip()
+    raw_dest = (requirements.destination or brief.destination).strip()
+    dest_targets = ordered_destination_names(
+        raw_dest,
+        requirements.confirmed_destinations or brief.confirmed_destinations,
+    )
     _ = settings
+    if len(dest_targets) >= 2:
+        return [
+            (
+                "transfers",
+                f"{city} airport transfer railway station taxi car rental public transport",
+            )
+            for city in dest_targets[:4]
+        ]
+    destination = dest_targets[0] if dest_targets else raw_dest
     return [
         (
             "transfers",
@@ -74,7 +88,10 @@ def normalize_and_enrich_transfers(
     airport_reference: OurAirportsReferenceService | None = None,
 ) -> tuple[list[TransferOption], CategoryResearchStatus]:
     """Normalize transfers, link providers, and reuse Task 5.3A geographic estimates cleanly."""
-    destination = (requirements.destination or "Destination").strip()
+    raw_dest = (requirements.destination or "Destination").strip()
+    dest_targets = ordered_destination_names(raw_dest, requirements.confirmed_destinations)
+    primary_destination = dest_targets[0] if dest_targets else raw_dest
+    destination = primary_destination
     estimator = TravelTimeEstimator()
     seen: set[str] = set()
     enriched: list[TransferOption] = []
@@ -89,6 +106,13 @@ def normalize_and_enrich_transfers(
         category = tr.transfer_category
         if category == "transfer":
             category = _infer_transfer_category(f"{tr.name} {tr.description}")
+
+        # Resolve per-transfer city on multi-city trips instead of combined destination string.
+        tr_text = f"{tr.name} {tr.description} {tr.route or ''}".lower()
+        destination = next(
+            (city for city in dest_targets if city.lower() in tr_text),
+            primary_destination,
+        )
 
         origin_hint: str | None = None
         if category == "airport_transfer":
@@ -176,6 +200,8 @@ def normalize_and_enrich_transfers(
             )
         )
 
+    # Reset to primary destination for day-trip / default transfer fallbacks.
+    destination = primary_destination
     # Reuse Task 5.3A TravelTimeEstimator for day-trip transport (flagged approximate)
     for dt_opt in day_trips[:3]:
         dt_key = f"day-trip transfer to {dt_opt.name}".lower()

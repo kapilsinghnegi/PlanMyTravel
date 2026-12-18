@@ -42,6 +42,7 @@ from planmytravel.planning.evidence import (
     build_booking_evidence_refs,
     deduplicate_canonical_sources,
 )
+from planmytravel.planning.geo.hierarchy import ordered_destination_names
 from planmytravel.planning.money import FX_INDICATIVE_DISCLAIMER, FXRateTable
 from planmytravel.planning.zones import normalize_place_identity
 from planmytravel.repositories.bookings import TripBookingRepository
@@ -898,7 +899,141 @@ class BookingService:
             or bool(requirements.accommodation_preference)
             or any(h.is_selected for h in hotels)
         )
-        if is_overnight and destination:
+        stay_cities = ordered_destination_names(destination, requirements.confirmed_destinations)
+        is_multi_city_stay = len(stay_cities) >= 2
+        if is_overnight and is_multi_city_stay:
+            # Never assume one hotel covers an entire multi-city trip.
+            checkin = td.start_date if td else None
+            checkout = td.end_date if td else None
+            total_nights = max(1, stay.nights)
+            num_cities = len(stay_cities)
+            base_nights = total_nights // num_cities
+            rem_nights = total_nights % num_cities
+            for c_idx, city in enumerate(stay_cities):
+                city_nights = base_nights + (1 if c_idx < rem_nights else 0)
+                city_re = re.compile(rf"(?<![a-z0-9]){re.escape(city.lower())}(?![a-z0-9])")
+
+                def _hotel_in_city(h: HotelOption, pat: re.Pattern[str] = city_re) -> bool:
+                    haystack = (
+                        f"{h.name} {h.area or ''} {h.address or ''} {h.description or ''}".lower()
+                    )
+                    return bool(pat.search(haystack))
+
+                city_hotel: HotelOption | None = next(
+                    (h for h in hotels if h.is_selected and _hotel_in_city(h)),
+                    None,
+                )
+                if city_hotel is None:
+                    city_hotel = next((h for h in hotels if _hotel_in_city(h)), None)
+                nights_note = (
+                    f"Approx. {city_nights} night(s) (confirm exact dates per city)"
+                    if city_nights > 0
+                    else "Confirm nights for this city"
+                )
+                stay_key = f"accommodation:{_slug_key(city)}"
+                if city_hotel is not None:
+                    raw_links: list[BookingLink | ExternalLinkSchema] = list(
+                        city_hotel.booking_links
+                    )
+                    if not raw_links or city_hotel.listing_url:
+                        raw_links.extend(
+                            BookingLinkBuilder.hotel_search_links(
+                                destination=city,
+                                hotel_name=city_hotel.name,
+                                area=city_hotel.area,
+                                checkin=checkin,
+                                checkout=checkout,
+                                guests=stay.travellers,
+                                rooms=stay.rooms,
+                                listing_url=city_hotel.listing_url,
+                                provider_name=city_hotel.provider or city_hotel.source_name,
+                                tier=city_hotel.tier.value if city_hotel.tier else None,
+                            )
+                        )
+                    alt_links = _filter_links(raw_links, disallowed_hosts=self._disallowed_hosts)
+                    provider_name, primary_url = _pick_primary_link(alt_links)
+                    price_amt = city_hotel.price_per_night
+                    ret_at, src_domain, src_url = _source_timestamp(
+                        city_hotel.source_ids,
+                        city_hotel.source_urls,
+                        source_map,
+                        city_hotel.last_checked_at or research_ts,
+                    )
+                    effective_src_url = sanitize_external_url(
+                        city_hotel.listing_url or src_url,
+                        disallowed_hosts=self._disallowed_hosts,
+                    )
+                    fresh = classify_price_freshness(
+                        price_amount=price_amt,
+                        raw_status=city_hotel.price_status,
+                        confidence=city_hotel.confidence_status,
+                        retrieved_at=ret_at,
+                        source_url=effective_src_url,
+                        now=now,
+                        verified_max_age_days=self.settings.booking_verified_price_max_age_days,
+                        estimated_max_age_days=self.settings.research_evidence_max_age_days,
+                    )
+                    acc_title = (
+                        f"Stay in {city}: {city_hotel.name}"
+                        if city_hotel.is_selected
+                        else f"Accommodation in {city} (e.g. {city_hotel.name})"
+                    )
+                    add_candidate(
+                        _CandidateRequirement(
+                            sync_key=stay_key,
+                            category=BookingCategory.ACCOMMODATION,
+                            title=acc_title[:255],
+                            description=(
+                                f"{nights_note}, {stay.rooms} room(s) for "
+                                f"{stay.travellers} traveller(s)."
+                            ),
+                            travel_dates_label=dates_label,
+                            external_provider_name=provider_name,
+                            external_booking_url=primary_url,
+                            alternative_links=alt_links,
+                            price_amount=price_amt,
+                            currency=city_hotel.currency,
+                            price_unit="per room / night" if price_amt is not None else None,
+                            price_status=fresh,
+                            price_source_name=(
+                                city_hotel.source_name or city_hotel.provider or src_domain
+                            ),
+                            price_source_url=effective_src_url,
+                            price_retrieved_at=ret_at,
+                            price_assumptions=nights_note,
+                            source_accommodation_id=city_hotel.id or city_hotel.name,
+                        )
+                    )
+                else:
+                    alt_links = _filter_links(
+                        BookingLinkBuilder.hotel_search_links(
+                            destination=city,
+                            checkin=checkin,
+                            checkout=checkout,
+                            guests=stay.travellers,
+                            rooms=stay.rooms,
+                        ),
+                        disallowed_hosts=self._disallowed_hosts,
+                    )
+                    provider_name, primary_url = _pick_primary_link(alt_links)
+                    add_candidate(
+                        _CandidateRequirement(
+                            sync_key=stay_key,
+                            category=BookingCategory.ACCOMMODATION,
+                            title=f"Accommodation in {city}"[:255],
+                            description=(
+                                f"{nights_note}, {stay.rooms} room(s) for "
+                                f"{stay.travellers} traveller(s)."
+                            ),
+                            travel_dates_label=dates_label,
+                            external_provider_name=provider_name,
+                            external_booking_url=primary_url,
+                            alternative_links=alt_links,
+                            price_status=BookingPriceFreshness.UNAVAILABLE,
+                            price_assumptions=nights_note,
+                        )
+                    )
+        elif is_overnight and destination:
             selected_hotel: HotelOption | None = next((h for h in hotels if h.is_selected), None)
             if selected_hotel is None and hotels:
                 selected_hotel = hotels[0]
@@ -1072,7 +1207,13 @@ class BookingService:
                 )
             )
         )
-        if origin and destination and origin.lower() != destination.lower() and mentions_flights:
+        flight_destination = stay_cities[0] if stay_cities else destination
+        if (
+            origin
+            and flight_destination
+            and origin.lower() != flight_destination.lower()
+            and mentions_flights
+        ):
             chosen_flight: TransportRouteOption | None = next(
                 (r for r in flight_routes if r.is_selected), None
             )
@@ -1087,7 +1228,7 @@ class BookingService:
                     raw_fl_links.extend(
                         BookingLinkBuilder.transport_route_links(
                             origin=chosen_flight.departure_location or origin,
-                            destination=chosen_flight.arrival_location or destination,
+                            destination=chosen_flight.arrival_location or flight_destination,
                             mode="flight",
                             travel_date=travel_date_start,
                             listing_url=chosen_flight.listing_url,
@@ -1117,11 +1258,12 @@ class BookingService:
                     estimated_max_age_days=self.settings.research_evidence_max_age_days,
                 )
                 op_note = f" ({chosen_flight.operator})" if chosen_flight.operator else ""
+                arr_label = chosen_flight.arrival_location or flight_destination
                 add_candidate(
                     _CandidateRequirement(
-                        sync_key=f"flights:{_slug_key(origin)}->{_slug_key(destination)}",
+                        sync_key=f"flights:{_slug_key(origin)}->{_slug_key(arr_label)}",
                         category=BookingCategory.FLIGHTS,
-                        title=f"Flights: {origin} to {destination}{op_note}"[:255],
+                        title=f"Flights: {origin} to {arr_label}{op_note}"[:255],
                         description=chosen_flight.duration_note or chosen_flight.price_note,
                         travel_dates_label=dates_label,
                         external_provider_name=prov,
@@ -1146,7 +1288,7 @@ class BookingService:
                 alt_links = _filter_links(
                     BookingLinkBuilder.transport_route_links(
                         origin=origin,
-                        destination=destination,
+                        destination=flight_destination,
                         mode="flight",
                         travel_date=travel_date_start,
                     ),
@@ -1155,9 +1297,9 @@ class BookingService:
                 prov, p_url = _pick_primary_link(alt_links)
                 add_candidate(
                     _CandidateRequirement(
-                        sync_key=f"flights:{_slug_key(origin)}->{_slug_key(destination)}",
+                        sync_key=f"flights:{_slug_key(origin)}->{_slug_key(flight_destination)}",
                         category=BookingCategory.FLIGHTS,
-                        title=f"Flights: {origin} to {destination}"[:255],
+                        title=f"Flights: {origin} to {flight_destination}"[:255],
                         description=(
                             f"Round-trip / multi-leg flights for {stay.travellers} traveller(s)."
                         ),

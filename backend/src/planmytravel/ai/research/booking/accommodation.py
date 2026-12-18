@@ -22,7 +22,9 @@ from planmytravel.planning.booking import (
     sanitize_external_url,
 )
 from planmytravel.planning.budget import resolve_stay_parameters
+from planmytravel.planning.geo.hierarchy import ordered_destination_names
 from planmytravel.planning.images import ImageEnricher
+from planmytravel.planning.money import FXRateTable
 from planmytravel.planning.zones import _default_destination_zone, normalize_place_identity
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import (
@@ -134,6 +136,31 @@ def build_accommodation_search_queries(
         criteria.checkin_date.isoformat() if criteria.checkin_date else (brief.travel_dates or "")
     )
     occupancy = f"for {criteria.guests} guests {criteria.rooms} room"
+
+    dest_targets = ordered_destination_names(
+        criteria.destination,
+        requirements.confirmed_destinations or brief.confirmed_destinations,
+    )
+    if len(dest_targets) >= 2:
+        return [
+            (
+                "accommodation",
+                " ".join(
+                    p
+                    for p in (
+                        "budget midrange luxury hotels guesthouses in",
+                        city,
+                        pref_str,
+                        occupancy,
+                        date_str,
+                        "price per night",
+                        str(year),
+                    )
+                    if p
+                ),
+            )
+            for city in dest_targets[:4]
+        ]
 
     queries: list[tuple[str, str]] = [
         (
@@ -278,6 +305,7 @@ def rank_and_enrich_hotels(
     enricher: ImageEnricher,
     other_expenses_total: float = 0.0,
     core_other_complete: bool = False,
+    fx_rates: FXRateTable | None = None,
 ) -> tuple[list[HotelOption], list[AccommodationArea], CategoryResearchStatus]:
     """Deduplicate, normalize units/freshness, score, rank, label, and link hotels and areas."""
     criteria = derive_accommodation_criteria(requirements)
@@ -435,6 +463,7 @@ def rank_and_enrich_hotels(
         stay=stay,
         other_expenses_total=other_expenses_total,
         core_other_complete=core_other_complete,
+        fx_rates=fx_rates,
     )
 
     enriched.sort(

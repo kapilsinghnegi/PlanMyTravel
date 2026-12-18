@@ -365,8 +365,11 @@ class BudgetAnalysis:
     fx_rates_used: list[dict[str, Any]] = field(default_factory=list)
 
     def to_metadata(self) -> dict[str, Any]:
+        has_priced_items = any(not item.is_missing for item in self.breakdown)
         return {
-            "total_estimated_cost": round(self.total_cost, 2),
+            "total_estimated_cost": (
+                round(self.total_cost, 2) if has_priced_items else None
+            ),
             "per_person_estimate": (
                 round(self.per_person_estimate, 2) if self.per_person_estimate is not None else None
             ),

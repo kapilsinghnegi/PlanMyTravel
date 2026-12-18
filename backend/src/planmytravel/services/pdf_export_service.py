@@ -61,7 +61,14 @@ class _FontBundle:
 
 
 def _discover_fonts() -> _FontBundle:
+    bundled = Path(__file__).resolve().parent.parent / "assets" / "fonts"
     candidates: list[tuple[str, Path, Path | None, Path | None]] = [
+        (
+            "PlanSans",
+            bundled / "DejaVuSans.ttf",
+            bundled / "DejaVuSans-Bold.ttf",
+            None,
+        ),
         (
             "PlanSans",
             Path(r"C:\Windows\Fonts\segoeui.ttf"),
@@ -409,14 +416,17 @@ def _render_overview(pdf: _TripPDF, snapshot: SharedTripResponse) -> None:
     ov = snapshot.overview
     pdf.section_heading("1. Trip Overview")
     dest_label = ov.destination or "Not specified"
-    if ov.destination_hierarchy is not None and ov.destination:
-        if ov.destination_hierarchy.location_type in ("country", "region"):
-            dest_label = f"{ov.destination} ({ov.destination_hierarchy.location_type.capitalize()})"
-        elif (
-            ov.destination_hierarchy.normalized_name
-            and ov.destination_hierarchy.normalized_name != ov.destination
-        ):
-            dest_label = ov.destination_hierarchy.normalized_name
+    if ov.confirmed_destinations:
+        dest_label = ", ".join(ov.confirmed_destinations)
+    elif ov.destination_hierarchy is not None:
+        hierarchy = ov.destination_hierarchy
+        readable = hierarchy.display_label()
+        if readable:
+            dest_label = (
+                f"{readable} ({hierarchy.location_type.capitalize()})"
+                if hierarchy.location_type in ("country", "region")
+                else readable
+            )
     pdf.kv_row("Destination", dest_label)
     if ov.confirmed_destinations:
         pdf.kv_row("Confirmed Cities / Areas", ", ".join(ov.confirmed_destinations))

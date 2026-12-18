@@ -725,7 +725,7 @@ def classify_and_summarize_tiers(
         elif fit_status == BudgetFitStatus.OVER_BUDGET:
             matches = False
         else:
-            matches = hotel.matches_budget
+            matches = None
         classified_hotels.append(
             hotel.model_copy(
                 update={

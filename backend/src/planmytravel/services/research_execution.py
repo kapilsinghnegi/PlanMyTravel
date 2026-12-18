@@ -105,7 +105,10 @@ from planmytravel.core.exceptions import (
     ResearchUnavailableError,
 )
 from planmytravel.planning.budget import classify_budget_category, resolve_stay_parameters
-from planmytravel.planning.geo.hierarchy import sanitize_coordinates
+from planmytravel.planning.geo.hierarchy import (
+    ordered_destination_names,
+    sanitize_coordinates,
+)
 from planmytravel.planning.images import ImageEnricher
 from planmytravel.planning.money import FXRateTable
 from planmytravel.planning.zones import normalize_place_identity
@@ -311,6 +314,7 @@ class ResearchExecutor:
         job_id: uuid.UUID,
         *,
         destination: str,
+        confirmed_destinations: list[str] | None = None,
         target_category: str = "destination",
         fallback_anchor: tuple[float, float] | None = None,
     ) -> list[ProviderResult]:
@@ -327,55 +331,76 @@ class ResearchExecutor:
             "transportation",
             "transfers",
         }
-        if (
-            self.settings.wikivoyage_enabled
-            and cat_norm in wv_categories
-            and self._should_auto_collect("wikivoyage")
-            and self.provider_registry.get("wikivoyage") is not None
-        ):
-            wv_outcome = await self.collect_provider_evidence(
-                job_id,
-                "wikivoyage",
-                ProviderRequest(
-                    category=ProviderCategory.DESTINATION,
-                    destination=destination,
-                    max_results=self.settings.research_max_results_per_query,
-                ),
-                query=f"{destination} wikivoyage guide",
-                section="overview",
-            )
-            if wv_outcome.ok and wv_outcome.result is not None and not wv_outcome.result.is_empty:
-                results.append(wv_outcome.result)
-
+        dest_targets = ordered_destination_names(destination, confirmed_destinations)[:4]
+        if not dest_targets:
+            return results
+        is_multi_city = len(dest_targets) >= 2
         osm_cat = self._osm_category_for_target(target_category)
-        if (
-            osm_cat is not None
-            and self.settings.openstreetmap_enabled
-            and self._should_auto_collect("openstreetmap")
-            and self.provider_registry.get("openstreetmap") is not None
-        ):
-            anchor = self._derive_anchor_coordinates(results) or fallback_anchor
-            meta: dict[str, Any] = {}
-            if anchor is not None:
-                meta["latitude"], meta["longitude"] = anchor
-            osm_outcome = await self.collect_provider_evidence(
-                job_id,
-                "openstreetmap",
-                ProviderRequest(
-                    category=osm_cat,
-                    destination=destination,
-                    max_results=self.settings.research_max_results_per_query,
-                    metadata=meta,
-                ),
-                query=f"{destination} openstreetmap {osm_cat.value}",
-                section=osm_cat.value,
-            )
+
+        for city in dest_targets:
+            city_results: list[ProviderResult] = []
             if (
-                osm_outcome.ok
-                and osm_outcome.result is not None
-                and not osm_outcome.result.is_empty
+                self.settings.wikivoyage_enabled
+                and cat_norm in wv_categories
+                and self._should_auto_collect("wikivoyage")
+                and self.provider_registry.get("wikivoyage") is not None
             ):
-                results.append(osm_outcome.result)
+                wv_outcome = await self.collect_provider_evidence(
+                    job_id,
+                    "wikivoyage",
+                    ProviderRequest(
+                        category=ProviderCategory.DESTINATION,
+                        destination=city,
+                        max_results=self.settings.research_max_results_per_query,
+                    ),
+                    query=f"{city} wikivoyage guide",
+                    section="overview",
+                )
+                if (
+                    wv_outcome.ok
+                    and wv_outcome.result is not None
+                    and not wv_outcome.result.is_empty
+                ):
+                    for item in wv_outcome.result.items:
+                        if isinstance(item.data, dict) and not item.data.get("destination_city"):
+                            item.data["destination_city"] = city
+                    city_results.append(wv_outcome.result)
+
+            if (
+                osm_cat is not None
+                and self.settings.openstreetmap_enabled
+                and self._should_auto_collect("openstreetmap")
+                and self.provider_registry.get("openstreetmap") is not None
+            ):
+                # Never reuse a different city's fallback anchor on multi-city lookups.
+                city_fallback = None if is_multi_city else fallback_anchor
+                anchor = self._derive_anchor_coordinates(city_results) or city_fallback
+                meta: dict[str, Any] = {}
+                if anchor is not None:
+                    meta["latitude"], meta["longitude"] = anchor
+                osm_outcome = await self.collect_provider_evidence(
+                    job_id,
+                    "openstreetmap",
+                    ProviderRequest(
+                        category=osm_cat,
+                        destination=city,
+                        max_results=self.settings.research_max_results_per_query,
+                        metadata=meta,
+                    ),
+                    query=f"{city} openstreetmap {osm_cat.value}",
+                    section=osm_cat.value,
+                )
+                if (
+                    osm_outcome.ok
+                    and osm_outcome.result is not None
+                    and not osm_outcome.result.is_empty
+                ):
+                    for item in osm_outcome.result.items:
+                        if isinstance(item.data, dict) and not item.data.get("destination_city"):
+                            item.data["destination_city"] = city
+                    city_results.append(osm_outcome.result)
+
+            results.extend(city_results)
 
         return results
 
@@ -512,7 +537,11 @@ class ResearchExecutor:
             return {}
 
         default_origin = (requirements.departure_location or "").strip() or None
-        default_dest = (requirements.destination or "").strip()
+        raw_default_dest = (requirements.destination or "").strip()
+        dest_targets = ordered_destination_names(
+            raw_default_dest, requirements.confirmed_destinations
+        )
+        default_dest = dest_targets[0] if dest_targets else raw_default_dest
         corridors: list[tuple[str, str]] = []
         seen_keys: set[tuple[str, str]] = set()
 
@@ -645,7 +674,11 @@ class ResearchExecutor:
             return {}
 
         default_origin = (requirements.departure_location or "").strip() or None
-        default_dest = (requirements.destination or "").strip()
+        raw_default_dest = (requirements.destination or "").strip()
+        dest_targets = ordered_destination_names(
+            raw_default_dest, requirements.confirmed_destinations
+        )
+        default_dest = dest_targets[0] if dest_targets else raw_default_dest
         corridors: list[tuple[str, str]] = []
         seen_keys: set[tuple[str, str]] = set()
 
@@ -770,6 +803,7 @@ class ResearchExecutor:
         provider_results = await self._collect_structured_providers(
             job_id,
             destination=brief.destination,
+            confirmed_destinations=brief.confirmed_destinations,
             target_category="destination",
         )
 
@@ -1137,6 +1171,7 @@ class ResearchExecutor:
         provider_results = await self._collect_structured_providers(
             job_id,
             destination=brief.destination,
+            confirmed_destinations=brief.confirmed_destinations,
             target_category=target_category,
             fallback_anchor=self._content_anchor_coordinates(active_content),
         )
@@ -1569,6 +1604,10 @@ class ResearchExecutor:
                 acc_draft = merged_draft.accommodation
             source_map = {src.id: src for src in merged_sources}
             enricher = ImageEnricher(allow_category_fallback=False)
+            fx_rates = await self._build_fx_table(
+                requirements=requirements,
+                payloads=(acc_draft.hotels, active_content),
+            )
             norm_hotels, norm_areas, _acc_status = rank_and_enrich_hotels(
                 acc_draft.hotels,
                 areas=acc_draft.areas,
@@ -1577,10 +1616,7 @@ class ResearchExecutor:
                 evidence=evidence_dicts,
                 now=now,
                 enricher=enricher,
-            )
-            fx_rates = await self._build_fx_table(
-                requirements=requirements,
-                payloads=(norm_hotels, active_content),
+                fx_rates=fx_rates,
             )
             selected_hotel_ids = {
                 h.id for h in active_content.accommodation.hotels if h.is_selected and h.id
@@ -1687,7 +1723,11 @@ class ResearchExecutor:
                     for r in rec_fl.routes[:6]
                 ]
                 origin_str = (requirements.departure_location or "").strip()
-                dest_str = (requirements.destination or "").strip()
+                raw_dest_str = (requirements.destination or "").strip()
+                fl_targets = ordered_destination_names(
+                    raw_dest_str, requirements.confirmed_destinations
+                )
+                dest_str = fl_targets[0] if fl_targets else raw_dest_str
                 explicitly_infeasible_air = bool(
                     origin_str
                     and dest_str
@@ -1754,7 +1794,11 @@ class ResearchExecutor:
                     for r in rec_tr.routes[:6]
                 ]
                 origin_str = (requirements.departure_location or "").strip()
-                dest_str = (requirements.destination or "").strip()
+                raw_dest_str = (requirements.destination or "").strip()
+                tr_targets = ordered_destination_names(
+                    raw_dest_str, requirements.confirmed_destinations
+                )
+                dest_str = tr_targets[0] if tr_targets else raw_dest_str
                 explicitly_infeasible_rail = bool(
                     origin_str
                     and dest_str
@@ -1897,10 +1941,14 @@ class ResearchExecutor:
                     )
                     tp_draft = merged_draft.transportation
                 source_map = {src.id: src for src in merged_sources}
+                tp_targets = ordered_destination_names(
+                    destination, requirements.confirmed_destinations
+                )
+                primary_tp_dest = tp_targets[0] if tp_targets else destination
                 filtered_options = validate_transport_options(
                     tp_draft.options[:8],
                     origin=requirements.departure_location,
-                    destination=destination,
+                    destination=primary_tp_dest,
                 )
                 await self.airport_reference.ensure_loaded()
                 ferry_topologies = await self._collect_ferry_topologies(
@@ -1914,6 +1962,10 @@ class ResearchExecutor:
                     requirements=requirements,
                     provider_results=provider_results,
                     active_content=active_content,
+                )
+                fx_rates = await self._build_fx_table(
+                    requirements=requirements,
+                    payloads=(tp_draft.routes, tp_draft.transfers, active_content),
                 )
                 bundle = BookingResearchOrchestrator.normalize_all(
                     hotels=[],
@@ -1929,6 +1981,7 @@ class ResearchExecutor:
                     airport_reference=self.airport_reference,
                     ferry_topologies=ferry_topologies or None,
                     road_routes=road_routes or None,
+                    fx_rates=fx_rates,
                 )
                 recovered_modes = {classify_transport_mode(r.mode) for r in tp_draft.routes}
                 filtered_bundle_routes = [
@@ -1938,10 +1991,6 @@ class ResearchExecutor:
                     bundle.transfers
                     if (tp_draft.transfers or not active_content.transportation.transfers)
                     else []
-                )
-                fx_rates = await self._build_fx_table(
-                    requirements=requirements,
-                    payloads=(filtered_bundle_routes, filtered_bundle_transfers, active_content),
                 )
                 updates["transportation"] = merge_transportation_slice(
                     existing=active_content.transportation,

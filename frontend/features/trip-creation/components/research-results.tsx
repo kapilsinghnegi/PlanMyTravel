@@ -19,13 +19,17 @@ import type {
   ResearchResult,
   ResearchSource,
   ResearchTransportation,
+  RoadRoutingMetadata,
 } from '@/features/trip-creation/types/trip-profile';
 import {
+  feasibilityStatusLabel,
   formatPriceSourceLabel,
   formatPricingBasisLabel,
   formatResearchDate,
   formatResearchMoney,
   priceStatusLabel,
+  routeSupportStatusLabel,
+  scheduleStatusLabel,
 } from '@/features/trip-creation/services/research-mapping';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -1047,6 +1051,73 @@ function Budget({
   );
 }
 
+function reliabilityBadgeClass(status?: string | null): string {
+  switch (status) {
+    case 'feasible':
+    case 'supported':
+    case 'verified':
+      return 'border-accent/20 bg-accent/10 text-accent';
+    case 'infeasible':
+    case 'unavailable':
+      return 'border-destructive/30 bg-destructive/10 text-destructive';
+    case 'multimodal_required':
+    case 'seasonal_or_conditional':
+    case 'unverified':
+      return 'border-border bg-muted text-foreground';
+    default:
+      return 'border-border text-muted-foreground';
+  }
+}
+
+function formatRoadDistance(routing: RoadRoutingMetadata): string {
+  const unit = routing.distanceUnit.toLowerCase();
+  if (unit === 'meters') {
+    return routing.estimatedDistance >= 1000
+      ? `${(routing.estimatedDistance / 1000).toFixed(1)} km`
+      : `${Math.round(routing.estimatedDistance)} m`;
+  }
+  return `${routing.estimatedDistance.toLocaleString()} ${routing.distanceUnit}`;
+}
+
+function formatRoadDuration(routing: RoadRoutingMetadata): string {
+  const unit = routing.durationUnit.toLowerCase();
+  const minutes =
+    unit === 'seconds'
+      ? Math.round(routing.estimatedDuration / 60)
+      : unit === 'hours'
+        ? Math.round(routing.estimatedDuration * 60)
+        : Math.round(routing.estimatedDuration);
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  const remaining = minutes % 60;
+  return remaining > 0 ? `${hours} h ${remaining} min` : `${hours} h`;
+}
+
+function RoadRoutingNote({
+  routing,
+  compact = false,
+}: {
+  routing: RoadRoutingMetadata;
+  compact?: boolean;
+}) {
+  return (
+    <div className={compact ? 'mt-0.5' : 'mt-2'}>
+      <p className="text-muted-foreground text-[11px]">
+        Road estimate: {formatRoadDistance(routing)} ·{' '}
+        {formatRoadDuration(routing)}
+        {routing.reliability ? ` · ${routing.reliability}` : ''}
+      </p>
+      {routing.caveats.length > 0 && (
+        <ul className="text-muted-foreground list-disc space-y-0.5 pl-4 text-[11px]">
+          {routing.caveats.map((caveat) => (
+            <li key={caveat}>{caveat}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function RouteGroup({
   title,
   routes,
@@ -1074,6 +1145,11 @@ function RouteGroup({
             route.priceAmount !== null
               ? formatResearchMoney(route.priceAmount, route.priceCurrency)
               : null;
+          const feasibility = feasibilityStatusLabel(route.feasibilityStatus);
+          const routeSupport = routeSupportStatusLabel(
+            route.routeSupportStatus
+          );
+          const schedule = scheduleStatusLabel(route.scheduleStatus);
           return (
             <Item
               key={route.id ?? `${route.mode}-${idx}`}
@@ -1105,6 +1181,36 @@ function RouteGroup({
                         className="text-[10px] font-normal"
                       >
                         {priceStatusLabel(route.priceStatus)}
+                      </Badge>
+                    )}
+                    {feasibility && (
+                      <Badge
+                        variant="outline"
+                        className={`text-[10px] font-normal ${reliabilityBadgeClass(
+                          route.feasibilityStatus
+                        )}`}
+                      >
+                        {feasibility}
+                      </Badge>
+                    )}
+                    {routeSupport && (
+                      <Badge
+                        variant="outline"
+                        className={`text-[10px] font-normal ${reliabilityBadgeClass(
+                          route.routeSupportStatus
+                        )}`}
+                      >
+                        {routeSupport}
+                      </Badge>
+                    )}
+                    {schedule && (
+                      <Badge
+                        variant="outline"
+                        className={`text-[10px] font-normal ${reliabilityBadgeClass(
+                          route.scheduleStatus
+                        )}`}
+                      >
+                        {schedule}
                       </Badge>
                     )}
                     <ConfidenceBadge confidence={route.confidenceStatus} />
@@ -1164,6 +1270,56 @@ function RouteGroup({
                     </span>
                   )}
                 </div>
+                {route.feasibilityNote && (
+                  <p className="text-muted-foreground mt-1 text-[11px]">
+                    {route.feasibilityNote}
+                  </p>
+                )}
+                {route.roadRouting && (
+                  <RoadRoutingNote routing={route.roadRouting} />
+                )}
+                {route.segments && route.segments.length > 0 && (
+                  <div className="border-border mt-2 space-y-1.5 rounded-md border p-2">
+                    <p className="text-foreground text-[11px] font-semibold">
+                      Journey segments
+                    </p>
+                    {route.segments.map((segment, segIdx) => {
+                      const segmentSchedule = scheduleStatusLabel(
+                        segment.scheduleStatus
+                      );
+                      const segmentDetails = [
+                        segment.operator,
+                        segment.durationNote,
+                        segment.transferDetails,
+                        segmentSchedule,
+                      ].filter(Boolean);
+                      return (
+                        <div
+                          key={`${segment.mode}-${segIdx}`}
+                          className="text-[11px]"
+                        >
+                          <p className="text-foreground font-medium capitalize">
+                            {segment.mode}
+                            {segment.origin && segment.destination
+                              ? `: ${segment.origin} → ${segment.destination}`
+                              : ''}
+                          </p>
+                          {segmentDetails.length > 0 && (
+                            <p className="text-muted-foreground">
+                              {segmentDetails.join(' · ')}
+                            </p>
+                          )}
+                          {segment.roadRouting && (
+                            <RoadRoutingNote
+                              routing={segment.roadRouting}
+                              compact
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
                 <ExternalLinksBar links={route.bookingLinks} className="mt-2" />
               </ItemContent>
             </Item>
@@ -1300,16 +1456,36 @@ function Transportation({
         <ItemGroup className="gap-2">
           {transportation.options.map((option) => {
             console.log(option);
+            const optionFeasibility = feasibilityStatusLabel(
+              option.feasibilityStatus
+            );
             return (
               <Item key={option.description} variant="outline" size="sm">
                 <ItemMedia variant="icon">
                   <Compass />
                 </ItemMedia>
                 <ItemContent>
-                  <ItemTitle className="capitalize">{option.mode}</ItemTitle>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <ItemTitle className="capitalize">{option.mode}</ItemTitle>
+                    {optionFeasibility && (
+                      <Badge
+                        variant="outline"
+                        className={`text-[10px] font-normal ${reliabilityBadgeClass(
+                          option.feasibilityStatus
+                        )}`}
+                      >
+                        {optionFeasibility}
+                      </Badge>
+                    )}
+                  </div>
                   <ItemDescription className="line-clamp-none">
                     {option.description}
                   </ItemDescription>
+                  {option.feasibilityNote && (
+                    <p className="text-muted-foreground text-xs">
+                      {option.feasibilityNote}
+                    </p>
+                  )}
                   {option.costEstimate && (
                     <p className="text-muted-foreground text-xs">
                       {option.costEstimate}

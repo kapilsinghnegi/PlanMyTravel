@@ -143,8 +143,9 @@ def test_accommodation_dedupes_ranks_and_labels_without_inventing_data() -> None
     # Duplicate "Rajpur Comfort Stay (Dehradun)" removed
     assert len(ranked) == 3
     assert ranked[0].name == "Rajpur Comfort Stay"
-    assert ranked[0].matches_budget is True
-    assert ranked[0].recommendation_label == "Best value"
+    assert ranked[0].matches_budget is None
+    # With incomplete trip-level cost evidence, no "Best value" label is earned.
+    assert ranked[0].recommendation_label is None
     assert ranked[0].price_status == BookingPriceStatus.VERIFIED_OFFER
     assert "Free Wifi" in ranked[0].amenities or "Wifi" in ranked[0].amenities
     assert ranked[0].checkin_date == "2026-12-10"

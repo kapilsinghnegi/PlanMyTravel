@@ -44,13 +44,16 @@ from planmytravel.planning.budget import (
 )
 from planmytravel.planning.evidence import (
     build_entity_evidence_refs,
+    canonical_source_id,
     coerce_evidence_source,
     index_evidence_snippets,
+    normalize_evidence_url,
     resolve_valid_source_ids,
     validate_evidence_refs,
 )
 from planmytravel.planning.geo.distance import DistanceCalculator
 from planmytravel.planning.geo.hierarchy import (
+    ordered_destination_names,
     resolve_destination_scope,
     sanitize_coordinates,
 )
@@ -883,13 +886,15 @@ def assemble_research(
         hotel.model_copy(update={"source_ids": _filter_ids(hotel.source_ids, valid_ids)})
         for hotel in draft.accommodation.hotels
     ][:8]
+    dest_targets = ordered_destination_names(destination, requirements.confirmed_destinations)
+    primary_transport_dest = dest_targets[0] if dest_targets else destination
     filtered_options = validate_transport_options(
         [
             option.model_copy(update={"source_ids": _filter_ids(option.source_ids, valid_ids)})
             for option in draft.transportation.options
         ][:8],
         origin=requirements.departure_location,
-        destination=destination,
+        destination=primary_transport_dest,
     )
     filtered_routes = [
         route.model_copy(update={"source_ids": _filter_ids(route.source_ids, valid_ids)})
@@ -914,6 +919,7 @@ def assemble_research(
         airport_reference=airport_reference,
         ferry_topologies=ferry_topologies,
         road_routes=road_routes,
+        fx_rates=fx_rates,
     )
     normalized_hotels = booking_bundle.hotels
     normalized_areas = booking_bundle.areas
@@ -1376,10 +1382,6 @@ def _assemble_budget(
     effective_total: float | None = (
         analysis.total_cost if analysis is not None and has_priced_items else None
     )
-    if effective_total is None and draft.total_estimate is not None:
-        if primary_currency == draft.currency:
-            effective_total = draft.total_estimate
-
     effective_per_person: float | None = (
         round(effective_total / travellers, 2)
         if effective_total is not None and travellers > 0
@@ -2269,6 +2271,17 @@ def attach_research_evidence_refs(
 
     url_map = {src.url: sid for sid, src in ev_source_map.items()}
     ev_by_sid = index_evidence_snippets(evidence)
+    # Resolve snippets for synthetic/legacy IDs (e.g. "S1", "S2") or trailing-slash
+    # URL variants by matching through canonical normalized evidence URLs.
+    for sid, src in ev_source_map.items():
+        norm_src_url = normalize_evidence_url(src.url)
+        if not norm_src_url:
+            continue
+        url_map.setdefault(norm_src_url, sid)
+        if sid not in ev_by_sid:
+            canon_sid = canonical_source_id(norm_src_url)
+            if canon_sid in ev_by_sid:
+                ev_by_sid[sid] = ev_by_sid[canon_sid]
 
     attractions = [
         a.model_copy(

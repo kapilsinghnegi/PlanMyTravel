@@ -6,12 +6,16 @@ import re
 from datetime import date, datetime
 from typing import Any
 
+from planmytravel.planning.budget import _CURRENCY_SYMBOLS as _CANONICAL_CURRENCY_SYMBOLS
+from planmytravel.planning.geo.hierarchy import split_multi_destinations
+from planmytravel.planning.money import _SYMBOL_PREFIX_MAP
 from planmytravel.schemas.requirements import (
     OPTIONAL_FIELDS,
     REQUIRED_FIELDS,
     AssistantTurn,
     Budget,
     BudgetBasis,
+    BudgetPreference,
     RequirementsPatch,
     RequirementUpdate,
     TravelDatePrecision,
@@ -262,22 +266,82 @@ def parse_travellers(value: int | str | None) -> int | None:
     return None
 
 
-CURRENCY_SYMBOLS = {
-    "₹": "INR",
-    "$": "USD",
-    "€": "EUR",
-    "£": "GBP",
-    "¥": "JPY",
+# Reuse canonical currency metadata from planning.money (single source of truth).
+# Exclude ambiguous prose words like "try" (English verb) from free-text fallback matching.
+_AMBIGUOUS_FREE_TEXT_CODES: frozenset[str] = frozenset({"try", "rm", "元"})
+
+CURRENCY_SYMBOLS: dict[str, str] = {
+    token: code
+    for token, code in _SYMBOL_PREFIX_MAP.items()
+    if len(token) == 1 and not token.isascii() and token not in _AMBIGUOUS_FREE_TEXT_CODES
+} | {"$": "USD"}
+
+CURRENCY_CODES: dict[str, str] = {
+    token: code
+    for token, code in _SYMBOL_PREFIX_MAP.items()
+    if (len(token) > 1 or token.isascii())
+    and token not in CURRENCY_SYMBOLS
+    and token not in _AMBIGUOUS_FREE_TEXT_CODES
+    and not token.endswith(".")
 }
 
-CURRENCY_CODES = {
-    "rs": "INR",
-    "inr": "INR",
-    "usd": "USD",
-    "eur": "EUR",
-    "gbp": "GBP",
-    "jpy": "JPY",
+_BUDGET_PREFERENCE_LABELS: dict[BudgetPreference, str] = {
+    BudgetPreference.LOW: "Low",
+    BudgetPreference.MODERATE: "Moderate",
+    BudgetPreference.HIGH: "High",
 }
+
+_BUDGET_PREFERENCE_PATTERNS: tuple[tuple[BudgetPreference, re.Pattern[str]], ...] = (
+    (
+        BudgetPreference.LOW,
+        re.compile(
+            r"\b(?:low(?:\s+budget)?|budget[\s-]?friendly|cheap|affordable|backpacker|"
+            r"economical|economy)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        BudgetPreference.MODERATE,
+        re.compile(
+            r"\b(?:moderate(?:\s+budget)?|mid[\s-]?range|medium(?:\s+budget)?|"
+            r"balanced|standard|comfortable)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        BudgetPreference.HIGH,
+        re.compile(
+            r"\b(?:high(?:\s+budget|[\s-]?end)?|luxury|upscale|premium|splurge)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_CURRENCY_PREFIX_PATTERN = "|".join(
+    sorted(
+        {
+            *(re.escape(sym) for sym in CURRENCY_SYMBOLS),
+            *(re.escape(code) for code in CURRENCY_CODES),
+            r"rs\.",
+        },
+        key=len,
+        reverse=True,
+    )
+)
+
+
+def parse_budget_preference(value: str | None) -> BudgetPreference | None:
+    """Parse a qualitative budget preference without inventing a numeric amount."""
+    if not value:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    for pref, pattern in _BUDGET_PREFERENCE_PATTERNS:
+        if pattern.search(text):
+            return pref
+    return None
+
 
 MAGNITUDES = {
     "k": 1_000,
@@ -306,36 +370,24 @@ def parse_budget_text(value: str | None) -> Budget | None:
     if re.fullmatch(r"(?:flexible|any budget|not sure|no budget)", lower):
         return None
 
+    # Prefer multi-char currency prefixes (e.g. "S$", "US$", "A$", "HK$", "NT$", "CN¥")
+    # before single-char symbols like "$".
     currency: str | None = None
-    for symbol, code in CURRENCY_SYMBOLS.items():
-        if symbol in text:
-            currency = code
-            break
+    for token in sorted(CURRENCY_CODES, key=len, reverse=True):
+        if "$" in token or "¥" in token:
+            if token in lower:
+                currency = CURRENCY_CODES[token]
+                break
     if currency is None:
-        for code_token, code in CURRENCY_CODES.items():
-            if re.search(rf"\b{code_token}\b", lower):
+        for symbol, code in CURRENCY_SYMBOLS.items():
+            if symbol in text:
                 currency = code
                 break
-
-    match = re.search(
-        r"(?:(₹|rs\.?|inr|\$|usd|€|eur|£|gbp|¥|jpy)\s*)?"
-        r"(\d[\d,]*(?:\.\d+)?)\s*(lakhs?|lacs?|crores?|cr|k|thousand|million|mn|billion|bn)?",
-        text,
-        re.IGNORECASE,
-    )
-    if not match:
-        return Budget(currency=currency) if currency else None
-    raw_number = match.group(2).replace(",", "")
-    try:
-        amount = float(raw_number)
-    except ValueError:
-        return Budget(currency=currency) if currency else None
-    magnitude = (match.group(3) or "").lower()
-    amount *= MAGNITUDES.get(magnitude, 1)
-    if amount <= 0:
-        return None
-    if currency is None and magnitude in {"lakh", "lakhs", "lac", "lacs", "crore", "crores", "cr"}:
-        currency = "INR"
+    if currency is None:
+        for code_token in sorted(CURRENCY_CODES, key=len, reverse=True):
+            if code_token.isalpha() and re.search(rf"\b{re.escape(code_token)}\b", lower):
+                currency = CURRENCY_CODES[code_token]
+                break
 
     basis: BudgetBasis | None = None
     if re.search(r"\b(?:per person|per head|each|pp)\b", lower):
@@ -343,7 +395,42 @@ def parse_budget_text(value: str | None) -> Budget | None:
     elif re.search(r"\b(?:total|altogether|for all|overall)\b", lower):
         basis = BudgetBasis.TOTAL
 
-    return Budget(amount=round(amount, 2), currency=currency, basis=basis)
+    preference = parse_budget_preference(text)
+
+    match = re.search(
+        rf"(?:({_CURRENCY_PREFIX_PATTERN})\s*)?"
+        r"(\d[\d,]*(?:\.\d+)?)\s*(lakhs?|lacs?|crores?|cr|k|thousand|million|mn|billion|bn)?",
+        text,
+        re.IGNORECASE,
+    )
+    if not match:
+        if preference is not None or currency is not None:
+            return Budget(amount=None, currency=currency, basis=basis, preference=preference)
+        return None
+    raw_number = match.group(2).replace(",", "")
+    try:
+        amount = float(raw_number)
+    except ValueError:
+        if preference is not None or currency is not None:
+            return Budget(amount=None, currency=currency, basis=basis, preference=preference)
+        return None
+    magnitude = (match.group(3) or "").lower()
+    amount *= MAGNITUDES.get(magnitude, 1)
+    if amount <= 0:
+        return (
+            Budget(amount=None, currency=currency, basis=basis, preference=preference)
+            if preference
+            else None
+        )
+    if currency is None and magnitude in {"lakh", "lakhs", "lac", "lacs", "crore", "crores", "cr"}:
+        currency = "INR"
+
+    return Budget(
+        amount=round(amount, 2),
+        currency=currency,
+        basis=basis,
+        preference=preference,
+    )
 
 
 def _month_from_token(token: str) -> int | None:
@@ -544,7 +631,25 @@ def _normalize_budget(value: Budget | str | None) -> Budget | None:
     amount = value.amount
     if amount is not None and amount <= 0:
         amount = None
-    return Budget(amount=amount, currency=value.currency, basis=value.basis)
+    return Budget(
+        amount=amount,
+        currency=value.currency,
+        basis=value.basis,
+        preference=value.preference,
+    )
+
+
+def _derive_confirmed_destinations_from_text(destination: str | None) -> list[str] | None:
+    """Derive ordered city names only when destination explicitly lists multiple cities."""
+    parsed = split_multi_destinations(destination)
+    if len(parsed) < 2:
+        return None
+    city_names = [
+        loc.name
+        for loc in parsed
+        if loc.location_type in ("city", "locality", "venue") and loc.name
+    ]
+    return city_names if len(city_names) >= 2 else None
 
 
 def normalize_update(update: RequirementUpdate) -> dict[str, Any]:
@@ -552,6 +657,10 @@ def normalize_update(update: RequirementUpdate) -> dict[str, Any]:
     result: dict[str, Any] = {}
     if update.destination is not None:
         result["destination"] = _clean_text(update.destination)
+    if update.confirmed_destinations is not None:
+        result["confirmed_destinations"] = _clean_list(update.confirmed_destinations) or []
+    if update.destination_scope_mode is not None:
+        result["destination_scope_mode"] = update.destination_scope_mode
     if update.duration_days is not None:
         duration = parse_duration_days(update.duration_days)
         if duration:
@@ -576,7 +685,11 @@ def normalize_update(update: RequirementUpdate) -> dict[str, Any]:
             result["rooms"] = rooms
     if update.budget is not None:
         budget = _normalize_budget(update.budget)
-        if budget and (budget.amount is not None or budget.currency is not None):
+        if budget and (
+            budget.amount is not None
+            or budget.currency is not None
+            or budget.preference is not None
+        ):
             result["budget"] = budget
     if update.interests is not None:
         result["interests"] = _clean_list(update.interests) or []
@@ -604,18 +717,37 @@ def merge_requirements(
         if field == "budget":
             incoming: Budget = value
             existing = current.budget
-            amount = (
-                incoming.amount
-                if incoming.amount is not None
-                else (existing.amount if existing else None)
-            )
+            if incoming.preference is not None and incoming.amount is None:
+                # Explicit switch to qualitative preference clears stale numeric amount.
+                amount = None
+                preference = incoming.preference
+            elif incoming.amount is not None and incoming.preference is None:
+                # Explicit switch to numeric budget clears stale qualitative preference.
+                amount = incoming.amount
+                preference = None
+            else:
+                amount = (
+                    incoming.amount
+                    if incoming.amount is not None
+                    else (existing.amount if existing else None)
+                )
+                preference = (
+                    incoming.preference
+                    if incoming.preference is not None
+                    else (existing.preference if existing else None)
+                )
             currency = incoming.currency or (existing.currency if existing else None)
             basis = (
                 incoming.basis
                 if incoming.basis is not None
                 else (existing.basis if existing else None)
             )
-            data["budget"] = Budget(amount=amount, currency=currency, basis=basis).model_dump()
+            data["budget"] = Budget(
+                amount=amount,
+                currency=currency,
+                basis=basis,
+                preference=preference,
+            ).model_dump()
         elif field == "travel_dates":
             incoming_dates: TravelDates = value
             if incoming_dates.precision == TravelDatePrecision.FLEXIBLE:
@@ -647,9 +779,15 @@ def merge_requirements(
     new_dest = (data.get("destination") or "").strip().casefold()
     if new_dest != old_dest:
         if "confirmed_destinations" not in normalized:
-            data["confirmed_destinations"] = None
+            data["confirmed_destinations"] = _derive_confirmed_destinations_from_text(
+                data.get("destination")
+            )
         if "destination_scope_mode" not in normalized:
             data["destination_scope_mode"] = None
+    elif data.get("confirmed_destinations") is None and "confirmed_destinations" not in normalized:
+        derived = _derive_confirmed_destinations_from_text(data.get("destination"))
+        if derived:
+            data["confirmed_destinations"] = derived
 
     return TripRequirements.model_validate(data)
 
@@ -688,7 +826,9 @@ def apply_patch(current: TripRequirements, patch: RequirementsPatch) -> TripRequ
     new_dest = (data.get("destination") or "").strip().casefold()
     if new_dest != old_dest:
         if "confirmed_destinations" not in patch.model_fields_set:
-            data["confirmed_destinations"] = None
+            data["confirmed_destinations"] = _derive_confirmed_destinations_from_text(
+                data.get("destination")
+            )
         if "destination_scope_mode" not in patch.model_fields_set:
             data["destination_scope_mode"] = None
     return TripRequirements.model_validate(data)
@@ -699,7 +839,11 @@ def missing_required_fields(requirements: TripRequirements) -> list[str]:
     for field in REQUIRED_FIELDS:
         value = getattr(requirements, field)
         if field == "budget":
-            if value is None or value.amount is None or value.currency is None:
+            has_numeric = (
+                value is not None and value.amount is not None and value.currency is not None
+            )
+            has_qualitative = value is not None and value.preference is not None
+            if not (has_numeric or has_qualitative):
                 missing.append(field)
         elif value is None:
             missing.append(field)
@@ -821,10 +965,9 @@ def _format_amount(amount: float, currency: str | None) -> str:
                 groups.insert(0, head)
             return "₹" + ",".join([*groups, tail])
         return f"₹{text}"
-    symbols = {"USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥"}
     formatted = f"{rounded:,}"
-    if currency in symbols:
-        return f"{symbols[currency]}{formatted}"
+    if currency in _CANONICAL_CURRENCY_SYMBOLS:
+        return f"{_CANONICAL_CURRENCY_SYMBOLS[currency]}{formatted}"
     if currency:
         return f"{currency} {formatted}"
     return formatted
@@ -834,6 +977,17 @@ def format_budget(budget: Budget | None) -> str:
     if budget is None:
         return "Not specified"
     if budget.amount is None:
+        if budget.preference is not None:
+            label = _BUDGET_PREFERENCE_LABELS.get(
+                budget.preference, budget.preference.value.title()
+            )
+            if budget.currency:
+                label = f"{label} ({budget.currency})"
+            if budget.basis == BudgetBasis.PER_PERSON:
+                return f"{label} per person"
+            if budget.basis == BudgetBasis.TOTAL:
+                return f"{label} total"
+            return label
         return budget.currency or "Not specified"
     text = _format_amount(budget.amount, budget.currency)
     if budget.basis == BudgetBasis.PER_PERSON:

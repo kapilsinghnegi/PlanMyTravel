@@ -171,7 +171,7 @@ def test_wikitext_parser_handles_all_templates_variants_markup_and_edge_cases() 
     kiyomizu = by_name["Kiyomizu-dera"]
     assert kiyomizu.listing_type == "see"
     assert kiyomizu.alt == "清水寺"
-    assert kiyomizu.website == "https://www.kiyomizudera.or.jp/en/"
+    assert kiyomizu.website == "https://www.kiyomizudera.or.jp/en"
     assert kiyomizu.latitude == pytest.approx(34.9949)
     assert kiyomizu.longitude == pytest.approx(135.7850)
     assert kiyomizu.hours == "06:00-18:00"

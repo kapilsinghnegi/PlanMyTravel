@@ -18,6 +18,7 @@ from planmytravel.ai.research.transport_feasibility import (
 )
 from planmytravel.core.config import Settings
 from planmytravel.planning.booking import BookingLinkBuilder
+from planmytravel.planning.geo.hierarchy import ordered_destination_names
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import (
     BookingCategoryState,
@@ -45,7 +46,12 @@ def build_flight_search_queries(
 ) -> list[tuple[str, str]]:
     """Build flight search query only when origin is known and differs from destination."""
     origin = (requirements.departure_location or "").strip()
-    destination = (requirements.destination or brief.destination).strip()
+    raw_dest = (requirements.destination or brief.destination).strip()
+    dest_targets = ordered_destination_names(
+        raw_dest,
+        requirements.confirmed_destinations or brief.confirmed_destinations,
+    )
+    destination = dest_targets[0] if dest_targets else raw_dest
     if not origin or origin.lower() == destination.lower():
         return []
     year = date.today().year
@@ -118,7 +124,9 @@ def normalize_and_enrich_flights(
 ) -> tuple[list[TransportRouteOption], CategoryResearchStatus]:
     """Normalize researched flights with strict evidence grounding and search links."""
     origin = (requirements.departure_location or "").strip() or None
-    destination = (requirements.destination or "Destination").strip()
+    raw_dest = (requirements.destination or "Destination").strip()
+    dest_targets = ordered_destination_names(raw_dest, requirements.confirmed_destinations)
+    destination = dest_targets[0] if dest_targets else raw_dest
     travel_date = requirements.travel_dates.start_date if requirements.travel_dates else None
 
     if not origin or origin.lower() == destination.lower():

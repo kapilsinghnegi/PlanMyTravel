@@ -141,7 +141,10 @@ class ItineraryService:
         )
         row = res.scalar_one_or_none()
         if row and isinstance(row.result, dict):
-            return row.result
+            merged = dict(row.result)
+            if row.sources:
+                merged["sources"] = row.sources
+            return merged
         return None
 
     def _require_editable(
@@ -432,6 +435,8 @@ class ItineraryService:
         trip_id: uuid.UUID,
         guest_session_id: uuid.UUID,
         payload: ItineraryCreateRequest,
+        *,
+        commit: bool = True,
     ) -> ItineraryResponse:
         """Create a new major itinerary version for a trip."""
         await self._ensure_trip_access(trip_id, guest_session_id)
@@ -470,6 +475,13 @@ class ItineraryService:
         )
         await self.proposal_repo.mark_stale_pending_expired(trip_id, itinerary.version_number)
         await self.session.flush()
+        if commit:
+            await self.session.commit()
+            reloaded = await self.itinerary_repo.get_by_id(
+                itinerary.id, trip_id=trip_id, populate_existing=True
+            )
+            assert reloaded is not None
+            return self._itinerary_to_response(reloaded)
         return self._itinerary_to_response(itinerary)
 
     async def get_active_itinerary(
@@ -530,18 +542,67 @@ class ItineraryService:
                 f"current {itinerary.version_number})"
             )
 
+        if payload.status is not None and payload.status != itinerary.status:
+            if payload.status == ItineraryStatus.FINALIZED:
+                raise InvalidStateTransitionError(
+                    "Use the finalize endpoint to finalize an itinerary."
+                )
+            if payload.status == ItineraryStatus.REOPENED:
+                raise InvalidStateTransitionError(
+                    "Use the reopen endpoint to reopen a finalized itinerary."
+                )
+            raise InvalidStateTransitionError(
+                f"Cannot transition itinerary status from '{itinerary.status.value}' "
+                f"to '{payload.status.value}' directly."
+            )
+
+        if payload.is_active is False:
+            raise InvalidStateTransitionError(
+                "The active itinerary cannot be deactivated directly."
+            )
+
+        has_metadata_changes = any(
+            value is not None
+            for value in (
+                payload.title,
+                payload.description,
+                payload.total_cost,
+                payload.currency,
+                payload.generation_metadata,
+                payload.version_summary,
+            )
+        )
+        is_activation_switch = payload.is_active is True and not itinerary.is_active
+        if is_activation_switch:
+            if has_metadata_changes:
+                raise InvalidStateTransitionError(
+                    f"Version {itinerary.version_number} is historical and cannot be modified."
+                )
+            if itinerary.status not in _EDITABLE_STATUSES:
+                raise InvalidStateTransitionError(
+                    f"Version {itinerary.version_number} is {itinerary.status.value} and cannot "
+                    "be reactivated directly. Use version restore instead."
+                )
+        else:
+            self._require_editable(
+                itinerary,
+                expected_version_number=payload.expected_version_number,
+            )
+
         updated = await self.itinerary_repo.update_itinerary(
             itinerary,
             title=payload.title,
             description=payload.description,
             is_active=payload.is_active,
-            status=payload.status,
+            status=None,
             total_cost=payload.total_cost,
             currency=payload.currency,
             generation_metadata=payload.generation_metadata,
         )
         if payload.version_summary is not None:
             updated.version_summary = payload.version_summary
+        if is_activation_switch:
+            await self.proposal_repo.mark_stale_pending_expired(trip_id, updated.version_number)
         await self.session.commit()
         reloaded = await self.itinerary_repo.get_by_id(
             updated.id, trip_id=trip_id, populate_existing=True
@@ -1691,10 +1752,11 @@ class ItineraryService:
             or research_data.get("local_experiences")
             or research_data.get("day_trips")
         )
-        if research_data.get("synthesis_status") == "incomplete" and not has_places:
+        if not has_places:
             raise InvalidStateTransitionError(
-                "Destination research is incomplete and has no attractions yet. "
-                "Retry research before generating an itinerary."
+                "Destination research does not contain enough grounded attractions, "
+                "local experiences, or day trips yet. Retry research before generating "
+                "an itinerary."
             )
 
         effective_mode = destination_scope_mode or (

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Any
@@ -13,10 +14,12 @@ from planmytravel.ai.research.transport_feasibility import (
     assess_corridor_feasibility,
     classify_transport_mode,
     is_indian_rail_corridor,
+    is_unresolved_cross_border_rail_corridor,
     validate_and_normalize_route,
 )
 from planmytravel.core.config import Settings
 from planmytravel.planning.booking import BookingLinkBuilder
+from planmytravel.planning.geo.hierarchy import ordered_destination_names
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import (
     BookingCategoryState,
@@ -44,28 +47,46 @@ def build_train_search_queries(
 ) -> list[tuple[str, str]]:
     """Build train research query only when continuous rail is not geographically infeasible."""
     origin = (requirements.departure_location or "").strip()
-    destination = (requirements.destination or brief.destination).strip()
-    if not origin or origin.lower() == destination.lower():
-        return []
-    feasibility = assess_corridor_feasibility(origin, destination, mode="rail")
-    if feasibility.status == FeasibilityStatus.INFEASIBLE:
+    raw_dest = (requirements.destination or brief.destination).strip()
+    dest_targets = ordered_destination_names(
+        raw_dest,
+        requirements.confirmed_destinations or brief.confirmed_destinations,
+    )
+    destination = dest_targets[0] if dest_targets else raw_dest
+    if not origin and len(dest_targets) < 2:
         return []
     year = date.today().year
     _ = settings
-    if is_indian_rail_corridor(origin, destination):
-        return [
-            (
-                "trains",
-                f"trains from {origin} to {destination} timetable IRCTC Express "
-                f"duration fare {year}",
+    corridors: list[tuple[str, str]] = []
+    if origin and destination and origin.lower() != destination.lower():
+        corridors.append((origin, destination))
+    if len(dest_targets) >= 2:
+        for prev_city, next_city in itertools.pairwise(dest_targets):
+            if prev_city.lower() != next_city.lower():
+                corridors.append((prev_city, next_city))
+
+    queries: list[tuple[str, str]] = []
+    for dep, arr in corridors:
+        feasibility = assess_corridor_feasibility(dep, arr, mode="rail")
+        if feasibility.status == FeasibilityStatus.INFEASIBLE:
+            continue
+        if is_unresolved_cross_border_rail_corridor(dep, arr):
+            continue
+        if is_indian_rail_corridor(dep, arr):
+            queries.append(
+                (
+                    "trains",
+                    f"trains from {dep} to {arr} timetable IRCTC Express duration fare {year}",
+                )
             )
-        ]
-    return [
-        (
-            "trains",
-            f"trains from {origin} to {destination} rail route operator duration fare {year}",
-        )
-    ]
+        else:
+            queries.append(
+                (
+                    "trains",
+                    f"trains from {dep} to {arr} rail route operator duration fare {year}",
+                )
+            )
+    return queries
 
 
 def normalize_and_enrich_trains(
@@ -78,7 +99,9 @@ def normalize_and_enrich_trains(
 ) -> tuple[list[TransportRouteOption], CategoryResearchStatus]:
     """Normalize rail options with strict geographic feasibility and evidence checks."""
     origin = (requirements.departure_location or "").strip() or None
-    destination = (requirements.destination or "Destination").strip()
+    raw_dest = (requirements.destination or "Destination").strip()
+    dest_targets = ordered_destination_names(raw_dest, requirements.confirmed_destinations)
+    destination = dest_targets[0] if dest_targets else raw_dest
     travel_date = requirements.travel_dates.start_date if requirements.travel_dates else None
 
     if not origin or origin.lower() == destination.lower():
@@ -102,6 +125,7 @@ def normalize_and_enrich_trains(
             option_count=0,
             last_researched_at=now,
         )
+    suppress_unverified_cross_border = is_unresolved_cross_border_rail_corridor(origin, destination)
 
     rail_routes = [
         r for r in routes if classify_transport_mode(r.mode) == CanonicalTransportMode.RAIL
@@ -119,6 +143,11 @@ def normalize_and_enrich_trains(
             evidence=evidence,
         )
         if validated is None:
+            continue
+        if (
+            suppress_unverified_cross_border
+            and validated.route_support_status != RouteSupportStatus.SUPPORTED
+        ):
             continue
         dep = (validated.departure_location or origin).strip()
         arr = (validated.arrival_location or destination).strip()
@@ -181,6 +210,17 @@ def normalize_and_enrich_trains(
         )
 
     if not enriched:
+        if suppress_unverified_cross_border:
+            return [], CategoryResearchStatus(
+                category="trains",
+                status=BookingCategoryState.SKIPPED,
+                message=(
+                    corridor_feasibility.reason
+                    or "Cross-border rail continuity is unverified; no train options emitted."
+                ),
+                option_count=0,
+                last_researched_at=now,
+            )
         indian_rail = is_indian_rail_corridor(origin, destination)
         fallback_links = [
             ExternalLinkSchema(

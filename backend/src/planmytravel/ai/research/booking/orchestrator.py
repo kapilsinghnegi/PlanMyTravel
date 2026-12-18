@@ -35,7 +35,9 @@ from planmytravel.ai.research.transport_feasibility import (
 )
 from planmytravel.core.config import Settings
 from planmytravel.planning.booking import BookingLinkBuilder
+from planmytravel.planning.geo.hierarchy import ordered_destination_names
 from planmytravel.planning.images import ImageEnricher
+from planmytravel.planning.money import FXRateTable
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import (
     AccommodationArea,
@@ -96,6 +98,7 @@ class BookingResearchOrchestrator:
         airport_reference: OurAirportsReferenceService | None = None,
         ferry_topologies: Mapping[tuple[str, str], FerryTopologyAssessment] | None = None,
         road_routes: Mapping[tuple[str, str], RoadRoutingMetadata] | None = None,
+        fx_rates: FXRateTable | None = None,
     ) -> BookingResearchBundle:
         """Run each booking category normalization independently so errors stay isolated."""
         statuses: list[CategoryResearchStatus] = []
@@ -113,6 +116,7 @@ class BookingResearchOrchestrator:
                 evidence=evidence,
                 now=now,
                 enricher=enricher,
+                fx_rates=fx_rates,
             )
             statuses.append(acc_status)
         except Exception as exc:
@@ -173,7 +177,9 @@ class BookingResearchOrchestrator:
             )
 
         # Validate non-flight/non-rail intercity routes (bus, coach, ferry, multimodal)
-        destination = (requirements.destination or "Destination").strip()
+        raw_dest = (requirements.destination or "Destination").strip()
+        dest_targets = ordered_destination_names(raw_dest, requirements.confirmed_destinations)
+        destination = dest_targets[0] if dest_targets else raw_dest
         default_origin = (requirements.departure_location or "").strip() or None
         travel_date = requirements.travel_dates.start_date if requirements.travel_dates else None
         for idx, route in enumerate(routes):

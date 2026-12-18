@@ -503,7 +503,7 @@ class ItineraryRepository:
                 .values(head_itinerary_id=itinerary.id)
             )
         elif is_active is False:
-            itinerary.is_active = False
+            raise ValueError("Cannot deactivate an itinerary directly without activating another.")
 
         if title is not None:
             itinerary.title = title

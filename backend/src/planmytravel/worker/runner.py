@@ -31,6 +31,8 @@ from planmytravel.core.exceptions import (
     AIProviderNotConfiguredError,
     ConfigurationError,
     ForbiddenError,
+    InvalidStateTransitionError,
+    NotFoundError,
     ResearchUnavailableError,
 )
 from planmytravel.models.itinerary import ItineraryGenerationJob
@@ -597,9 +599,18 @@ class ResearchWorker:
                         ),
                     )
                 )
-                # If evidence was gathered but synthesis failed, complete with source-only research
+                # If evidence was gathered but synthesis failed, complete with source-only research.
+                # Never replace a trip's existing active research on a failed category_retry.
+                run_type_val = getattr(job, "run_type", "full")
+                is_category_retry = (
+                    str(getattr(run_type_val, "value", run_type_val)) == "category_retry"
+                )
                 evidence_repo = ResearchEvidenceRepository(session)
-                evidence = [] if suppress_salvage else await evidence_repo.list_for_job(job_id)
+                evidence = (
+                    []
+                    if suppress_salvage or is_category_retry
+                    else await evidence_repo.list_for_job(job_id)
+                )
                 if evidence:
                     try:
                         requirements = await self._load_requirements(job_id)
@@ -906,23 +917,49 @@ class ItineraryWorker:
         return job
 
     async def _process(self, job: ItineraryGenerationJob) -> None:
-        work = asyncio.create_task(self.executor.execute_job(job.id, self.worker_id))
+        timeout_seconds = self.settings.research_job_timeout_seconds
+        work = asyncio.create_task(
+            asyncio.wait_for(
+                self.executor.execute_job(job.id, self.worker_id),
+                timeout=timeout_seconds,
+            )
+        )
         renew = asyncio.create_task(self._renew_lease_loop(job.id))
         try:
             done, _ = await asyncio.wait({work, renew}, return_when=asyncio.FIRST_COMPLETED)
             if work in done:
                 error = work.exception()
                 if error is not None:
-                    logger.warning("Itinerary job %s failed: %s", job.id, error)
+                    if isinstance(error, TimeoutError):
+                        error_msg = f"Itinerary generation timed out after {timeout_seconds:.0f}s"
+                    else:
+                        error_msg = str(error)
+                    logger.warning("Itinerary job %s failed: %s", job.id, error_msg)
+                    non_retryable = isinstance(
+                        error,
+                        (
+                            ForbiddenError,
+                            InvalidStateTransitionError,
+                            NotFoundError,
+                            ConfigurationError,
+                        ),
+                    )
                     async with self.session_factory() as session:
                         jobs = ItineraryJobRepository(session)
-                        retryable = job.attempts < job.max_attempts
-                        await jobs.mark_failed(
+                        retryable = (not non_retryable) and (job.attempts < job.max_attempts)
+                        updated = await jobs.mark_failed(
                             job_id=job.id,
-                            error=str(error)[:MAX_ERROR_LENGTH],
+                            error=error_msg[:MAX_ERROR_LENGTH],
+                            worker_id=self.worker_id,
                             retryable=retryable,
                             delay_seconds=min(10 * max(1, job.attempts), 60),
                         )
+                        if not updated:
+                            logger.warning(
+                                "Itinerary worker %s no longer owns job %s; skipping mark_failed",
+                                self.worker_id,
+                                job.id,
+                            )
                         await session.commit()
             else:
                 work.cancel()
