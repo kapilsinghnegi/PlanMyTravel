@@ -71,9 +71,7 @@ def _resolve_entity_geo(
     coordinate_source: str | None,
     coordinate_confidence: str | None,
 ) -> dict[str, Any]:
-    clean_lat, clean_lon, _, _ = sanitize_coordinates(
-        latitude, longitude, reject_null_island=True
-    )
+    clean_lat, clean_lon, _, _ = sanitize_coordinates(latitude, longitude, reject_null_island=True)
     has_coords = clean_lat is not None and clean_lon is not None
     coord_src = (
         coordinate_source
@@ -380,9 +378,7 @@ def normalize_attractions(
                 category=att.category,
             )
         )
-        info_links = _links_to_schema(
-            BookingLinkBuilder.informational_links_for_urls(matched_urls)
-        )
+        info_links = _links_to_schema(BookingLinkBuilder.informational_links_for_urls(matched_urls))
         attr_id = att.id or _stable_id("attr", norm)
         image = att.image or _build_image_schema(
             name=att.name,
@@ -506,9 +502,7 @@ def normalize_experiences(
                 category=exp.category,
             )
         )
-        info_links = _links_to_schema(
-            BookingLinkBuilder.informational_links_for_urls(matched_urls)
-        )
+        info_links = _links_to_schema(BookingLinkBuilder.informational_links_for_urls(matched_urls))
         exp_id = exp.id or _stable_id("exp", norm)
         image = exp.image or _build_image_schema(
             name=exp.name,
@@ -622,9 +616,7 @@ def normalize_restaurants(
                 category="restaurant",
             )
         )
-        info_links = _links_to_schema(
-            BookingLinkBuilder.informational_links_for_urls(matched_urls)
-        )
+        info_links = _links_to_schema(BookingLinkBuilder.informational_links_for_urls(matched_urls))
         rest_id = rest.id or _stable_id("rest", norm)
         image = rest.image or _build_image_schema(
             name=rest.name,
@@ -724,9 +716,7 @@ def normalize_day_trips(
                 category="day trip",
             )
         )
-        info_links = _links_to_schema(
-            BookingLinkBuilder.informational_links_for_urls(matched_urls)
-        )
+        info_links = _links_to_schema(BookingLinkBuilder.informational_links_for_urls(matched_urls))
         trip_id = trip.id or _stable_id("trip", norm)
         geo = _resolve_entity_geo(
             name=trip.name,

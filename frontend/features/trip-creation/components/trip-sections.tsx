@@ -670,7 +670,7 @@ export function BudgetView({
     | undefined;
 
   const metaCurrency =
-    itineraryBudgetMeta?.currency ?? activeItinerary?.currency ?? 'USD';
+    itineraryBudgetMeta?.currency ?? activeItinerary?.currency ?? null;
   const metaPerPerson = formatResearchMoney(
     itineraryBudgetMeta?.per_person_estimate ?? null,
     metaCurrency
@@ -738,9 +738,7 @@ export function BudgetView({
                 <div className="flex flex-wrap items-baseline gap-3">
                   <span className="text-foreground text-xl font-bold">
                     {formatResearchMoney(
-                      itineraryBudgetMeta.total_estimated_cost ??
-                        activeItinerary?.totalCost ??
-                        null,
+                      itineraryBudgetMeta.total_estimated_cost ?? null,
                       metaCurrency
                     ) ?? 'Unavailable'}
                   </span>
@@ -808,7 +806,8 @@ export function BudgetView({
                     <AlertDescription className="text-xs">
                       Exchange rates unavailable for:{' '}
                       {itineraryBudgetMeta.unconverted_categories.join(', ')}.
-                      These are excluded from the {metaCurrency} total.
+                      These are excluded from the{' '}
+                      {metaCurrency ? `${metaCurrency} total` : 'total'}.
                     </AlertDescription>
                   </Alert>
                 )}

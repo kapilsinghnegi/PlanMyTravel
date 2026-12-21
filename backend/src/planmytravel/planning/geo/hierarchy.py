@@ -296,6 +296,119 @@ _BROAD_REGION_KEYWORDS = (
 
 _MULTI_DEST_SPLIT_RE = re.compile(r"\s*(?:\band\b|&|->|\+|/|\|)\s*", re.IGNORECASE)
 
+# Unambiguous major cities used ONLY to distinguish comma-separated multi-city
+# pairs (e.g. "Jaipur, Udaipur") from locality/city pairs (e.g. "Shinjuku, Tokyo").
+_KNOWN_MAJOR_CITIES: frozenset[str] = frozenset(
+    {
+        # India
+        "delhi",
+        "new delhi",
+        "mumbai",
+        "bengaluru",
+        "bangalore",
+        "chennai",
+        "kolkata",
+        "hyderabad",
+        "pune",
+        "ahmedabad",
+        "jaipur",
+        "udaipur",
+        "jodhpur",
+        "jaisalmer",
+        "pushkar",
+        "agra",
+        "varanasi",
+        "amritsar",
+        "kochi",
+        "mysuru",
+        "mysore",
+        "shimla",
+        "manali",
+        "leh",
+        "srinagar",
+        "rishikesh",
+        "haridwar",
+        "dehradun",
+        "darjeeling",
+        "gangtok",
+        # Asia-Pacific
+        "tokyo",
+        "kyoto",
+        "osaka",
+        "hiroshima",
+        "nara",
+        "hakone",
+        "nikko",
+        "sapporo",
+        "fukuoka",
+        "bangkok",
+        "chiang mai",
+        "phuket",
+        "krabi",
+        "pattaya",
+        "singapore",
+        "kuala lumpur",
+        "penang",
+        "hanoi",
+        "ho chi minh city",
+        "da nang",
+        "siem reap",
+        "seoul",
+        "busan",
+        "taipei",
+        "hong kong",
+        "dubai",
+        "abu dhabi",
+        "sydney",
+        "melbourne",
+        # Europe & Americas
+        "london",
+        "edinburgh",
+        "paris",
+        "nice",
+        "lyon",
+        "rome",
+        "florence",
+        "venice",
+        "milan",
+        "naples",
+        "barcelona",
+        "madrid",
+        "seville",
+        "lisbon",
+        "porto",
+        "amsterdam",
+        "berlin",
+        "munich",
+        "prague",
+        "vienna",
+        "budapest",
+        "zurich",
+        "geneva",
+        "istanbul",
+        "athens",
+        "new york",
+        "los angeles",
+        "san francisco",
+        "chicago",
+        "boston",
+        "miami",
+        "toronto",
+        "vancouver",
+    }
+)
+
+
+def _is_known_city_token(token: str) -> bool:
+    key = _canonical_key(token)
+    if not key:
+        return False
+    return (
+        key in _KNOWN_MAJOR_CITIES
+        and lookup_country(token) is None
+        and _lookup_region(token) is None
+    )
+
 
 def sanitize_coordinates(
     latitude: float | int | None,
@@ -701,6 +814,26 @@ def split_multi_destinations(raw: str | None) -> list[NormalizedLocation]:
                 out.append(loc)
         return out
 
+    # Guard comma-only multi-city inputs such as "Jaipur, Udaipur" or
+    # "Tokyo, Kyoto, Osaka, Japan" without splitting "Shinjuku, Tokyo, Japan"
+    # or "Paris, France".
+    comma_parts = [_clean_segment(p) for p in text.split(",") if _clean_segment(p)]
+    if len(comma_parts) >= 2:
+        has_tail_country = lookup_country(comma_parts[-1]) is not None
+        city_candidates = comma_parts[:-1] if has_tail_country else comma_parts
+        if len(city_candidates) >= 2 and all(_is_known_city_token(p) for p in city_candidates):
+            suffix = lookup_country(comma_parts[-1])[1] if has_tail_country else ""  # type: ignore[index]
+            out: list[NormalizedLocation] = []
+            seen_norm: set[str] = set()
+            for part in city_candidates:
+                seg = f"{part}, {suffix}" if suffix else part
+                loc = parse_destination_location(seg)
+                if loc and loc.normalized_name not in seen_norm:
+                    seen_norm.add(loc.normalized_name)
+                    out.append(loc)
+            if len(out) >= 2:
+                return out
+
     # Otherwise parse as a single hierarchical location
     single = parse_destination_location(text)
     return [single] if single else []
@@ -735,17 +868,14 @@ def normalize_entity_location(
     loc_raw = _clean_segment(location_text or "") or _clean_segment(geographic_zone or "")
     parsed_loc = parse_destination_location(loc_raw) if loc_raw else None
 
-    country_code = (
-        (parsed_loc.country_code if parsed_loc else None)
-        or (parent_loc.country_code if parent_loc else None)
+    country_code = (parsed_loc.country_code if parsed_loc else None) or (
+        parent_loc.country_code if parent_loc else None
     )
-    country_name = (
-        (parsed_loc.country_name if parsed_loc else None)
-        or (parent_loc.country_name if parent_loc else None)
+    country_name = (parsed_loc.country_name if parsed_loc else None) or (
+        parent_loc.country_name if parent_loc else None
     )
-    admin_region = (
-        (parsed_loc.admin_region if parsed_loc else None)
-        or (parent_loc.admin_region if parent_loc else None)
+    admin_region = (parsed_loc.admin_region if parsed_loc else None) or (
+        parent_loc.admin_region if parent_loc else None
     )
 
     # Inherit city ONLY from a city/locality parent — NEVER promote a country/region name to city!
@@ -755,9 +885,7 @@ def normalize_entity_location(
         else None
     )
     parsed_city = (
-        parsed_loc.city
-        if parsed_loc and parsed_loc.location_type in ("city", "locality")
-        else None
+        parsed_loc.city if parsed_loc and parsed_loc.location_type in ("city", "locality") else None
     )
     # Demote parsed_loc.name to locality when location_text sits under a known parent_city.
     locality: str | None = None
@@ -776,8 +904,10 @@ def normalize_entity_location(
 
     if not locality and geographic_zone:
         gz = _clean_segment(geographic_zone)
-        if gz and (not city or _canonical_key(gz) != _canonical_key(city)) and (
-            not country_name or _canonical_key(gz) != _canonical_key(country_name)
+        if (
+            gz
+            and (not city or _canonical_key(gz) != _canonical_key(city))
+            and (not country_name or _canonical_key(gz) != _canonical_key(country_name))
         ):
             locality = gz
 
@@ -939,6 +1069,33 @@ def resolve_destination_scope(
     )
 
 
+def ordered_destination_names(
+    destination: str | None,
+    confirmed_destinations: list[str] | None = None,
+) -> list[str]:
+    """Return ordered, deduplicated individual destination names without dropping cities.
+
+    - Single-city trips return a 1-element list (e.g. ``["New Delhi"]``).
+    - Multi-city trips return each city in confirmed sequence (e.g. ``["Jaipur", "Udaipur"]``).
+    - Broad countries/regions without confirmed cities return ``[destination]``.
+    """
+    scope = resolve_destination_scope(
+        destination,
+        confirmed_destinations=confirmed_destinations,
+    )
+    city_names = [
+        loc.name
+        for loc in scope.confirmed_locations
+        if loc.location_type in ("city", "locality", "venue") and loc.name
+    ]
+    if city_names:
+        return list(dict.fromkeys(city_names))
+    if scope.primary and scope.primary.name:
+        return [scope.primary.name]
+    raw = _clean_segment(destination or "")
+    return [raw] if raw else []
+
+
 __all__ = [
     "CoordinateConfidence",
     "CoordinateSource",
@@ -949,6 +1106,7 @@ __all__ = [
     "extract_suggested_destinations",
     "lookup_country",
     "normalize_entity_location",
+    "ordered_destination_names",
     "parse_destination_location",
     "resolve_destination_scope",
     "sanitize_coordinates",

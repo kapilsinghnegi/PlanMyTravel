@@ -18,11 +18,16 @@ from groq import (
     RateLimitError,
 )
 
+from planmytravel.ai.llm.budget import calculate_completion_budget
 from planmytravel.ai.llm.errors import (
+    LLMCompletionTruncatedError,
     LLMErrorCategory,
     LLMProviderFailure,
     is_daily_quota,
+    is_json_truncation_syntax,
     is_rate_limit,
+    is_truncation_error_message,
+    is_truncation_finish_reason,
     retry_after_from_message,
     retry_after_seconds,
 )
@@ -234,10 +239,19 @@ def _token_usage(completion: Any) -> TokenUsage:
     input_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
     output_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
     total_tokens = int(getattr(usage, "total_tokens", 0) or input_tokens + output_tokens)
+    details = getattr(usage, "completion_tokens_details", None)
+    if details is None and isinstance(usage, dict):
+        details = usage.get("completion_tokens_details")
+    reasoning_tokens = 0
+    if isinstance(details, dict):
+        reasoning_tokens = int(details.get("reasoning_tokens") or 0)
+    elif details is not None:
+        reasoning_tokens = int(getattr(details, "reasoning_tokens", 0) or 0)
     return TokenUsage(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         total_tokens=total_tokens,
+        reasoning_tokens=reasoning_tokens,
     )
 
 
@@ -285,10 +299,13 @@ class GroqProvider:
     ) -> LLMCompletion:
         strict_schema = to_strict_json_schema(schema)
         last_failure: LLMProviderFailure | None = None
+        rejected_strategies: set[str] = set()
 
         for strategy in _STRATEGIES:
+            if strategy in rejected_strategies:
+                continue
             try:
-                data, usage = await self._generate_with_strategy(
+                data, usage, finish_reason = await self._generate_with_strategy(
                     strategy=strategy,
                     system_prompt=system_prompt,
                     messages=messages,
@@ -307,14 +324,31 @@ class GroqProvider:
                         input_cost_per_million=self.settings.llm_input_cost_per_million,
                         output_cost_per_million=self.settings.llm_output_cost_per_million,
                     ),
+                    finish_reason=finish_reason,
                 )
+            except LLMCompletionTruncatedError as exc:
+                rejected_strategies.add(strategy)
+                last_failure = exc
+                if strategy != _STRATEGIES[-1]:
+                    logger.warning(
+                        "Groq completion truncated under strategy %s (finish_reason=%s); "
+                        "trying fallback",
+                        strategy,
+                        exc.finish_reason,
+                    )
+                    continue
+                raise
             except LLMProviderFailure as exc:
                 last_failure = exc
                 if (
                     exc.category is LLMErrorCategory.BAD_REQUEST
                     and strategy != _STRATEGIES[-1]
-                    and _is_format_related_bad_request(exc.message)
+                    and (
+                        _is_format_related_bad_request(exc.message)
+                        or "token budget" in exc.message.lower()
+                    )
                 ):
+                    rejected_strategies.add(strategy)
                     logger.warning(
                         "Groq rejected response format strategy %s (%s); trying fallback",
                         strategy,
@@ -398,8 +432,8 @@ class GroqProvider:
         schema_name: str,
         max_completion_tokens: int | None = None,
         reasoning_effort: str | None = None,
-    ) -> tuple[dict[str, Any], TokenUsage]:
-        schema_text = json.dumps(schema, ensure_ascii=False)
+    ) -> tuple[dict[str, Any], TokenUsage, str | None]:
+        schema_text = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
         if len(schema_text) > 4000:
             fallback_schema_hint = json.dumps(
                 _compact_schema_outline(schema),
@@ -417,7 +451,7 @@ class GroqProvider:
             else " Keep items concise and include every schema key."
         )
         base_completion_tokens = max_completion_tokens or self.settings.llm_max_completion_tokens
-        effective_completion_tokens = base_completion_tokens
+        effective_reasoning = reasoning_effort or self.settings.llm_reasoning_effort
         response_format: dict[str, Any] | None
         if strategy == "json_schema":
             response_format = {
@@ -429,8 +463,6 @@ class GroqProvider:
                 },
             }
         elif strategy == "json_object":
-            if len(schema_text) > 4000:
-                effective_completion_tokens = min(4096, base_completion_tokens + 600)
             prompt = (
                 f"{prompt}\n\nReturn ONLY a complete JSON object strictly following every exact "
                 "field name and nested structure in this schema outline."
@@ -438,8 +470,6 @@ class GroqProvider:
             )
             response_format = {"type": "json_object"}
         else:
-            if len(schema_text) > 4000:
-                effective_completion_tokens = min(4096, base_completion_tokens + 600)
             prompt = (
                 f"{prompt}\n\nReturn ONLY a complete JSON object strictly following every exact "
                 "field name and nested structure in this schema outline."
@@ -447,24 +477,72 @@ class GroqProvider:
             )
             response_format = None
 
-        request_messages = [{"role": "system", "content": prompt}, *messages]
+        budget_plan = calculate_completion_budget(
+            provider_name=self.name,
+            model=self.model,
+            system_prompt=prompt,
+            messages=messages,
+            desired_max_completion_tokens=base_completion_tokens,
+            schema=schema if strategy == "json_schema" else None,
+            strategy=strategy,
+            reasoning_effort=effective_reasoning,
+            settings=self.settings,
+        )
+        if not budget_plan.fits:
+            raise LLMProviderFailure(
+                f"Groq request exceeds token budget under strategy {strategy}: "
+                f"{budget_plan.reason}",
+                provider=self.name,
+                model=self.model,
+                category=LLMErrorCategory.BAD_REQUEST,
+            )
+
+        effective_completion_tokens = budget_plan.completion_tokens
+        current_messages = list(messages)
         last_error: Exception | None = None
 
         for attempt in range(self.settings.llm_max_retries + 1):
+            request_messages = [{"role": "system", "content": prompt}, *current_messages]
+            last_content: str | None = None
+            last_finish_reason: str | None = None
+            last_usage = TokenUsage()
             try:
                 completion = await self._client.chat.completions.create(
                     model=self.model,
                     messages=request_messages,
                     temperature=self.settings.llm_temperature,
                     max_completion_tokens=effective_completion_tokens,
-                    reasoning_effort=reasoning_effort or self.settings.llm_reasoning_effort,
+                    reasoning_effort=effective_reasoning,
                     response_format=response_format,
                     timeout=self.settings.llm_timeout,
                 )
-                content = completion.choices[0].message.content
-                if not content:
+                choice = completion.choices[0]
+                last_finish_reason = getattr(choice, "finish_reason", None)
+                last_usage = _token_usage(completion)
+                last_content = getattr(choice.message, "content", None)
+
+                if is_truncation_finish_reason(last_finish_reason):
+                    logger.warning(
+                        "Groq completion truncated under strategy %s "
+                        "(finish_reason=%s, output_tokens=%s, limit=%s)",
+                        strategy,
+                        last_finish_reason,
+                        last_usage.output_tokens,
+                        effective_completion_tokens,
+                    )
+                    raise LLMCompletionTruncatedError(
+                        "The AI completion was truncated before finishing valid JSON",
+                        provider=self.name,
+                        model=self.model,
+                        finish_reason=last_finish_reason,
+                        strategy=strategy,
+                        max_completion_tokens=effective_completion_tokens,
+                        usage=last_usage,
+                    )
+
+                if not last_content or not str(last_content).strip():
                     raise AIResponseValidationError("The AI provider returned an empty response")
-                return _parse_json_content(content), _token_usage(completion)
+                return _parse_json_content(last_content), last_usage, last_finish_reason
             except RateLimitError as exc:
                 failure = _failure(exc, provider=self.name, model=self.model)
                 wait = failure.retry_after
@@ -481,27 +559,61 @@ class GroqProvider:
                 raise failure from exc
             except BadRequestError as exc:
                 failure = _failure(exc, provider=self.name, model=self.model)
-                markers = (
-                    "json_validate_failed",
-                    "failed to generate json",
-                    "failed to validate json",
-                )
-                if attempt < self.settings.llm_max_retries and any(
-                    m in failure.message.lower() for m in markers
-                ):
-                    logger.info("Retrying Groq JSON generation after validation error")
-                    await asyncio.sleep(_backoff(attempt))
-                    continue
+                if is_truncation_error_message(failure.message):
+                    raise LLMCompletionTruncatedError(
+                        failure.message,
+                        provider=self.name,
+                        model=self.model,
+                        finish_reason="length",
+                        strategy=strategy,
+                        max_completion_tokens=effective_completion_tokens,
+                    ) from exc
                 raise failure from exc
             except AuthenticationError as exc:
                 raise _failure(exc, provider=self.name, model=self.model) from exc
+            except LLMCompletionTruncatedError:
+                raise
             except AIResponseValidationError:
                 raise
             except json.JSONDecodeError as exc:
                 last_error = exc
+                if is_json_truncation_syntax(last_content, exc):
+                    raise LLMCompletionTruncatedError(
+                        "The AI completion returned incomplete JSON consistent with truncation",
+                        provider=self.name,
+                        model=self.model,
+                        finish_reason=last_finish_reason,
+                        strategy=strategy,
+                        max_completion_tokens=effective_completion_tokens,
+                        usage=last_usage,
+                    ) from exc
                 if attempt < self.settings.llm_max_retries:
-                    await asyncio.sleep(_backoff(attempt))
-                    continue
+                    repaired_messages = [
+                        *messages,
+                        {
+                            "role": "user",
+                            "content": (
+                                "Your previous response was not valid JSON. Return ONLY one "
+                                "valid JSON object matching the schema with no surrounding prose."
+                            ),
+                        },
+                    ]
+                    retry_plan = calculate_completion_budget(
+                        provider_name=self.name,
+                        model=self.model,
+                        system_prompt=prompt,
+                        messages=repaired_messages,
+                        desired_max_completion_tokens=base_completion_tokens,
+                        schema=schema if strategy == "json_schema" else None,
+                        strategy=strategy,
+                        reasoning_effort=effective_reasoning,
+                        settings=self.settings,
+                    )
+                    if retry_plan.fits:
+                        current_messages = repaired_messages
+                        effective_completion_tokens = retry_plan.completion_tokens
+                        await asyncio.sleep(_backoff(attempt))
+                        continue
                 logger.warning("Groq returned malformed JSON after retries")
                 raise AIResponseValidationError(
                     "The AI provider returned an invalid response"

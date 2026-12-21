@@ -7,6 +7,8 @@ import type {
   ApiResearchJob,
   ApiResearchResponse,
   ApiResearchSource,
+  ApiRoadRoutingMetadata,
+  ApiTransportSegment,
 } from '../types/api';
 import type {
   BookingPriceStatus,
@@ -22,6 +24,11 @@ import type {
   ResearchSourceCategory,
   ResearchState,
   ResearchVerification,
+  RoadRoutingMetadata,
+  RouteSupportStatus,
+  ScheduleStatus,
+  TransportFeasibilityStatus,
+  TransportSegment,
 } from '../types';
 
 const SOURCE_CATEGORY_LABELS: Record<ResearchSourceCategory, string> = {
@@ -267,6 +274,46 @@ export function mapEvidenceRefs(refs?: ApiEvidenceRef[] | null): EvidenceRef[] {
   return (refs ?? []).map(mapEvidenceRef);
 }
 
+function mapRoadRouting(
+  raw: ApiRoadRoutingMetadata | null | undefined
+): RoadRoutingMetadata | null {
+  if (!raw) return null;
+  return {
+    providerId: raw.provider_id,
+    sourceUrl: raw.source_url,
+    routingProfile: raw.routing_profile,
+    origin: raw.origin ?? null,
+    destination: raw.destination ?? null,
+    estimatedDistance: raw.estimated_distance,
+    distanceUnit: raw.distance_unit,
+    estimatedDuration: raw.estimated_duration,
+    durationUnit: raw.duration_unit,
+    retrievedAt: raw.retrieved_at,
+    freshness: raw.freshness,
+    reliability: raw.reliability,
+    attribution: raw.attribution,
+    caveats: raw.caveats ?? [],
+  };
+}
+
+function mapTransportSegment(seg: ApiTransportSegment): TransportSegment {
+  return {
+    origin: seg.origin ?? null,
+    destination: seg.destination ?? null,
+    mode: seg.mode,
+    operator: seg.operator ?? null,
+    durationNote: seg.duration_note ?? null,
+    transferDetails: seg.transfer_details ?? null,
+    scheduleStatus: seg.schedule_status ?? 'unavailable',
+    priceAmount: seg.price_amount ?? null,
+    priceCurrency: seg.price_currency ?? null,
+    priceStatus: seg.price_status ?? 'unavailable',
+    roadRouting: mapRoadRouting(seg.road_routing),
+    sourceIds: seg.source_ids ?? [],
+    sourceUrls: seg.source_urls ?? [],
+  };
+}
+
 export function apiResearchToResult(
   content: ApiResearchContent | null
 ): ResearchResult | null {
@@ -416,6 +463,8 @@ export function apiResearchToResult(
         description: option.description,
         costEstimate: option.cost_estimate,
         tips: option.tips,
+        feasibilityStatus: option.feasibility_status,
+        feasibilityNote: option.feasibility_note ?? null,
         sourceIds: option.source_ids ?? [],
         evidenceRefs: mapEvidenceRefs(option.evidence_refs),
       })),
@@ -438,6 +487,12 @@ export function apiResearchToResult(
         priceCurrency: route.price_currency ?? null,
         priceScope: route.price_scope ?? 'round_trip',
         priceStatus: route.price_status ?? 'estimated',
+        feasibilityStatus: route.feasibility_status,
+        feasibilityNote: route.feasibility_note ?? null,
+        routeSupportStatus: route.route_support_status,
+        scheduleStatus: route.schedule_status,
+        segments: (route.segments ?? []).map(mapTransportSegment),
+        roadRouting: mapRoadRouting(route.road_routing),
         isSelected: route.is_selected ?? false,
         listingUrl: route.listing_url ?? null,
         sourceIds: route.source_ids ?? [],
@@ -823,6 +878,53 @@ const PRICE_STATUS_LABELS: Record<BookingPriceStatus, string> = {
 export function priceStatusLabel(status?: BookingPriceStatus | string | null): string {
   if (!status) return 'Estimated';
   return PRICE_STATUS_LABELS[status as BookingPriceStatus] ?? 'Estimated';
+}
+
+const FEASIBILITY_STATUS_LABELS: Record<TransportFeasibilityStatus, string> = {
+  feasible: 'Feasible',
+  multimodal_required: 'Multimodal required',
+  seasonal_or_conditional: 'Seasonal / conditional',
+  infeasible: 'Infeasible',
+  unknown: 'Feasibility unknown',
+};
+
+export function feasibilityStatusLabel(
+  status?: TransportFeasibilityStatus | string | null
+): string | null {
+  if (!status) return null;
+  return (
+    FEASIBILITY_STATUS_LABELS[status as TransportFeasibilityStatus] ??
+    status.replace(/_/g, ' ')
+  );
+}
+
+const ROUTE_SUPPORT_LABELS: Record<RouteSupportStatus, string> = {
+  supported: 'Route supported',
+  unverified: 'Route unverified',
+  unavailable: 'Route unavailable',
+};
+
+export function routeSupportStatusLabel(
+  status?: RouteSupportStatus | string | null
+): string | null {
+  if (!status) return null;
+  return (
+    ROUTE_SUPPORT_LABELS[status as RouteSupportStatus] ?? status.replace(/_/g, ' ')
+  );
+}
+
+const SCHEDULE_STATUS_LABELS: Record<ScheduleStatus, string> = {
+  verified: 'Schedule verified',
+  unavailable: 'Schedule unavailable',
+};
+
+export function scheduleStatusLabel(
+  status?: ScheduleStatus | string | null
+): string | null {
+  if (!status) return null;
+  return (
+    SCHEDULE_STATUS_LABELS[status as ScheduleStatus] ?? status.replace(/_/g, ' ')
+  );
 }
 
 export function isResearchIncomplete(result: ResearchResult | null): boolean {

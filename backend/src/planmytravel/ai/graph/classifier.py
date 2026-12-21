@@ -326,8 +326,14 @@ def deterministic_classify_and_extract(
             patch_data["accommodation_preference"] = "budget-friendly"
         is_budget_or_stay = True
 
-    parsed_budget = req_service.parse_budget_text(text) if re.search(r"[\d₹$€£¥]", text) else None
-    if parsed_budget is not None and parsed_budget.amount is not None:
+    parsed_budget = (
+        req_service.parse_budget_text(text)
+        if re.search(r"[\d₹$€£¥฿]", text) or req_service.parse_budget_preference(text) is not None
+        else None
+    )
+    if parsed_budget is not None and (
+        parsed_budget.amount is not None or parsed_budget.preference is not None
+    ):
         patch_data["budget"] = parsed_budget
         is_budget_or_stay = True
 

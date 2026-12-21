@@ -8,11 +8,13 @@ reschedule and switching to an independent fallback provider.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping
 from enum import StrEnum
 
-from planmytravel.core.exceptions import LLMProviderError
+from planmytravel.ai.llm.types import TokenUsage
+from planmytravel.core.exceptions import AIResponseValidationError, LLMProviderError
 
 
 class LLMErrorCategory(StrEnum):
@@ -23,6 +25,7 @@ class LLMErrorCategory(StrEnum):
     RATE_LIMIT_GENERIC = "rate_limit"
     AUTH = "auth"
     BAD_REQUEST = "bad_request"
+    COMPLETION_TRUNCATED = "completion_truncated"
     SERVER = "server"
     TIMEOUT = "timeout"
     NETWORK = "network"
@@ -48,6 +51,52 @@ _RETRY_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 _UNIT_SECONDS = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86_400.0}
+
+
+_TRUNCATION_FINISH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
+_TRUNCATION_MESSAGE_MARKERS = (
+    "max completion tokens reached",
+    "max_completion_tokens",
+    "output was truncated",
+    "truncated to fit",
+    "incomplete json",
+)
+
+
+def is_truncation_finish_reason(finish_reason: str | None) -> bool:
+    """Return True only for finish reasons that explicitly signify token truncation."""
+    if not isinstance(finish_reason, str):
+        return False
+    return finish_reason.strip().lower() in _TRUNCATION_FINISH_REASONS
+
+
+def is_truncation_error_message(message: str | None) -> bool:
+    """Detect provider error messages indicating completion-token truncation."""
+    if not message:
+        return False
+    lowered = message.lower()
+    return any(marker in lowered for marker in _TRUNCATION_MESSAGE_MARKERS)
+
+
+def is_json_truncation_syntax(content: str | None, exc: json.JSONDecodeError) -> bool:
+    """Heuristically classify a JSONDecodeError that matches truncated output."""
+    if not content:
+        return False
+    text = content.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+    if not text.startswith("{"):
+        return False
+    msg = (exc.msg or str(exc)).lower()
+    if "unterminated string" in msg:
+        return True
+    stripped = text.rstrip()
+    if exc.pos >= max(0, len(stripped) - 2):
+        return True
+    # Unbalanced braces/brackets strongly indicate cut-off structured output.
+    open_braces = text.count("{") - text.count("}")
+    open_brackets = text.count("[") - text.count("]")
+    return open_braces > 0 or open_brackets > 0
 
 
 def is_rate_limit(category: LLMErrorCategory) -> bool:
@@ -177,7 +226,11 @@ class LLMProviderFailure(LLMProviderError):
         """HTTP status safe to return to a browser."""
         if self.category in _RATE_LIMIT_CATEGORIES and not self.daily_quota:
             return 429
-        if self.category in {LLMErrorCategory.BAD_REQUEST, LLMErrorCategory.INVALID_RESPONSE}:
+        if self.category in {
+            LLMErrorCategory.BAD_REQUEST,
+            LLMErrorCategory.INVALID_RESPONSE,
+            LLMErrorCategory.COMPLETION_TRUNCATED,
+        }:
             return 502
         return 503
 
@@ -190,7 +243,10 @@ class LLMProviderFailure(LLMProviderError):
             return "ai_quota_exhausted"
         if is_rate_limit(self.category):
             return "ai_rate_limited"
-        if self.category is LLMErrorCategory.INVALID_RESPONSE:
+        if self.category in {
+            LLMErrorCategory.INVALID_RESPONSE,
+            LLMErrorCategory.COMPLETION_TRUNCATED,
+        }:
             return "ai_response_failed"
         return "ai_provider_unavailable"
 
@@ -214,12 +270,43 @@ class LLMProviderFailure(LLMProviderError):
             )
         if is_rate_limit(self.category):
             return "The AI assistant is busy right now. Please try again in a moment."
-        if self.category is LLMErrorCategory.INVALID_RESPONSE:
+        if self.category in {
+            LLMErrorCategory.INVALID_RESPONSE,
+            LLMErrorCategory.COMPLETION_TRUNCATED,
+        }:
             return "The AI assistant returned an unexpected response. Please try again."
         return "The AI assistant is temporarily unavailable. Please try again shortly."
 
     def __str__(self) -> str:
         return f"{self.provider}/{self.model}: {self.category.value}: {self.message}"
+
+
+class LLMCompletionTruncatedError(LLMProviderFailure, AIResponseValidationError):
+    """Structured error raised when completion tokens exhaust before finishing valid output."""
+
+    def __init__(
+        self,
+        message: str = "The AI completion was truncated before finishing valid JSON",
+        *,
+        provider: str,
+        model: str,
+        finish_reason: str | None = "length",
+        strategy: str | None = None,
+        max_completion_tokens: int | None = None,
+        usage: TokenUsage | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            provider=provider,
+            model=model,
+            category=LLMErrorCategory.COMPLETION_TRUNCATED,
+            status_code=None,
+        )
+        self.code = "ai_response_failed"
+        self.finish_reason = finish_reason
+        self.strategy = strategy
+        self.max_completion_tokens = max_completion_tokens
+        self.usage = usage
 
 
 def failure_from_headers(

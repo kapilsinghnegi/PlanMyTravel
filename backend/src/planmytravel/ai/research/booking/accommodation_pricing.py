@@ -292,11 +292,7 @@ def normalize_hotel_pricing(
     taxes_included = (
         hotel.taxes_included
         if hotel.taxes_included is not None
-        else (
-            parsed.taxes_included
-            if parsed.taxes_included is not None
-            else fallback_tax_included
-        )
+        else (parsed.taxes_included if parsed.taxes_included is not None else fallback_tax_included)
     )
     taxes_status = (
         hotel.taxes_status
@@ -580,8 +576,7 @@ def _evaluate_total_budget_fit(
                 f"({conv.fx_rate_date}); verify live rates.",
             )
         fx_note = (
-            f"Indicatively converted from {stay_currency} at reference rate "
-            f"({conv.fx_rate_date})."
+            f"Indicatively converted from {stay_currency} at reference rate ({conv.fx_rate_date})."
         )
 
     projected_total = representative_stay + other_expenses_total
@@ -730,7 +725,7 @@ def classify_and_summarize_tiers(
         elif fit_status == BudgetFitStatus.OVER_BUDGET:
             matches = False
         else:
-            matches = hotel.matches_budget
+            matches = None
         classified_hotels.append(
             hotel.model_copy(
                 update={
@@ -1005,6 +1000,41 @@ def _pick_recommended_tier(
 ) -> tuple[AccommodationTier | None, str]:
     priced_tiers = [t for t in tiers if t.total_stay_min is not None]
     if not priced_tiers:
+        if "luxury" in preferred_style or "premium" in preferred_style:
+            fallback_order = [
+                AccommodationTier.PREMIUM,
+                AccommodationTier.MIDRANGE,
+                AccommodationTier.BUDGET,
+            ]
+        elif "budget" in preferred_style or "backpack" in preferred_style:
+            fallback_order = [
+                AccommodationTier.BUDGET,
+                AccommodationTier.MIDRANGE,
+                AccommodationTier.PREMIUM,
+            ]
+        else:
+            fallback_order = [
+                AccommodationTier.MIDRANGE,
+                AccommodationTier.BUDGET,
+                AccommodationTier.PREMIUM,
+            ]
+        by_tier = {t.tier: t for t in tiers}
+        populated_tier = next(
+            (
+                tier_key
+                for tier_key in fallback_order
+                if by_tier.get(tier_key) is not None and by_tier[tier_key].option_count > 0
+            ),
+            None,
+        )
+        if populated_tier is not None:
+            chosen_summary = by_tier[populated_tier]
+            return (
+                populated_tier,
+                f"Verified nightly rates are unavailable; {chosen_summary.label} is highlighted "
+                f"because researched options were found in this tier "
+                f"({chosen_summary.option_count}).",
+            )
         return (
             AccommodationTier.MIDRANGE,
             "Reliable nightly rates could not be verified across tiers; "

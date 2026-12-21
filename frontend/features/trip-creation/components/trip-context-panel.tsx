@@ -45,7 +45,7 @@ function statusBadge(status: string) {
     known: 'bg-primary/10 text-primary border-primary/20',
     inferred: 'bg-secondary/10 text-secondary border-secondary/20',
     unknown: 'bg-muted text-muted-foreground border-muted',
-    confirmed: 'bg-success/10 text-success border-success/20',
+    confirmed: 'bg-accent-soft text-accent border-accent/20',
   };
   return variants[status] || variants.unknown;
 }
@@ -81,6 +81,19 @@ function formatValue(
     default:
       return String(value);
   }
+}
+
+export function editPrefill(
+  field: TripProfile[TripProfileFieldName],
+  formatted: string
+): string {
+  const value = field.value;
+  if (value == null) return '';
+  if (Array.isArray(value)) {
+    return value.length > 0 ? value.join(', ') : '';
+  }
+  if (formatted === 'None' || formatted === 'Not specified yet') return '';
+  return formatted;
 }
 
 function fieldIcon(name: TripProfileFieldName): React.ElementType {
@@ -283,10 +296,7 @@ export function TripContextPanel({
                           onClick={() => {
                             setEditValues({
                               ...editValues,
-                              [name]:
-                                currentValue === 'Not specified yet'
-                                  ? ''
-                                  : currentValue,
+                              [name]: editPrefill(field, currentValue),
                             });
                             setEditField(name);
                           }}

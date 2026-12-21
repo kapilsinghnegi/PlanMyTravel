@@ -7,6 +7,7 @@ import pytest
 from pydantic import SecretStr
 
 from planmytravel.ai.llm.errors import (
+    LLMCompletionTruncatedError,
     LLMErrorCategory,
     LLMProviderFailure,
     classify_rate_limit_message,
@@ -316,3 +317,32 @@ async def test_router_stream_text_raises_when_all_fail() -> None:
             pass
 
     assert info.value.category is LLMErrorCategory.SERVER
+
+
+async def test_router_falls_back_after_completion_truncation_error() -> None:
+    primary = FakeProvider(
+        "groq",
+        [
+            LLMCompletionTruncatedError(
+                "truncated on groq",
+                provider="groq",
+                model="openai/gpt-oss-120b",
+                finish_reason="length",
+                strategy="plain",
+            )
+        ],
+    )
+    fallback = FakeProvider("openai", [{"reply": "fallback ok"}])
+    router = LLMRouter(make_settings(), primary=primary, fallback=fallback)
+
+    completion = await router.complete_json(
+        system_prompt="prompt",
+        messages=[],
+        schema={},
+        schema_name="test",
+    )
+
+    assert completion.data == {"reply": "fallback ok"}
+    assert completion.provider == "openai"
+    assert primary.calls == 1
+    assert fallback.calls == 1

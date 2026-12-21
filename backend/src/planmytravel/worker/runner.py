@@ -15,7 +15,13 @@ from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from planmytravel.ai.llm.errors import LLMErrorCategory, LLMProviderFailure
-from planmytravel.ai.research.engine import build_incomplete_research
+from planmytravel.ai.research.category_recovery import merge_transportation_slice
+from planmytravel.ai.research.engine import (
+    attach_research_evidence_refs,
+    build_incomplete_research,
+    compute_category_statuses,
+    compute_overall_completeness,
+)
 from planmytravel.ai.research.sources import sources_from_evidence
 from planmytravel.ai.research.web.cache import SearchCache
 from planmytravel.ai.research.web.types import WebErrorCategory, WebResearchFailure
@@ -25,6 +31,8 @@ from planmytravel.core.exceptions import (
     AIProviderNotConfiguredError,
     ConfigurationError,
     ForbiddenError,
+    InvalidStateTransitionError,
+    NotFoundError,
     ResearchUnavailableError,
 )
 from planmytravel.models.itinerary import ItineraryGenerationJob
@@ -323,9 +331,12 @@ class ResearchWorker:
                 await asyncio.gather(work, return_exceptions=True)
 
     async def _execute(self, job: ResearchJob) -> ResearchContent:
-        requirements, active_content, trip_owner_user_id, job_owner_user_id = (
-            await self._load_execution_context(job.id)
-        )
+        (
+            requirements,
+            active_content,
+            trip_owner_user_id,
+            job_owner_user_id,
+        ) = await self._load_execution_context(job.id)
         if not self.use_dynamic_providers and self.executor is not None:
             try:
                 if getattr(job, "run_type", "full") == "category_retry" and getattr(
@@ -489,16 +500,47 @@ class ResearchWorker:
             assert job is not None
             existing = await results.get_for_job(job_id)
             if existing is None:
+                expected_prev = getattr(job, "previous_result_id", None)
                 if getattr(job, "run_type", "full") != "category_retry":
                     prev_record = None
-                    if getattr(job, "previous_result_id", None) is not None:
-                        prev_record = await session.get(ResearchResult, job.previous_result_id)
+                    if expected_prev is not None:
+                        prev_record = await session.get(ResearchResult, expected_prev)
                     if prev_record is None:
                         prev_record = await results.get_active_for_trip(job.trip_id)
                     if prev_record is not None and isinstance(prev_record.result, dict):
                         content = _preserve_selected_hotels_across_refresh(
                             prev_record.result, content
                         )
+                elif getattr(job, "target_category", None):
+                    current_active = await results.get_active_for_trip(job.trip_id, for_update=True)
+                    if (
+                        current_active is not None
+                        and expected_prev is not None
+                        and current_active.id != expected_prev
+                        and isinstance(current_active.result, dict)
+                    ):
+                        active_job = await session.get(ResearchJob, current_active.job_id)
+                        superseded_by_newer_full = bool(
+                            active_job is not None
+                            and getattr(active_job, "run_type", "full") == "full"
+                            and active_job.created_at > job.created_at
+                        )
+                        if not superseded_by_newer_full:
+                            latest_payload = {
+                                **current_active.result,
+                                "sources": current_active.sources,
+                            }
+                            latest_payload.setdefault(
+                                "schema_version", current_active.schema_version
+                            )
+                            with suppress(ValidationError):
+                                latest_content = ResearchContent.model_validate(latest_payload)
+                                content = _merge_concurrent_category_retry(
+                                    latest_content=latest_content,
+                                    retried_content=content,
+                                    target_category=str(job.target_category),
+                                )
+                                expected_prev = current_active.id
                 payload = content.model_dump(mode="json")
                 sources = payload.pop("sources", [])
                 await results.add(
@@ -508,10 +550,10 @@ class ResearchWorker:
                     sources=sources,
                     schema_version=content.schema_version,
                     is_active=True,
-                    previous_result_id=getattr(job, "previous_result_id", None),
+                    previous_result_id=expected_prev,
                     requirements_snapshot=getattr(job, "requirements_snapshot", None) or {},
                     completeness_status=content.completeness_status.value,
-                    expected_previous_id=getattr(job, "previous_result_id", None),
+                    expected_previous_id=expected_prev,
                     min_job_created_at=job.created_at,
                 )
             await jobs.mark_completed(job=job)
@@ -557,9 +599,18 @@ class ResearchWorker:
                         ),
                     )
                 )
-                # If evidence was gathered but synthesis failed, complete with source-only research
+                # If evidence was gathered but synthesis failed, complete with source-only research.
+                # Never replace a trip's existing active research on a failed category_retry.
+                run_type_val = getattr(job, "run_type", "full")
+                is_category_retry = (
+                    str(getattr(run_type_val, "value", run_type_val)) == "category_retry"
+                )
                 evidence_repo = ResearchEvidenceRepository(session)
-                evidence = [] if suppress_salvage else await evidence_repo.list_for_job(job_id)
+                evidence = (
+                    []
+                    if suppress_salvage or is_category_retry
+                    else await evidence_repo.list_for_job(job_id)
+                )
                 if evidence:
                     try:
                         requirements = await self._load_requirements(job_id)
@@ -678,7 +729,12 @@ class ResearchWorker:
             return None, 0.0, False
 
         if isinstance(error, LLMProviderFailure):
-            if error.category in {LLMErrorCategory.AUTH, LLMErrorCategory.CONFIGURATION}:
+            if error.category in {
+                LLMErrorCategory.AUTH,
+                LLMErrorCategory.CONFIGURATION,
+                LLMErrorCategory.COMPLETION_TRUNCATED,
+                LLMErrorCategory.BAD_REQUEST,
+            }:
                 return None, 0.0, False
             if error.is_rate_limit:
                 if error.daily_quota:
@@ -861,23 +917,49 @@ class ItineraryWorker:
         return job
 
     async def _process(self, job: ItineraryGenerationJob) -> None:
-        work = asyncio.create_task(self.executor.execute_job(job.id, self.worker_id))
+        timeout_seconds = self.settings.research_job_timeout_seconds
+        work = asyncio.create_task(
+            asyncio.wait_for(
+                self.executor.execute_job(job.id, self.worker_id),
+                timeout=timeout_seconds,
+            )
+        )
         renew = asyncio.create_task(self._renew_lease_loop(job.id))
         try:
             done, _ = await asyncio.wait({work, renew}, return_when=asyncio.FIRST_COMPLETED)
             if work in done:
                 error = work.exception()
                 if error is not None:
-                    logger.warning("Itinerary job %s failed: %s", job.id, error)
+                    if isinstance(error, TimeoutError):
+                        error_msg = f"Itinerary generation timed out after {timeout_seconds:.0f}s"
+                    else:
+                        error_msg = str(error)
+                    logger.warning("Itinerary job %s failed: %s", job.id, error_msg)
+                    non_retryable = isinstance(
+                        error,
+                        (
+                            ForbiddenError,
+                            InvalidStateTransitionError,
+                            NotFoundError,
+                            ConfigurationError,
+                        ),
+                    )
                     async with self.session_factory() as session:
                         jobs = ItineraryJobRepository(session)
-                        retryable = job.attempts < job.max_attempts
-                        await jobs.mark_failed(
+                        retryable = (not non_retryable) and (job.attempts < job.max_attempts)
+                        updated = await jobs.mark_failed(
                             job_id=job.id,
-                            error=str(error)[:MAX_ERROR_LENGTH],
+                            error=error_msg[:MAX_ERROR_LENGTH],
+                            worker_id=self.worker_id,
                             retryable=retryable,
                             delay_seconds=min(10 * max(1, job.attempts), 60),
                         )
+                        if not updated:
+                            logger.warning(
+                                "Itinerary worker %s no longer owns job %s; skipping mark_failed",
+                                self.worker_id,
+                                job.id,
+                            )
                         await session.commit()
             else:
                 work.cancel()
@@ -917,6 +999,162 @@ class ItineraryWorker:
 
     def _install_signal_handlers(self) -> None:
         install_stop_signal_handlers(self._stop)
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _category_freshness_timestamp(content: ResearchContent, category: str) -> datetime | None:
+    for item in content.category_statuses:
+        if item.category == category and item.last_researched_at is not None:
+            return _as_utc(item.last_researched_at)
+    return None
+
+
+def _is_incoming_snapshot_fresher(
+    latest_content: ResearchContent,
+    retried_content: ResearchContent,
+    category: str,
+) -> bool:
+    existing_ts = _category_freshness_timestamp(latest_content, category)
+    incoming_ts = _category_freshness_timestamp(retried_content, category)
+    if existing_ts is None or incoming_ts is None:
+        return False
+    return incoming_ts >= existing_ts
+
+
+def _merge_concurrent_category_retry(
+    *,
+    latest_content: ResearchContent,
+    retried_content: ResearchContent,
+    target_category: str,
+) -> ResearchContent:
+    """Apply a finished category-retry slice onto a concurrently updated active result."""
+    merged_sources = list(latest_content.sources)
+    existing_urls = {s.url for s in merged_sources}
+    for src in retried_content.sources:
+        if src.url not in existing_urls:
+            merged_sources.append(src)
+            existing_urls.add(src.url)
+
+    snapshots = dict(latest_content.category_snapshots or {})
+    snapshot_keys = (
+        ("transportation", "flights", "trains", "transfers")
+        if target_category == "transportation"
+        else (target_category,)
+    )
+    for snap_key in snapshot_keys:
+        if snap_key in (retried_content.category_snapshots or {}):
+            if snap_key not in snapshots or _is_incoming_snapshot_fresher(
+                latest_content, retried_content, snap_key
+            ):
+                snapshots[snap_key] = retried_content.category_snapshots[snap_key]
+
+    latest_ts = _as_utc(latest_content.last_researched_at)
+    retried_ts = _as_utc(retried_content.last_researched_at)
+    if latest_ts is not None and retried_ts is not None:
+        resolved_last_researched_at = max(latest_ts, retried_ts)
+    else:
+        resolved_last_researched_at = latest_ts or retried_ts or datetime.now(UTC)
+
+    updates: dict[str, Any] = {
+        "sources": merged_sources,
+        "category_snapshots": snapshots,
+        "last_researched_at": resolved_last_researched_at,
+    }
+
+    if target_category == "pricing":
+        updates["budget"] = retried_content.budget
+        if retried_content.booking_selection_note:
+            updates["booking_selection_note"] = retried_content.booking_selection_note
+    elif target_category == "attractions":
+        updates["attractions"] = retried_content.attractions
+        updates["local_experiences"] = retried_content.local_experiences
+        updates["day_trips"] = retried_content.day_trips
+        updates["restaurants"] = retried_content.restaurants
+    elif target_category == "insights":
+        updates["overview"] = retried_content.overview
+        updates["highlights"] = retried_content.highlights
+        updates["insights"] = retried_content.insights
+    elif target_category == "practical_info":
+        updates["practical_info"] = retried_content.practical_info
+    elif target_category == "accommodation":
+        updates["accommodation"] = retried_content.accommodation
+    elif target_category in {"transportation", "flights", "trains", "transfers"}:
+        slice_tp = (
+            getattr(retried_content, "_recovered_transport_slice", None)
+            or retried_content.transportation
+        )
+        updates["transportation"] = merge_transportation_slice(
+            existing=latest_content.transportation,
+            target_category=target_category,
+            new_routes=slice_tp.routes,
+            new_transfers=slice_tp.transfers,
+            new_options=slice_tp.options,
+            new_overview=slice_tp.overview,
+        )
+    elif target_category == "images":
+        if (
+            (
+                latest_content.destination_image is None
+                or not latest_content.destination_image.image_url
+            )
+            and retried_content.destination_image is not None
+            and retried_content.destination_image.image_url
+        ):
+            updates["destination_image"] = retried_content.destination_image
+
+        def _fill_images(existing_items: list[Any], retried_items: list[Any]) -> list[Any]:
+            by_name = {
+                normalize_place_identity(getattr(item, "name", "") or ""): getattr(
+                    item, "image", None
+                )
+                for item in retried_items
+                if getattr(item, "image", None) is not None
+                and getattr(getattr(item, "image", None), "image_url", None)
+            }
+            out = []
+            for item in existing_items:
+                cur_img = getattr(item, "image", None)
+                if cur_img is not None and getattr(cur_img, "image_url", None):
+                    out.append(item)
+                    continue
+                found = by_name.get(normalize_place_identity(getattr(item, "name", "") or ""))
+                out.append(item.model_copy(update={"image": found}) if found is not None else item)
+            return out
+
+        updates["attractions"] = _fill_images(
+            latest_content.attractions, retried_content.attractions
+        )
+        updates["local_experiences"] = _fill_images(
+            latest_content.local_experiences, retried_content.local_experiences
+        )
+        updates["restaurants"] = _fill_images(
+            latest_content.restaurants, retried_content.restaurants
+        )
+        updates["day_trips"] = _fill_images(latest_content.day_trips, retried_content.day_trips)
+        updates["accommodation"] = latest_content.accommodation.model_copy(
+            update={
+                "hotels": _fill_images(
+                    latest_content.accommodation.hotels,
+                    retried_content.accommodation.hotels,
+                )
+            }
+        )
+
+    merged = attach_research_evidence_refs(latest_content.model_copy(update=updates))
+    statuses = compute_category_statuses(merged, now=datetime.now(UTC))
+    return merged.model_copy(
+        update={
+            "category_statuses": statuses,
+            "completeness_status": compute_overall_completeness(
+                statuses, synthesis_status=merged.synthesis_status
+            ),
+        }
+    )
 
 
 def _preserve_selected_hotels_across_refresh(

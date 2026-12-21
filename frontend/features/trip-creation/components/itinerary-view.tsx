@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -31,6 +31,14 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import {
   Item,
@@ -159,6 +167,22 @@ function cloneItinerary(it: Itinerary): Itinerary {
   return structuredClone(it);
 }
 
+export type RegenerateAction = 'blocked' | 'confirm' | 'start';
+
+export function resolveRegenerateAction(params: {
+  isStartingJob: boolean;
+  isJobRunning: boolean;
+  pendingOpsCount: number;
+}): RegenerateAction {
+  if (params.isStartingJob || params.isJobRunning) {
+    return 'blocked';
+  }
+  if (params.pendingOpsCount > 0) {
+    return 'confirm';
+  }
+  return 'start';
+}
+
 export function ItineraryView({
   tripId,
   guestSessionId,
@@ -222,6 +246,8 @@ export function ItineraryView({
   const [isTogglingLifecycle, setIsTogglingLifecycle] = useState(false);
   const [isCheckpointing, setIsCheckpointing] = useState(false);
   const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [regenerateConfirmOpen, setRegenerateConfirmOpen] = useState(false);
+  const startingJobRef = useRef(false);
 
   // Conversational AI edit prompt bar
   const [aiEditPrompt, setAiEditPrompt] = useState('');
@@ -366,6 +392,7 @@ export function ItineraryView({
               () => null
             ),
           ]);
+          if (!isPolling) return;
           if (newItin) {
             const mapped = mapItineraryResponse(newItin);
             setItinerary(mapped);
@@ -395,7 +422,15 @@ export function ItineraryView({
     destinationScopeMode?: 'auto' | 'multi_region' | 'country_wide';
     allowBroadItinerary?: boolean;
   }) => {
-    if (!tripId || !hasAuthIdentity) return;
+    if (
+      !tripId ||
+      !hasAuthIdentity ||
+      startingJobRef.current ||
+      (job !== null && ACTIVE_JOB_STATUSES.has(job.status))
+    ) {
+      return;
+    }
+    startingJobRef.current = true;
     setIsStartingJob(true);
     setError(null);
     try {
@@ -408,9 +443,8 @@ export function ItineraryView({
       setSpecificityMessage(null);
       notifyItineraryGenerationStarted(newJob);
       setJob(newJob);
-      setItinerary(null);
-      setDraftItinerary(null);
-      setPendingOps([]);
+      // Preserve the active itinerary and any pending edits until the new
+      // version is persisted and fetched on job completion.
       if (options?.confirmedDestinations || options?.allowBroadItinerary) {
         onItineraryChanged?.();
       }
@@ -445,8 +479,25 @@ export function ItineraryView({
       }
       setError(userFacingApiError(err));
     } finally {
+      startingJobRef.current = false;
       setIsStartingJob(false);
     }
+  };
+
+  const handleRegenerateClick = () => {
+    const action = resolveRegenerateAction({
+      isStartingJob: isStartingJob || startingJobRef.current,
+      isJobRunning: Boolean(job && ACTIVE_JOB_STATUSES.has(job.status)),
+      pendingOpsCount: pendingOps.length,
+    });
+    if (action === 'blocked') {
+      return;
+    }
+    if (action === 'confirm') {
+      setRegenerateConfirmOpen(true);
+      return;
+    }
+    void handleStartGeneration();
   };
 
   const suggestedDestinationsList =
@@ -1229,8 +1280,8 @@ export function ItineraryView({
                   type="button"
                   variant="outline"
                   size="sm"
-                  disabled={isStartingJob}
-                  onClick={() => void handleStartGeneration()}
+                  disabled={isStartingJob || isJobRunning}
+                  onClick={handleRegenerateClick}
                   className="shrink-0 gap-1.5"
                 >
                   <RefreshCw className="size-3.5" />
@@ -1310,8 +1361,25 @@ export function ItineraryView({
           </Card>
         )}
 
-        {isAwaitingReview && !itinerary && (
-          <div className="mx-auto w-full max-w-4xl min-w-0 pb-10">
+        {isJobRunning && itinerary && (
+          <Alert className="border-primary/30 bg-primary/5 mx-auto mb-4 w-full max-w-3xl">
+            <Spinner />
+            <AlertTitle>Regenerating itinerary in background</AlertTitle>
+            <AlertDescription>
+              {job.status === 'queued' &&
+                'Initializing itinerary planning engine... Your current itinerary stays visible until the new version is ready.'}
+              {job.status === 'selecting_attractions' &&
+                'Grouping attractions by area and preparing your shortlist... Your current itinerary stays visible until the new version is ready.'}
+              {job.status === 'scheduling' &&
+                'Building feasible day schedules, travel legs, and meal breaks... Your current itinerary stays visible until the new version is ready.'}
+              {job.status === 'validating' &&
+                'Verifying schedule feasibility and reconciling budget totals... Your current itinerary stays visible until the new version is ready.'}
+            </AlertDescription>
+          </Alert>
+        )}
+
+        {isAwaitingReview && (
+          <div className="mx-auto w-full max-w-4xl min-w-0 pb-6">
             <AttractionReviewCard
               shortlist={job!.shortlist}
               destination={destination}
@@ -1907,6 +1975,42 @@ export function ItineraryView({
               onRestoreVersion={handleRestoreVersion}
             />
           )}
+
+          <Dialog
+            open={regenerateConfirmOpen}
+            onOpenChange={setRegenerateConfirmOpen}
+          >
+            <DialogContent>
+              <DialogHeader>
+                <DialogTitle>Discard unsaved edits and regenerate?</DialogTitle>
+                <DialogDescription>
+                  You have {pendingOps.length} unsaved itinerary edit
+                  {pendingOps.length === 1 ? '' : 's'}. Regenerating will build
+                  a new version and replace these unsaved changes once the new
+                  version completes. Your current itinerary stays visible until
+                  then.
+                </DialogDescription>
+              </DialogHeader>
+              <DialogFooter>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setRegenerateConfirmOpen(false)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  onClick={() => {
+                    setRegenerateConfirmOpen(false);
+                    void handleStartGeneration();
+                  }}
+                >
+                  Regenerate anyway
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
         </>
       )}
     </div>
@@ -2155,7 +2259,7 @@ function ActivityItem({
                   ? 'Free'
                   : formatResearchMoney(
                       activity.costAmount,
-                      activity.currency ?? 'USD'
+                      activity.currency ?? null
                     )}
               </span>
             )}

@@ -13,6 +13,7 @@ class ResearchBrief(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     destination: str
+    confirmed_destinations: list[str] | None = None
     duration_days: int | None = None
     travel_dates: str | None = None
     departure_location: str | None = None
@@ -53,6 +54,7 @@ def build_brief(requirements: TripRequirements) -> ResearchBrief:
         requirements.budget.amount is not None
         or requirements.budget.currency is not None
         or requirements.budget.basis is not None
+        or requirements.budget.preference is not None
     ):
         budget = {
             "amount": requirements.budget.amount,
@@ -60,10 +62,20 @@ def build_brief(requirements: TripRequirements) -> ResearchBrief:
             "basis": (
                 requirements.budget.basis.value if requirements.budget.basis is not None else None
             ),
+            "preference": (
+                requirements.budget.preference.value
+                if requirements.budget.preference is not None
+                else None
+            ),
         }
+
+    confirmed_destinations = (
+        list(requirements.confirmed_destinations) if requirements.confirmed_destinations else None
+    )
 
     return ResearchBrief(
         destination=requirements.destination or "the destination",
+        confirmed_destinations=confirmed_destinations,
         duration_days=requirements.duration_days,
         travel_dates=_format_travel_dates(requirements),
         departure_location=requirements.departure_location,

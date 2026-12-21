@@ -83,9 +83,12 @@ def normalize_url(raw_url: str) -> str | None:
         if key.startswith(_TRACKING_PREFIXES):
             continue
         query_parts.append(chunk)
+    query_parts.sort()
     query = "&".join(query_parts)
 
     path = parts.path or "/"
+    if path != "/" and path.endswith("/"):
+        path = path.rstrip("/")
     return urlunsplit((scheme, netloc, path, query, ""))
 
 

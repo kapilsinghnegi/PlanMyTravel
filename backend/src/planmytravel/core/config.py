@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     llm_provider: str = "groq"
     groq_api_key: SecretStr = SecretStr("")
     groq_model: str = "openai/gpt-oss-120b"
+    groq_request_token_budget: int = Field(default=8000, ge=512, le=200_000)
     llm_temperature: float = 0.2
     llm_max_retries: int = 1
     llm_timeout: float = 30.0
@@ -58,6 +59,52 @@ class Settings(BaseSettings):
     research_max_concurrency: int = Field(default=3, ge=1, le=16)
     research_max_results_per_query: int = Field(default=6, ge=1, le=20)
     research_evidence_max_age_days: int = Field(default=30, ge=1, le=3650)
+
+    # Provider registry & Wikivoyage settings.
+    provider_default_timeout_seconds: float = Field(default=20.0, gt=0)
+    provider_timeouts: dict[str, float] = Field(default_factory=dict)
+    wikivoyage_enabled: bool = True
+    wikivoyage_api_url: str = "https://en.wikivoyage.org/w/api.php"
+    wikivoyage_user_agent: str = (
+        "PlanMyTravel/0.1 (https://github.com/kapilsinghnegi/PlanMyTravel; travel-research)"
+    )
+    wikivoyage_timeout_seconds: float = Field(default=20.0, gt=0)
+    wikivoyage_cache_ttl_seconds: int = Field(default=86_400, ge=0)
+    wikivoyage_cache_max_entries: int = Field(default=256, ge=1)
+    openstreetmap_enabled: bool = True
+    openstreetmap_overpass_url: str = "https://overpass-api.de/api/interpreter"
+    openstreetmap_user_agent: str = (
+        "PlanMyTravel/0.1 (https://github.com/kapilsinghnegi/PlanMyTravel; open-travel-research)"
+    )
+    openstreetmap_timeout_seconds: float = Field(default=20.0, gt=0)
+    openstreetmap_cache_ttl_seconds: int = Field(default=86_400, ge=0)
+    openstreetmap_cache_max_entries: int = Field(default=256, ge=1)
+    openstreetmap_max_results: int = Field(default=40, ge=1, le=200)
+    openstreetmap_search_radius_meters: int = Field(default=5000, ge=500, le=25_000)
+
+    # OurAirports offline/refreshable airport reference dataset (CC0).
+    ourairports_enabled: bool = True
+    ourairports_csv_url: str = "https://ourairports.com/data/airports.csv"
+    ourairports_snapshot_path: str = ""
+    ourairports_auto_refresh: bool = True
+    ourairports_refresh_interval_seconds: int = Field(default=7 * 86_400, ge=3600)
+    ourairports_timeout_seconds: float = Field(default=20.0, gt=0)
+    ourairports_max_retries: int = Field(default=2, ge=0, le=5)
+    ourairports_user_agent: str = (
+        "PlanMyTravel/0.1 (https://github.com/kapilsinghnegi/PlanMyTravel; airport-reference)"
+    )
+
+    # OpenRouteService optional road routing provider (free hosted HeiGIT Directions v2 API).
+    openrouteservice_enabled: bool = True
+    openrouteservice_api_key: SecretStr = SecretStr("")
+    openrouteservice_base_url: str = "https://api.heigit.org/openrouteservice"
+    openrouteservice_profile: str = "driving-car"
+    openrouteservice_timeout_seconds: float = Field(default=15.0, gt=0)
+    openrouteservice_daily_limit: int = Field(default=2000, ge=1)
+    openrouteservice_per_minute_limit: int = Field(default=40, ge=1)
+    openrouteservice_cache_ttl_seconds: int = Field(default=7 * 86_400, ge=0)
+    openrouteservice_cache_max_entries: int = Field(default=256, ge=1)
+    openrouteservice_max_concurrency: int = Field(default=2, ge=1, le=8)
 
     # Destination research.
     research_reasoning_effort: str = "low"

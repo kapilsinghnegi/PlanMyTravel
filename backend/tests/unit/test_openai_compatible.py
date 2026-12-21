@@ -7,7 +7,11 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from planmytravel.ai.llm.errors import LLMErrorCategory, LLMProviderFailure
+from planmytravel.ai.llm.errors import (
+    LLMCompletionTruncatedError,
+    LLMErrorCategory,
+    LLMProviderFailure,
+)
 from planmytravel.ai.llm.factory import build_llm_router
 from planmytravel.ai.llm.openai_compat import OpenAICompatibleProvider
 from planmytravel.ai.llm.types import TokenUsage
@@ -248,5 +252,48 @@ async def test_openai_compatible_stream_text_handles_error_response() -> None:
             ):
                 pass
         assert info.value.category is LLMErrorCategory.RATE_LIMIT_GENERIC
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("finish_reason", ["length", "max_tokens"])
+async def test_openai_compatible_truncation_finish_reason_does_not_retry(
+    finish_reason: str,
+) -> None:
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": finish_reason,
+                        "message": {"content": '{"reply": "truncated'},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 80,
+                    "completion_tokens": 120,
+                    "total_tokens": 200,
+                    "completion_tokens_details": {"reasoning_tokens": 30},
+                },
+            },
+        )
+
+    provider, client = make_provider(handler, llm_max_retries=2)
+    try:
+        with pytest.raises(LLMCompletionTruncatedError) as exc_info:
+            await provider.complete_json(
+                system_prompt="prompt",
+                messages=[{"role": "user", "content": "hi"}],
+                schema=SCHEMA,
+                schema_name="test",
+            )
+        assert calls["count"] == 1
+        assert exc_info.value.finish_reason == finish_reason
+        assert exc_info.value.usage is not None
+        assert exc_info.value.usage.reasoning_tokens == 30
     finally:
         await client.aclose()

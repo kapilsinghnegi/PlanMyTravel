@@ -17,6 +17,7 @@ export type ApiTravelDatePrecision =
   | 'unknown';
 
 export type ApiBudgetBasis = 'total' | 'per_person';
+export type ApiBudgetPreference = 'low' | 'moderate' | 'high';
 
 export interface ApiTravelDates {
   precision: ApiTravelDatePrecision;
@@ -31,6 +32,7 @@ export interface ApiBudget {
   amount: number | null;
   currency: string | null;
   basis: ApiBudgetBasis | null;
+  preference?: ApiBudgetPreference | null;
 }
 
 export type ApiLocationType =
@@ -538,11 +540,57 @@ export interface ApiResearchDayTrip {
   confidence_status?: ApiDataConfidence;
 }
 
+export type ApiTransportFeasibilityStatus =
+  | 'feasible'
+  | 'multimodal_required'
+  | 'seasonal_or_conditional'
+  | 'infeasible'
+  | 'unknown';
+
+export type ApiRouteSupportStatus = 'supported' | 'unverified' | 'unavailable';
+
+export type ApiScheduleStatus = 'verified' | 'unavailable';
+
+export interface ApiRoadRoutingMetadata {
+  provider_id: string;
+  source_url: string;
+  routing_profile?: string;
+  origin?: string | null;
+  destination?: string | null;
+  estimated_distance: number;
+  distance_unit: string;
+  estimated_duration: number;
+  duration_unit: string;
+  retrieved_at?: string;
+  freshness?: string;
+  reliability?: string;
+  attribution?: string;
+  caveats?: string[];
+}
+
+export interface ApiTransportSegment {
+  origin?: string | null;
+  destination?: string | null;
+  mode: string;
+  operator?: string | null;
+  duration_note?: string | null;
+  transfer_details?: string | null;
+  schedule_status?: ApiScheduleStatus;
+  price_amount?: number | null;
+  price_currency?: string | null;
+  price_status?: ApiBookingPriceStatus;
+  road_routing?: ApiRoadRoutingMetadata | null;
+  source_ids?: string[];
+  source_urls?: string[];
+}
+
 export interface ApiResearchTransportOption {
   mode: string;
   description: string;
   cost_estimate: string | null;
   tips: string | null;
+  feasibility_status?: ApiTransportFeasibilityStatus;
+  feasibility_note?: string | null;
   source_ids: string[];
   evidence_refs?: ApiEvidenceRef[];
 }
@@ -566,6 +614,12 @@ export interface ApiResearchTransportRoute {
   price_currency?: string | null;
   price_scope?: ApiPriceScope;
   price_status?: ApiBookingPriceStatus;
+  feasibility_status?: ApiTransportFeasibilityStatus;
+  feasibility_note?: string | null;
+  route_support_status?: ApiRouteSupportStatus;
+  schedule_status?: ApiScheduleStatus;
+  segments?: ApiTransportSegment[];
+  road_routing?: ApiRoadRoutingMetadata | null;
   is_selected?: boolean;
   listing_url?: string | null;
   source_ids: string[];

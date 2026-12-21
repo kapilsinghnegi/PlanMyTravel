@@ -50,7 +50,30 @@ const API_TO_PROFILE_FIELD: Record<string, TripProfileFieldName> = {
   special_requirements: 'specialRequirements',
 };
 
+const BUDGET_PREFERENCE_LABELS: Record<string, string> = {
+  low: 'Low',
+  moderate: 'Moderate',
+  high: 'High',
+};
+
 export function formatBudget(budget: BudgetValue): string {
+  if (budget.amount == null || !budget.currency) {
+    if (budget.preference) {
+      const label =
+        BUDGET_PREFERENCE_LABELS[budget.preference] ?? budget.preference;
+      const withCurrency = budget.currency
+        ? `${label} (${budget.currency})`
+        : label;
+      if (budget.scope === 'per person') {
+        return `${withCurrency} per person`;
+      }
+      if (budget.scope === 'total') {
+        return `${withCurrency} total`;
+      }
+      return withCurrency;
+    }
+    return budget.currency ?? 'Not specified';
+  }
   const locale = budget.currency === 'INR' ? 'en-IN' : 'en-US';
   let formatted: string;
   try {
@@ -123,18 +146,24 @@ export function formatTravelDates(dates: ApiTravelDates): string {
 }
 
 function toBudgetValue(budget: ApiBudget | null): BudgetValue | null {
-  if (!budget || budget.amount == null || !budget.currency) {
+  if (!budget) {
+    return null;
+  }
+  const hasNumeric = budget.amount != null && Boolean(budget.currency);
+  const hasPreference = Boolean(budget.preference);
+  if (!hasNumeric && !hasPreference) {
     return null;
   }
   return {
-    amount: budget.amount,
-    currency: budget.currency,
+    amount: budget.amount ?? null,
+    currency: budget.currency ?? null,
     scope:
       budget.basis === 'per_person'
         ? 'per person'
         : budget.basis === 'total'
           ? 'total'
           : null,
+    ...(budget.preference != null ? { preference: budget.preference } : {}),
   };
 }
 
@@ -275,7 +304,11 @@ function stringList(value: unknown): string[] | null {
 function budgetFrom(value: unknown): BudgetValue | null {
   if (typeof value === 'object' && value !== null) {
     const budget = value as BudgetValue;
-    if (typeof budget.amount === 'number' && typeof budget.currency === 'string') {
+    if (
+      (typeof budget.amount === 'number' &&
+        typeof budget.currency === 'string') ||
+      Boolean(budget.preference)
+    ) {
       return budget;
     }
   }
@@ -407,6 +440,9 @@ function budgetPatchValue(value: unknown): RequirementsPatchPayload['budget'] {
           : budget.scope === 'total'
             ? 'total'
             : null,
+      ...(budget.preference !== undefined
+        ? { preference: budget.preference }
+        : {}),
     };
   }
   return null;

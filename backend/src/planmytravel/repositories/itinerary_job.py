@@ -254,16 +254,21 @@ class ItineraryJobRepository:
         *,
         job_id: uuid.UUID,
         error: str,
+        worker_id: str | None = None,
         retryable: bool = False,
         delay_seconds: int = 30,
     ) -> bool:
         now = utcnow()
+        conditions = [ItineraryGenerationJob.id == job_id]
+        if worker_id is not None:
+            conditions.append(ItineraryGenerationJob.locked_by == worker_id)
         if retryable:
+            # Preserve current job status so SCHEDULING/VALIDATING retries do not
+            # reset back to QUEUED and discard completed attraction review.
             stmt = (
                 update(ItineraryGenerationJob)
-                .where(ItineraryGenerationJob.id == job_id)
+                .where(*conditions)
                 .values(
-                    status=ItineraryJobStatus.QUEUED,
                     last_error=error[:2000],
                     available_at=now + dt.timedelta(seconds=delay_seconds),
                     locked_by=None,
@@ -274,7 +279,7 @@ class ItineraryJobRepository:
         else:
             stmt = (
                 update(ItineraryGenerationJob)
-                .where(ItineraryGenerationJob.id == job_id)
+                .where(*conditions)
                 .values(
                     status=ItineraryJobStatus.FAILED,
                     last_error=error[:2000],

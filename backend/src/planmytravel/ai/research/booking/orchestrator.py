@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -24,21 +25,30 @@ from planmytravel.ai.research.booking.transfers import (
     normalize_and_enrich_transfers,
 )
 from planmytravel.ai.research.brief import ResearchBrief
+from planmytravel.ai.research.providers.osm_ferry import FerryTopologyAssessment
+from planmytravel.ai.research.providers.ourairports import OurAirportsReferenceService
+from planmytravel.ai.research.transport_feasibility import (
+    CanonicalTransportMode,
+    classify_transport_mode,
+    is_indian_rail_corridor,
+    validate_and_normalize_route,
+)
 from planmytravel.core.config import Settings
 from planmytravel.planning.booking import BookingLinkBuilder
+from planmytravel.planning.geo.hierarchy import ordered_destination_names
 from planmytravel.planning.images import ImageEnricher
+from planmytravel.planning.money import FXRateTable
 from planmytravel.schemas.requirements import TripRequirements
 from planmytravel.schemas.research import (
     AccommodationArea,
     BookingCategoryState,
-    BookingPriceStatus,
     CategoryResearchStatus,
-    DataConfidence,
     DayTripOption,
     ExternalLinkSchema,
     HotelOption,
     PriceScope,
     ResearchSource,
+    RoadRoutingMetadata,
     TransferOption,
     TransportRouteOption,
 )
@@ -85,6 +95,10 @@ class BookingResearchOrchestrator:
         evidence: list[dict[str, Any]] | None,
         now: datetime,
         enricher: ImageEnricher,
+        airport_reference: OurAirportsReferenceService | None = None,
+        ferry_topologies: Mapping[tuple[str, str], FerryTopologyAssessment] | None = None,
+        road_routes: Mapping[tuple[str, str], RoadRoutingMetadata] | None = None,
+        fx_rates: FXRateTable | None = None,
     ) -> BookingResearchBundle:
         """Run each booking category normalization independently so errors stay isolated."""
         statuses: list[CategoryResearchStatus] = []
@@ -102,6 +116,7 @@ class BookingResearchOrchestrator:
                 evidence=evidence,
                 now=now,
                 enricher=enricher,
+                fx_rates=fx_rates,
             )
             statuses.append(acc_status)
         except Exception as exc:
@@ -122,6 +137,8 @@ class BookingResearchOrchestrator:
                 requirements=requirements,
                 source_map=source_map,
                 now=now,
+                evidence=evidence,
+                airport_reference=airport_reference,
             )
             out_routes.extend(flights)
             statuses.append(fl_status)
@@ -143,6 +160,7 @@ class BookingResearchOrchestrator:
                 requirements=requirements,
                 source_map=source_map,
                 now=now,
+                evidence=evidence,
             )
             out_routes.extend(trains)
             statuses.append(tr_status)
@@ -158,18 +176,30 @@ class BookingResearchOrchestrator:
                 )
             )
 
-        # Preserve any bus/intercity non-flight/non-rail routes cleanly
-        destination = (requirements.destination or "Destination").strip()
+        # Validate non-flight/non-rail intercity routes (bus, coach, ferry, multimodal)
+        raw_dest = (requirements.destination or "Destination").strip()
+        dest_targets = ordered_destination_names(raw_dest, requirements.confirmed_destinations)
+        destination = dest_targets[0] if dest_targets else raw_dest
+        default_origin = (requirements.departure_location or "").strip() or None
         travel_date = requirements.travel_dates.start_date if requirements.travel_dates else None
         for idx, route in enumerate(routes):
-            mode_low = route.mode.lower()
-            if any(
-                k in mode_low
-                for k in ("flight", "air", "train", "rail", "shatabdi", "vande", "express")
-            ):
+            canon_mode = classify_transport_mode(route.mode)
+            if canon_mode in {CanonicalTransportMode.AIR, CanonicalTransportMode.RAIL}:
                 continue
-            origin = route.departure_location or requirements.departure_location
-            arrival = route.arrival_location or destination
+            validated, _drop_reason = validate_and_normalize_route(
+                route,
+                default_origin=default_origin,
+                default_destination=destination,
+                source_map=source_map,
+                now=now,
+                evidence=evidence,
+                ferry_topologies=ferry_topologies,
+                road_routes=road_routes,
+            )
+            if validated is None:
+                continue
+            origin = validated.departure_location or default_origin
+            arrival = validated.arrival_location or destination
             links = [
                 ExternalLinkSchema(
                     label=link.label,
@@ -177,33 +207,43 @@ class BookingResearchOrchestrator:
                     provider=link.provider,
                     link_type=link.link_type,
                     is_external=True,
+                    is_search_link=link.is_search_link,
+                    availability_note=link.availability_note,
                 )
                 for link in BookingLinkBuilder.transport_route_links(
                     origin=origin,
                     destination=arrival,
-                    mode=route.mode,
+                    mode=validated.mode,
                     travel_date=travel_date,
-                    listing_url=route.listing_url,
-                    provider_name=route.operator,
+                    listing_url=validated.listing_url,
+                    provider_name=validated.operator,
+                    include_indian_providers=is_indian_rail_corridor(origin, arrival),
                 )
             ][:6]
+            info_links = [
+                ExternalLinkSchema(
+                    label=link.label,
+                    url=link.url,
+                    provider=link.provider,
+                    link_type=link.link_type,
+                    is_external=link.is_external,
+                    is_search_link=link.is_search_link,
+                    availability_note=link.availability_note,
+                )
+                for link in BookingLinkBuilder.informational_links_for_urls(
+                    [
+                        *(validated.source_urls or []),
+                        *([route.listing_url] if route.listing_url else []),
+                    ]
+                )
+            ]
             out_routes.append(
-                route.model_copy(
+                validated.model_copy(
                     update={
-                        "id": route.id or f"route-{idx}",
-                        "departure_location": origin,
-                        "arrival_location": arrival,
-                        "price_scope": route.price_scope or PriceScope.ROUND_TRIP,
-                        "price_status": (
-                            BookingPriceStatus.SOURCED_INDICATIVE
-                            if route.price_amount is not None
-                            else BookingPriceStatus.UNAVAILABLE
-                        ),
+                        "id": validated.id or f"route-{idx}",
+                        "price_scope": validated.price_scope or PriceScope.ROUND_TRIP,
                         "booking_links": links,
-                        "last_researched_at": now,
-                        "confidence_status": (
-                            DataConfidence.ESTIMATED if route.source_ids else DataConfidence.UNKNOWN
-                        ),
+                        "informational_links": info_links,
                     }
                 )
             )
@@ -215,6 +255,7 @@ class BookingResearchOrchestrator:
                 requirements=requirements,
                 source_map=source_map,
                 now=now,
+                airport_reference=airport_reference,
             )
             statuses.append(tx_status)
         except Exception as exc:

@@ -15,7 +15,11 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import StaticPool
 
-from planmytravel.ai.llm.errors import LLMErrorCategory, LLMProviderFailure
+from planmytravel.ai.llm.errors import (
+    LLMCompletionTruncatedError,
+    LLMErrorCategory,
+    LLMProviderFailure,
+)
 from planmytravel.ai.research.engine import assemble_research
 from planmytravel.core.config import Settings
 from planmytravel.db.base import Base, utcnow
@@ -318,3 +322,29 @@ async def test_worker_stops_gracefully_without_claiming(
         job = await session.scalar(select(ResearchJob))
         assert job is not None
         assert job.status == ResearchJobStatus.PENDING
+
+
+async def test_worker_does_not_retry_completion_truncation_failure(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    _trip_id, job_id = await make_trip_and_job(session_factory, max_attempts=3)
+    worker = make_worker(
+        session_factory,
+        StubExecutor(
+            error=LLMCompletionTruncatedError(
+                "truncated output",
+                provider="groq",
+                model="openai/gpt-oss-120b",
+                finish_reason="length",
+                strategy="plain",
+            )
+        ),
+    )
+
+    await worker.run_once()
+
+    async with session_factory() as session:
+        job = await session.get(ResearchJob, job_id)
+        assert job is not None
+        assert job.status == ResearchJobStatus.FAILED
+        assert job.attempts == 1

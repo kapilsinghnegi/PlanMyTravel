@@ -618,6 +618,7 @@ class BookingLinkBuilder:
         travel_date: date | None = None,
         listing_url: str | None = None,
         provider_name: str | None = None,
+        include_indian_providers: bool = True,
     ) -> list[BookingLink]:
         """Build external search URLs for flights, trains, buses, or multi-modal routes."""
         links: list[BookingLink] = []
@@ -652,15 +653,18 @@ class BookingLinkBuilder:
                     link_type="search",
                 )
             )
-            mmt_flight_query = quote_plus(f"flights {origin_clean} {dest_clean}".strip())
-            links.append(
-                BookingLink(
-                    label="Search MakeMyTrip Flights",
-                    url=_PROVIDER_TEMPLATES["makemytrip_flights"].format(query=mmt_flight_query),
-                    provider="MakeMyTrip",
-                    link_type="search",
+            if include_indian_providers:
+                mmt_flight_query = quote_plus(f"flights {origin_clean} {dest_clean}".strip())
+                links.append(
+                    BookingLink(
+                        label="Search MakeMyTrip Flights",
+                        url=_PROVIDER_TEMPLATES["makemytrip_flights"].format(
+                            query=mmt_flight_query
+                        ),
+                        provider="MakeMyTrip",
+                        link_type="search",
+                    )
                 )
-            )
 
         if origin_clean and dest_clean:
             links.append(
@@ -683,14 +687,15 @@ class BookingLinkBuilder:
             )
             if travel_date:
                 rail_query += f" {travel_date.isoformat()}"
-            links.append(
-                BookingLink(
-                    label="Check trains on IRCTC",
-                    url=_PROVIDER_TEMPLATES["irctc_trains"],
-                    provider="IRCTC",
-                    link_type="search",
+            if include_indian_providers:
+                links.append(
+                    BookingLink(
+                        label="Check trains on IRCTC",
+                        url=_PROVIDER_TEMPLATES["irctc_trains"],
+                        provider="IRCTC",
+                        link_type="search",
+                    )
                 )
-            )
             links.append(
                 BookingLink(
                     label="Search rail schedules",

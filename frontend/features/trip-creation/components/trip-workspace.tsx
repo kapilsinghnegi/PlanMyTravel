@@ -246,6 +246,43 @@ function failureMessage(error: unknown): string {
   return userFacingApiError(error);
 }
 
+export function shouldFallbackToNonStreaming(
+  error: unknown,
+  receivedStreamChunk: boolean
+): boolean {
+  if (receivedStreamChunk) {
+    return false;
+  }
+  if (error instanceof DOMException && error.name === 'AbortError') {
+    return false;
+  }
+  if (error instanceof TripApiError) {
+    if (
+      error.status === 0 &&
+      error.message === 'ReadableStream not supported'
+    ) {
+      return true;
+    }
+    if (error.code) {
+      return false;
+    }
+    if (
+      error.status === 400 ||
+      error.status === 401 ||
+      error.status === 403 ||
+      error.status === 404 ||
+      error.status === 409 ||
+      error.status === 422 ||
+      error.status === 429 ||
+      error.status >= 500
+    ) {
+      return false;
+    }
+    return false;
+  }
+  return error instanceof TypeError;
+}
+
 export interface TripWorkspaceProps {
   tripId: string;
   activeView: WorkspaceView;
@@ -276,6 +313,12 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
   const researchStartRef = useRef(false);
   const researchAutoStartRef = useRef<string | null>(null);
   const [streamingContent, setStreamingContent] = useState<string | null>(null);
+  const [retryableTripId, setRetryableTripId] = useState<string | null>(null);
+  const lastFailedMessageRef = useRef<{
+    tripId: string;
+    content: string;
+    clientMessageId: string;
+  } | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const workspaceAbortRef = useRef<AbortController | null>(null);
   const [itineraryVersionKey, setItineraryVersionKey] = useState(0);
@@ -430,18 +473,16 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
       ownerKey: string | null,
       resolvedAuthenticated: boolean,
       content: string,
-      epoch: number
+      epoch: number,
+      overrideClientMessageId?: string
     ) => {
       const trimmed = content.trim();
       if (!trimmed) {
         return;
       }
-      const clientMessageId = crypto.randomUUID();
-      const optimisticMessage = makeMessage(
-        'user',
-        trimmed,
-        `local-${clientMessageId}`
-      );
+      const clientMessageId = overrideClientMessageId ?? crypto.randomUUID();
+      const optimisticId = `local-${clientMessageId}`;
+      const optimisticMessage = makeMessage('user', trimmed, optimisticId);
       const base = stateRef.current;
       commit({
         ...base,
@@ -451,10 +492,23 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
         error: null,
         aiNotice: null,
       });
+      setRetryableTripId(null);
+      lastFailedMessageRef.current = null;
       setStreamingContent('');
+
+      const rollbackOptimistic = (errorText: string | null) => {
+        const current = stateRef.current;
+        commit({
+          ...current,
+          messages: current.messages.filter((m) => m.id !== optimisticId),
+          isSending: false,
+          error: errorText,
+        });
+      };
 
       const controller = new AbortController();
       abortControllerRef.current = controller;
+      let receivedStreamChunk = false;
 
       try {
         let streamText = '';
@@ -465,8 +519,13 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
           clientMessageId,
           {
             signal: controller.signal,
+            onStart: () => {
+              if (!isCurrentTripAndEpoch(targetTripId, epoch)) return;
+              receivedStreamChunk = true;
+            },
             onDelta: (delta) => {
               if (!isCurrentTripAndEpoch(targetTripId, epoch)) return;
+              receivedStreamChunk = true;
               streamText += delta;
               setStreamingContent(streamText);
             },
@@ -477,6 +536,8 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
         }
         abortControllerRef.current = null;
         setStreamingContent(null);
+        lastFailedMessageRef.current = null;
+        setRetryableTripId(null);
         const nextState = stateFromTripState(
           data,
           guestSessionId,
@@ -492,14 +553,31 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
         }
         void refreshSidebarTrips(guestSessionId, ownerKey);
         void syncResearch(targetTripId, guestSessionId, data.trip.status);
-      } catch {
+      } catch (streamError) {
         if (!isCurrentTripAndEpoch(targetTripId, epoch)) {
           return;
         }
         if (controller.signal.aborted) {
           abortControllerRef.current = null;
           setStreamingContent(null);
-          commit({ ...stateRef.current, isSending: false });
+          if (receivedStreamChunk) {
+            commit({ ...stateRef.current, isSending: false });
+          } else {
+            rollbackOptimistic(null);
+          }
+          return;
+        }
+
+        if (!shouldFallbackToNonStreaming(streamError, receivedStreamChunk)) {
+          abortControllerRef.current = null;
+          setStreamingContent(null);
+          lastFailedMessageRef.current = {
+            tripId: targetTripId,
+            content: trimmed,
+            clientMessageId,
+          };
+          setRetryableTripId(targetTripId);
+          rollbackOptimistic(failureMessage(streamError));
           return;
         }
 
@@ -515,6 +593,8 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
           }
           abortControllerRef.current = null;
           setStreamingContent(null);
+          lastFailedMessageRef.current = null;
+          setRetryableTripId(null);
           const nextState = stateFromTripState(
             fallbackData,
             guestSessionId,
@@ -540,11 +620,13 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
           }
           abortControllerRef.current = null;
           setStreamingContent(null);
-          commit({
-            ...stateRef.current,
-            isSending: false,
-            error: failureMessage(fallbackError),
-          });
+          lastFailedMessageRef.current = {
+            tripId: targetTripId,
+            content: trimmed,
+            clientMessageId,
+          };
+          setRetryableTripId(targetTripId);
+          rollbackOptimistic(failureMessage(fallbackError));
         }
       }
     },
@@ -730,6 +812,7 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
     requestEpochRef.current += 1;
     const epoch = requestEpochRef.current;
     researchAutoStartRef.current = null;
+    lastFailedMessageRef.current = null;
 
     void loadTripWorkspace(tripId, epoch, sessionUserId);
 
@@ -860,6 +943,8 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
       ) {
         return;
       }
+      lastFailedMessageRef.current = null;
+      setRetryableTripId(null);
       await sendPromptForTrip(
         tripId,
         current.guestSessionId,
@@ -871,6 +956,31 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
     },
     [sendPromptForTrip, tripId]
   );
+
+  const handleRetryMessage = useCallback(async () => {
+    const failed = lastFailedMessageRef.current;
+    const current = stateRef.current;
+    const hasIdentity =
+      current.isAuthenticated || Boolean(current.guestSessionId);
+    if (
+      !failed ||
+      failed.tripId !== tripId ||
+      current.isSending ||
+      !hasIdentity ||
+      current.notFound
+    ) {
+      return;
+    }
+    await sendPromptForTrip(
+      tripId,
+      current.guestSessionId,
+      current.ownerKey,
+      current.isAuthenticated,
+      failed.content,
+      requestEpochRef.current,
+      failed.clientMessageId
+    );
+  }, [sendPromptForTrip, tripId]);
 
   const handleQuickReply = useCallback(
     (value: string) => {
@@ -1537,6 +1647,11 @@ export function TripWorkspace({ tripId, activeView }: TripWorkspaceProps) {
               collectionStatus={collectionStatus}
               profile={profile}
               error={error}
+              onRetry={
+                error && retryableTripId === tripId
+                  ? handleRetryMessage
+                  : undefined
+              }
               aiNotice={state.aiNotice}
               research={research}
               activeProposal={state.activeProposal}

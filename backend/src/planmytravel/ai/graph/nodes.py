@@ -799,6 +799,12 @@ async def answer_or_clarify_node(
             budget_info["stated_amount"] = current.budget.amount
             budget_info["currency"] = current.budget.currency or "USD"
             budget_info["basis"] = current.budget.basis.value if current.budget.basis else "total"
+        elif current.budget and current.budget.preference is not None:
+            budget_info["preference"] = current.budget.preference.value
+            if current.budget.currency:
+                budget_info["currency"] = current.budget.currency
+            if current.budget.basis:
+                budget_info["basis"] = current.budget.basis.value
         raw_research_result = getattr(runtime.active_research, "result", None)
         if isinstance(raw_research_result, dict):
             res_budget = raw_research_result.get("budget")

@@ -78,7 +78,17 @@ class ItineraryExecutor:
             evidence_items = [
                 {"url": e.url, "title": e.title} for e in evidence_res.scalars().all()
             ]
-        return (research_result.result if research_result else {}), evidence_items
+        return (
+            (
+                {
+                    **research_result.result,
+                    **({"sources": research_result.sources} if research_result.sources else {}),
+                }
+                if research_result and isinstance(research_result.result, dict)
+                else {}
+            ),
+            evidence_items,
+        )
 
     async def _run_attraction_selection(
         self, job_id: uuid.UUID, worker_id: str, trip_id: uuid.UUID
@@ -92,7 +102,9 @@ class ItineraryExecutor:
 
             trip = await session.get(Trip, trip_id)
             if trip is None:
-                await job_repo.mark_failed(job_id=job_id, error="Trip not found")
+                await job_repo.mark_failed(
+                    job_id=job_id, error="Trip not found", worker_id=worker_id
+                )
                 await session.commit()
                 return
 
@@ -101,6 +113,7 @@ class ItineraryExecutor:
                 await job_repo.mark_failed(
                     job_id=job_id,
                     error="Destination research is required before building an itinerary.",
+                    worker_id=worker_id,
                 )
                 await session.commit()
                 return
@@ -139,7 +152,17 @@ class ItineraryExecutor:
             )
 
             if not candidates:
-                candidates = self._build_fallback_candidates(constraints)
+                await job_repo.mark_failed(
+                    job_id=job_id,
+                    error=(
+                        "Destination research does not contain enough grounded attractions, "
+                        "local experiences, or day trips to build an itinerary. "
+                        "Retry research and try again."
+                    ),
+                    worker_id=worker_id,
+                )
+                await session.commit()
+                return
 
             shortlist_payload = [
                 {
@@ -153,6 +176,8 @@ class ItineraryExecutor:
                     "cost_estimate": c.cost_estimate,
                     "currency": c.currency,
                     "source_ids": c.source_ids,
+                    "evidence_refs": c.evidence_refs,
+                    "tags": c.tags,
                     "location_name": c.location_name,
                     "geographic_zone": c.geographic_zone,
                     "opening_hours": c.opening_hours,
@@ -168,6 +193,8 @@ class ItineraryExecutor:
                     "image_license": c.image_license,
                     "image_license_url": c.image_license_url,
                     "image_reuse_status": c.image_reuse_status,
+                    "image_width": c.image_width,
+                    "image_height": c.image_height,
                     "booking_links": c.booking_links,
                     "rating": c.rating,
                     "review_count": c.review_count,
@@ -210,7 +237,9 @@ class ItineraryExecutor:
 
             trip = await session.get(Trip, trip_id)
             if trip is None:
-                await job_repo.mark_failed(job_id=job_id, error="Trip not found")
+                await job_repo.mark_failed(
+                    job_id=job_id, error="Trip not found", worker_id=worker_id
+                )
                 await session.commit()
                 return
 
@@ -256,6 +285,8 @@ class ItineraryExecutor:
                         image_license=item.get("image_license"),
                         image_license_url=item.get("image_license_url"),
                         image_reuse_status=item.get("image_reuse_status"),
+                        image_width=item.get("image_width"),
+                        image_height=item.get("image_height"),
                         booking_links=item.get("booking_links", []),
                         rating=item.get("rating"),
                         review_count=item.get("review_count"),
@@ -266,7 +297,16 @@ class ItineraryExecutor:
                 )
 
             if not candidates:
-                candidates = self._build_fallback_candidates(constraints)
+                await job_repo.mark_failed(
+                    job_id=job_id,
+                    error=(
+                        "No grounded attractions, local experiences, or day trips are available "
+                        "in the shortlist to build an itinerary. Retry research and try again."
+                    ),
+                    worker_id=worker_id,
+                )
+                await session.commit()
+                return
 
             fx_rates = await build_trip_fx_table(
                 session,
@@ -287,7 +327,7 @@ class ItineraryExecutor:
             ]
 
             itinerary_resp = await itinerary_service.create_itinerary(
-                trip_id, RequestIdentity.from_trip(trip), create_request
+                trip_id, RequestIdentity.from_trip(trip), create_request, commit=False
             )
 
             await job_repo.mark_completed(
@@ -337,9 +377,7 @@ class ItineraryExecutor:
             AttractionCandidate(
                 id=f"{dest.lower()}-local-market",
                 name=(
-                    f"{dest} Culinary & Market Discovery"
-                    if is_broad
-                    else f"{dest} Central Market"
+                    f"{dest} Culinary & Market Discovery" if is_broad else f"{dest} Central Market"
                 ),
                 category="Experience",
                 description=f"Experience regional flavors and local atmosphere in {dest}.",

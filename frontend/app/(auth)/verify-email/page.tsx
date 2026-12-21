@@ -26,6 +26,7 @@ import { sanitizePostLoginRedirect } from '@/features/trip-creation/types';
 import { clearOperationNotificationsForSession } from '@/features/trip-creation/services/operation-notifications';
 import { authClient, clearAuthTokenCache } from '@/lib/auth/client';
 import { notify } from '@/lib/notifications';
+import { toast } from '@/components/ui/toast';
 
 const RESEND_COOLDOWN_SECONDS = 60;
 
@@ -85,7 +86,6 @@ function VerifyEmailForm() {
       clearAuthTokenCache();
       clearAllTripCaches();
       clearOperationNotificationsForSession();
-
       notify.success({
         title: 'Email verified',
         description: 'Welcome to PlanMyTravel.',
@@ -133,9 +133,7 @@ function VerifyEmailForm() {
         return;
       }
       setCooldown(RESEND_COOLDOWN_SECONDS);
-      setResendMessage(
-        `We sent a fresh verification code to ${trimmedEmail}.`
-      );
+      setResendMessage(`We sent a fresh verification code to ${trimmedEmail}.`);
     } catch (err) {
       setError(extractAuthErrorInfo(err).message);
     } finally {

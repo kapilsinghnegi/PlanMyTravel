@@ -19,10 +19,13 @@ export interface TripProfileField<T> {
   updatedAt: Date;
 }
 
+export type BudgetPreference = 'low' | 'moderate' | 'high';
+
 export interface BudgetValue {
-  amount: number;
-  currency: string;
+  amount: number | null;
+  currency: string | null;
   scope: 'per person' | 'total' | null;
+  preference?: BudgetPreference | null;
 }
 
 export interface TripProfile {
@@ -374,11 +377,57 @@ export interface ResearchDayTrip {
   confidenceStatus: DataConfidence;
 }
 
+export type TransportFeasibilityStatus =
+  | 'feasible'
+  | 'multimodal_required'
+  | 'seasonal_or_conditional'
+  | 'infeasible'
+  | 'unknown';
+
+export type RouteSupportStatus = 'supported' | 'unverified' | 'unavailable';
+
+export type ScheduleStatus = 'verified' | 'unavailable';
+
+export interface RoadRoutingMetadata {
+  providerId: string;
+  sourceUrl: string;
+  routingProfile?: string;
+  origin?: string | null;
+  destination?: string | null;
+  estimatedDistance: number;
+  distanceUnit: string;
+  estimatedDuration: number;
+  durationUnit: string;
+  retrievedAt?: string;
+  freshness?: string;
+  reliability?: string;
+  attribution?: string;
+  caveats: string[];
+}
+
+export interface TransportSegment {
+  origin?: string | null;
+  destination?: string | null;
+  mode: string;
+  operator?: string | null;
+  durationNote?: string | null;
+  transferDetails?: string | null;
+  scheduleStatus?: ScheduleStatus;
+  priceAmount?: number | null;
+  priceCurrency?: string | null;
+  priceStatus?: BookingPriceStatus;
+  roadRouting?: RoadRoutingMetadata | null;
+  sourceIds?: string[];
+  sourceUrls?: string[];
+}
+
 export interface ResearchTransportOption {
   mode: string;
   description: string;
   costEstimate: string | null;
   tips: string | null;
+  feasibilityStatus?: TransportFeasibilityStatus;
+  feasibilityNote?: string | null;
   sourceIds: string[];
   evidenceRefs?: EvidenceRef[];
 }
@@ -402,6 +451,12 @@ export interface ResearchTransportRoute {
   priceCurrency: string | null;
   priceScope: PriceScope;
   priceStatus?: BookingPriceStatus;
+  feasibilityStatus?: TransportFeasibilityStatus;
+  feasibilityNote?: string | null;
+  routeSupportStatus?: RouteSupportStatus;
+  scheduleStatus?: ScheduleStatus;
+  segments?: TransportSegment[];
+  roadRouting?: RoadRoutingMetadata | null;
   isSelected?: boolean;
   listingUrl: string | null;
   sourceIds: string[];

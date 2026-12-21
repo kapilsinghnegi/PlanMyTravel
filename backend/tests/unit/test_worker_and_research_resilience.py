@@ -109,7 +109,17 @@ async def test_itinerary_executor_completes_for_authenticated_user_trip(
         trip_id=trip.id,
         status=ItineraryJobStatus.SCHEDULING,
         locked_by="test-worker",
-        shortlist=[],
+        shortlist=[
+            {
+                "id": "attr-jaipur-1",
+                "name": "Hawa Mahal",
+                "category": "landmark",
+                "description": "Historic pink sandstone palace in Jaipur.",
+                "location_name": "Jaipur",
+                "geographic_zone": "Old City, Jaipur",
+                "selection_state": "must_visit",
+            }
+        ],
         user_selections={},
     )
     db_session.add(job)

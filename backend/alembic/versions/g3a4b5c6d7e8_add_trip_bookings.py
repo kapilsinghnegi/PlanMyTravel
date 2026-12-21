@@ -78,7 +78,9 @@ def upgrade() -> None:
             "price_status IN ('verified', 'estimated', 'unavailable', 'stale')",
             name="ck_trip_bookings_price_status",
         ),
-        sa.ForeignKeyConstraint(["source_activity_id"], ["itinerary_activities.id"], ondelete="SET NULL"),
+        sa.ForeignKeyConstraint(
+            ["source_activity_id"], ["itinerary_activities.id"], ondelete="SET NULL"
+        ),
         sa.ForeignKeyConstraint(["trip_id"], ["trips.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
     )

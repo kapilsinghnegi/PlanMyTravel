@@ -132,12 +132,19 @@ def normalize_evidence_url(url: str | None) -> str | None:
         return None
     if _is_unsafe_host(parsed.hostname):
         return None
-    filtered_query = [
+    filtered_query = sorted(
         (k, v)
         for k, v in parse_qsl(parsed.query, keep_blank_values=False)
         if k.lower() not in _TRACKING_PARAMS
-    ]
-    netloc = parsed.netloc.lower()
+    )
+    host = (parsed.hostname or "").lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    netloc = host
+    if port and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        netloc = f"{host}:{port}"
     path = parsed.path or "/"
     if path != "/" and path.endswith("/"):
         path = path.rstrip("/")
@@ -610,7 +617,7 @@ def _status_from_source(
         return EvidenceCoverageStatus.UNAVAILABLE
     if is_estimated or src.verification == "stale":
         return EvidenceCoverageStatus.ESTIMATED
-    if src.verification == "verified" or src.confidence >= 0.65:
+    if src.verification == "verified":
         return EvidenceCoverageStatus.VERIFIED
     return EvidenceCoverageStatus.ESTIMATED
 

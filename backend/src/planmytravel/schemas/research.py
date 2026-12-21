@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from planmytravel.planning.geo.hierarchy import (
     CoordinateConfidence,
@@ -263,6 +263,7 @@ class DestinationInsight(BaseModel):
 
     title: str = Field(min_length=1, max_length=160)
     detail: str = Field(min_length=1, max_length=1200)
+    source_ids: list[str] = Field(default_factory=list, max_length=4)
     evidence_refs: list[EvidenceRef] = Field(default_factory=list)
 
 
@@ -506,6 +507,79 @@ class DayTripOption(BaseModel):
         return self
 
 
+class FeasibilityStatus(enum.StrEnum):
+    FEASIBLE = "feasible"
+    MULTIMODAL_REQUIRED = "multimodal_required"
+    SEASONAL_OR_CONDITIONAL = "seasonal_or_conditional"
+    INFEASIBLE = "infeasible"
+    UNKNOWN = "unknown"
+
+
+class RouteSupportStatus(enum.StrEnum):
+    SUPPORTED = "supported"
+    UNVERIFIED = "unverified"
+    UNAVAILABLE = "unavailable"
+
+
+class ScheduleStatus(enum.StrEnum):
+    VERIFIED = "verified"
+    UNAVAILABLE = "unavailable"
+
+
+class RoadRoutingMetadata(BaseModel):
+    """Calculated road-network distance/duration estimate from OpenRouteService.
+
+    Represents road-network routing geometry and baseline (non-traffic) driving
+    estimates only; does NOT verify passenger service, schedules, or fares.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider_id: str = Field(default="openrouteservice", max_length=60)
+    source_url: str = Field(
+        default="https://api.heigit.org/openrouteservice/v2/directions/driving-car",
+        max_length=500,
+    )
+    routing_profile: str = Field(default="driving-car", max_length=40)
+    origin: str | None = Field(default=None, max_length=160)
+    destination: str | None = Field(default=None, max_length=160)
+    origin_coordinates: tuple[float, float] | None = None
+    destination_coordinates: tuple[float, float] | None = None
+    estimated_distance: float = Field(ge=0)
+    distance_unit: str = Field(default="meters", max_length=24)
+    estimated_duration: float = Field(ge=0)
+    duration_unit: str = Field(default="seconds", max_length=24)
+    route_geometry: list[tuple[float, float]] = Field(default_factory=list, max_length=250)
+    retrieved_at: datetime
+    freshness: str = Field(default="current", max_length=24)
+    reliability: str = Field(default="estimated", max_length=24)
+    attribution: str = Field(
+        default="© openrouteservice.org by HeiGIT | Map data © OpenStreetMap contributors",
+        max_length=240,
+    )
+    caveats: list[str] = Field(default_factory=list, max_length=8)
+
+
+class TransportSegment(BaseModel):
+    """Single leg within a single-mode or multimodal transportation option."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    origin: str | None = Field(default=None, max_length=160)
+    destination: str | None = Field(default=None, max_length=160)
+    mode: str = Field(min_length=1, max_length=60)
+    operator: str | None = Field(default=None, max_length=160)
+    duration_note: str | None = Field(default=None, max_length=120)
+    transfer_details: str | None = Field(default=None, max_length=240)
+    schedule_status: ScheduleStatus = ScheduleStatus.UNAVAILABLE
+    price_amount: float | None = Field(default=None, ge=0)
+    price_currency: str | None = Field(default=None, max_length=8)
+    price_status: BookingPriceStatus = BookingPriceStatus.UNAVAILABLE
+    road_routing: RoadRoutingMetadata | None = None
+    source_ids: list[str] = Field(default_factory=list, max_length=4)
+    source_urls: list[str] = Field(default_factory=list, max_length=4)
+
+
 class TransportOption(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -513,6 +587,8 @@ class TransportOption(BaseModel):
     description: str = Field(min_length=1, max_length=1000)
     cost_estimate: str | None = Field(default=None, max_length=200)
     tips: str | None = Field(default=None, max_length=400)
+    feasibility_status: FeasibilityStatus = FeasibilityStatus.UNKNOWN
+    feasibility_note: str | None = Field(default=None, max_length=300)
     source_ids: list[str] = Field(default_factory=list, max_length=4)
     evidence_refs: list[EvidenceRef] = Field(default_factory=list)
 
@@ -544,6 +620,12 @@ class TransportRouteOption(BaseModel):
     price_scope: PriceScope = PriceScope.ROUND_TRIP
     canonical_money: CanonicalMoney | None = None
     price_status: BookingPriceStatus = BookingPriceStatus.ESTIMATED
+    feasibility_status: FeasibilityStatus = FeasibilityStatus.UNKNOWN
+    feasibility_note: str | None = Field(default=None, max_length=300)
+    route_support_status: RouteSupportStatus = RouteSupportStatus.UNVERIFIED
+    schedule_status: ScheduleStatus = ScheduleStatus.UNAVAILABLE
+    segments: list[TransportSegment] = Field(default_factory=list, max_length=6)
+    road_routing: RoadRoutingMetadata | None = None
     is_selected: bool = False
     listing_url: str | None = Field(default=None, max_length=2000)
     source_ids: list[str] = Field(default_factory=list, max_length=4)
@@ -908,6 +990,7 @@ class ResearchContent(ResearchBody):
     destination_scope_mode: DestinationScopeMode = "auto"
     schema_version: str = RESEARCH_SCHEMA_VERSION
     pricing_disclaimer: str = RESEARCH_PRICING_DISCLAIMER
+    _recovered_transport_slice: Transportation | None = PrivateAttr(default=None)
 
 
 class ResearchStageStatus(enum.StrEnum):
